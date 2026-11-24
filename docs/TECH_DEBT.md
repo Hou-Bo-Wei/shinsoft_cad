@@ -31,3 +31,8 @@
 - `core/document.py`：`remove_part` 沒有先補計數器（規格 C5 要求；目前只有 `new_id`/`to_dict` 會補）；`Part` 沒有 Document 參考，直接 `insert_feature(Feature("f7"))` 後在沒呼叫任何 Document 方法前就 `remove_feature`，之後 `new_id` 會回到 `f7`（設計限制）。
 - 測試缺口：沒有測 `to_dict` 內的補計數器（只做 `add_part` + `insert_feature(Feature("f7"))` 後直接 `to_dict()`，斷言 `counters["f"] == 7`）。
 - 測試瑕疵：`test_document.py:461` 的 `doc2.parts == [doc2.parts[0]]` 恆真；`test_rebuild.py:245` 的 `counting_build` 沒有計數；`test_rebuild.py:113` 的 `"切除" in … or "cut" in …` 偏鬆。
+
+## M1-4（指令 / Session）
+- 每個指令對整棵樹重建兩次（handler 內 `part.rebuild()` 加 Session 的 `rebuild_all()`），依規格所致；大型零件（30 ms/步）時再優化。
+- `Session.execute` 的 schema 驗證訊息夾帶英文原因（`SchemaError` 來自 `core/schema.py`）；`CommandResult.to_dict()` 不檢查 `data` 可否 JSON 序列化。
+- `end_group` 忘記呼叫時沒有自動重設手段（已提供 `in_group`/`abort_group`，GUI/LLM 層要記得在例外時呼叫）。
