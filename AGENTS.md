@@ -10,6 +10,6 @@
 - 所有使用者動作都實作成 Command（`core/commands.py`），GUI 與 LLM 共用，不要在 GUI 事件裡直接改文件。
 - 型別標註、dataclass 優先；不要新增 requirements.txt 以外的相依套件，需要時先在回報裡說明。
 - 不要刪除或改寫與任務無關的檔案；不要 git push / reset / clean（版本控制由外部流程處理）。
-- 每個任務都要有 pytest 測試，並實際執行；GUI 測試用 `QT_QPA_PLATFORM=offscreen`。
+- 每個任務都要有 pytest 測試，並實際執行；3D 渲染測試用離屏 `vtkRenderWindow`（`Scene.render_to_png`，不需要 Qt）；含 `QVTKRenderWindowInteractor` 的視窗測試必須用預設（真實）Qt 平台，因為 Qt 的 `offscreen` 平台會讓 VTK 的 OpenGL 視窗崩潰，不要再嘗試。遇到系統/驅動層問題時停下回報，不要自行調查。
 - 跑測試：`.venv\Scripts\python.exe -m pytest -q`
 - 任務完成後回報：改了哪些檔案、跑了哪些驗證、結果。誠實標註沒驗證到的部分。
