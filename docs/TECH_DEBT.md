@@ -22,3 +22,7 @@
 - `core/features.py:140`：`BuildContext._coerce` 的 `FeatureError` 訊息仍是英文。
 - 測試缺口：feature 層位置範圍只測 box 的 x、cylinder 的 z（其餘軸未測）；sphere 缺 `±1e6` 邊界與 `1.0000001e6`；feature 層尺寸 1e-7/1e7/1e300 只測 box `dx`、cylinder `radius`；`booleans.py` 「碎片全被濾掉 → KernelError」分支無測試。
 - 測試品質：`test_feature_types.py:229`、`test_features.py:134` 的 `pytest.raises` 缺 `match`；`test_filtered_compound_marked_invalid_raises` 與 `test_filter_invalid_compound_via_cut_raises`、`test_fuse_with_sliver_solid_keeps_one_solid` 與 `test_tiny_sliver_solid_is_dropped_after_cut` 近似重複；`test_absolute_volume_floor_drops_1e12_sliver` 名稱與實際碎片體積（1.25e-10）不符。
+
+## M2-2（相機 / 互動）
+- `gui/camera.py`：`zoom_at` docstring 有排版殘留 `(    no error)`；orbit 沒有極點夾限（連續拖曳會翻過極點，ViewUp 仍正常，是否要夾限待 UX 決定）；Qt 高 DPI 下 `on_left_click`/`on_right_click` 給的是裝置像素，之後做拾取時要換算。
+- 燈光：軸向對齊的面在預設燈光下顏色幾乎相同（頂面/前面/右面對比低），M2 收尾時調整燈光或加輕微面向著色。

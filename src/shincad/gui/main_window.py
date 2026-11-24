@@ -17,7 +17,19 @@ from PySide6.QtWidgets import (
 
 import shincad
 from shincad.app import show_demo_box
+from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
 from shincad.gui.viewport import ViewportWidget
+
+# Ctrl+N shortcuts for the seven standard views, in table order.
+VIEW_SHORTCUTS = {
+    "front": "Ctrl+1",
+    "back": "Ctrl+2",
+    "left": "Ctrl+3",
+    "right": "Ctrl+4",
+    "top": "Ctrl+5",
+    "bottom": "Ctrl+6",
+    "iso": "Ctrl+7",
+}
 
 
 class MainWindow(QMainWindow):
@@ -50,7 +62,16 @@ class MainWindow(QMainWindow):
         self._add_disabled(edit_menu, "重做")
 
         view_menu = self.menuBar().addMenu("檢視")
-        self._add_enabled(view_menu, "適合視窗", self.viewport.fit_all)
+        fit_action = self._add_enabled(view_menu, "適合視窗", self.viewport.fit_all)
+        fit_action.setShortcut("F")
+        standard_menu = view_menu.addMenu("標準視角")
+        self.standard_view_actions: dict[str, QAction] = {}
+        for name in STANDARD_VIEWS:
+            action = self._add_enabled(
+                standard_menu, VIEW_LABELS[name], lambda checked=False, n=name: self.viewport.set_view(n)
+            )
+            action.setShortcut(VIEW_SHORTCUTS[name])
+            self.standard_view_actions[name] = action
         self._add_enabled(view_menu, "等角視圖", self.viewport.iso_view)
 
         help_menu = self.menuBar().addMenu("說明")

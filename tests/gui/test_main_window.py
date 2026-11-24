@@ -6,18 +6,40 @@ create the OpenGL render window required by QVTKRenderWindowInteractor.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 pytest.importorskip("PySide6")
 pytest.importorskip("vtkmodules.qt.QVTKRenderWindowInteractor")
 
 from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDockWidget  # noqa: E402
 
 from shincad.gui.main_window import MainWindow  # noqa: E402
 
 DISABLED_ACTIONS = ("新建", "開啟…", "儲存", "復原", "重做")
 ENABLED_ACTIONS = ("適合視窗", "等角視圖", "離開", "關於")
+
+VIEW_SHORTCUTS = {
+    "front": "Ctrl+1",
+    "back": "Ctrl+2",
+    "left": "Ctrl+3",
+    "right": "Ctrl+4",
+    "top": "Ctrl+5",
+    "bottom": "Ctrl+6",
+    "iso": "Ctrl+7",
+}
+VIEW_LABELS = {
+    "front": "前視",
+    "back": "後視",
+    "left": "左視",
+    "right": "右視",
+    "top": "上視",
+    "bottom": "下視",
+    "iso": "等角視圖",
+}
 
 
 @pytest.fixture(scope="module")
@@ -114,3 +136,100 @@ def test_finalize_called_on_close(qapp):
         assert finalize_calls, "MainWindow.close() did not call viewport.finalize()"
     finally:
         original()
+
+
+def test_standard_view_menu_actions_exist_with_shortcuts(qapp):
+    window = _window_with_events(qapp)
+    try:
+        standard_actions = window.standard_view_actions
+        assert set(standard_actions) == set(VIEW_SHORTCUTS), set(standard_actions)
+        for name, action in standard_actions.items():
+            assert action.text() == VIEW_LABELS[name]
+            assert action.shortcut().toString() == VIEW_SHORTCUTS[name]
+    finally:
+        window.close()
+        for _ in range(3):
+            qapp.processEvents()
+
+
+def test_standard_view_trigger_changes_camera(qapp):
+    """Standard view shortcuts point the camera; F fits; axes toggles."""
+    window = _window_with_events(qapp)
+    try:
+        camera = window.viewport.scene.renderer.GetActiveCamera()
+
+        def frame():
+            return (
+                tuple(camera.GetPosition()),
+                tuple(camera.GetFocalPoint()),
+                tuple(camera.GetViewUp()),
+            )
+
+        window.viewport.set_view("iso")
+        window.viewport.render()
+        iso_frame = frame()
+        assert iso_frame[0][0] > iso_frame[1][0]
+
+        key_side = {
+            Qt.Key_1: ("front", -1),  # front: camera at -Y
+            Qt.Key_2: ("back", +1),
+            Qt.Key_3: ("left", -1),  # left: camera at -X
+            Qt.Key_4: ("right", +1),
+            Qt.Key_5: ("top", +1),  # top: camera above (+Z)
+            Qt.Key_6: ("bottom", -1),
+            Qt.Key_7: ("iso", None),
+        }
+        axis_index = {"front": 1, "back": 1, "left": 0, "right": 0, "top": 2, "bottom": 2}
+        for key, (name, expected_sign) in key_side.items():
+            QTest.keyClick(window, key, Qt.ControlModifier)
+            for _ in range(3):
+                qapp.processEvents()
+            assert window.standard_view_actions[name].shortcut().toString() == VIEW_SHORTCUTS[name]
+            pos, foc, _ = frame()
+            if expected_sign is None:
+                # iso differs from the previous (bottom) camera placement
+                assert pos[0] > foc[0] and pos[1] < foc[1] and pos[2] > foc[2]
+            else:
+                axis = axis_index[name]
+                sign = pos[axis] - foc[axis]
+                assert sign * expected_sign > 0, f"{name} must put the camera on the {'+-'[expected_sign < 0]} side"
+
+        # F (適合視窗): bring the camera close first, fit must pull it back.
+        window.viewport.set_view("front")
+        pos = tuple(camera.GetPosition())
+        foc = tuple(camera.GetFocalPoint())
+        direction = tuple(pos[i] - foc[i] for i in range(3))
+        length = math.dist(pos, foc)
+        camera.SetPosition(
+            foc[0] + direction[0] * 10.0,
+            foc[1] + direction[1] * 10.0,
+            foc[2] + direction[2] * 10.0,
+        )
+        window.viewport.render()
+        QTest.keyClick(window, Qt.Key_F)
+        for _ in range(3):
+            qapp.processEvents()
+        fitted = math.dist(tuple(camera.GetPosition()), tuple(camera.GetFocalPoint()))
+        assert fitted == pytest.approx(length, rel=1e-6), (
+            "F (fit-to-window) must restore the distance that fit_all had"
+        )
+
+        # Focal point projects inside the rendered window.
+        renderer = window.viewport.scene.renderer
+        renderer.SetWorldPoint(*camera.GetFocalPoint(), 1.0)
+        renderer.WorldToDisplay()
+        dx, dy, _ = renderer.GetDisplayPoint()
+        w, h = window.viewport._vtk_widget.GetRenderWindow().GetSize()
+        assert 0.0 <= dx <= w and 0.0 <= dy <= h
+
+        # Axis marker toggle reactions.
+        marker = window.viewport._axes_marker
+        assert marker.GetEnabled()
+        window.viewport.set_axes_marker_visible(False)
+        assert not marker.GetEnabled()
+        window.viewport.set_axes_marker_visible(True)
+        assert marker.GetEnabled()
+    finally:
+        window.close()
+        for _ in range(3):
+            qapp.processEvents()

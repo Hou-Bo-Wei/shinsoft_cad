@@ -6,6 +6,7 @@ import numpy as np
 import vtk
 from vtkmodules.util import numpy_support
 
+from shincad.gui.camera import apply_standard_view
 from shincad.kernel.mesh import tessellate
 
 
@@ -102,14 +103,20 @@ class Scene:
     def actor_count(self) -> int:
         return len(self._actors)
 
-    def reset_camera_iso(self) -> None:
-        """Isometric camera with Z up (SolidWorks-like iso view)."""
-        cam = self.renderer.GetActiveCamera()
-        cam.SetFocalPoint(0.0, 0.0, 0.0)
-        cam.SetPosition(1.0, -1.0, 1.0)
-        cam.SetViewUp(0.0, 0.0, 1.0)
+    def set_view(self, name: str) -> None:
+        """Apply a standard view direction and fit the model to the window."""
+        apply_standard_view(self.renderer.GetActiveCamera(), name)
         self.renderer.ResetCamera()
         self.renderer.ResetCameraClippingRange()
+
+    def fit(self) -> None:
+        """Zoom to contents, keeping the current view direction."""
+        self.renderer.ResetCamera()
+        self.renderer.ResetCameraClippingRange()
+
+    def reset_camera_iso(self) -> None:
+        """Isometric camera with Z up (SolidWorks-like iso view)."""
+        self.set_view("iso")
 
     def render_to_png(self, path: str, size: tuple[int, int] = (800, 600)) -> None:
         """Render this scene into an offscreen window and save a PNG."""
