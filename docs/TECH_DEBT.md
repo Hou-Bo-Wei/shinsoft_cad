@@ -16,3 +16,9 @@
 - `schema.py`：關鍵字值型別錯誤（`enum: 5`、`required: 5`、`properties: 5`、`minLength: "x"`、`minItems: None`、`type: [["number"]]`）會漏出 `TypeError`，應逐一檢查並丟 `SchemaError`（含 path）。
 - `params.py`：`set()/__init__/from_dict` 沒攔截 `RecursionError`（只有 evaluate 有）；深度上限 64 與加入順序相關（evaluate_all 與 evaluate 結果可能不一致）；`_FUNCTION_NAMES` 未使用、`starred_args` 死碼、`round` 特例繞過 `_FUNCTIONS`；`True/None/if/lambda` 可當參數名卻永遠無法引用（用 `keyword.iskeyword` 拒絕）。
 - 測試缺口：`RecursionError` 攔截專屬測試、「每個參數只解析一次」的計數式測試（取代會卡死的計時測試）、運算式長度 500/501 邊界。
+
+## M1-2（kernel 布林/基本體、feature 註冊表）
+- `kernel/booleans.py`：碎片相對門檻（1e-9 × 最大 Solid 體積）會悄悄丟掉遠小於大實體的真實分離實體；總體積 ≤ 1e-9 mm³ 的有效結果會被誤報「結果為空」。皆為極端情況，規格允許。
+- `core/features.py:140`：`BuildContext._coerce` 的 `FeatureError` 訊息仍是英文。
+- 測試缺口：feature 層位置範圍只測 box 的 x、cylinder 的 z（其餘軸未測）；sphere 缺 `±1e6` 邊界與 `1.0000001e6`；feature 層尺寸 1e-7/1e7/1e300 只測 box `dx`、cylinder `radius`；`booleans.py` 「碎片全被濾掉 → KernelError」分支無測試。
+- 測試品質：`test_feature_types.py:229`、`test_features.py:134` 的 `pytest.raises` 缺 `match`；`test_filtered_compound_marked_invalid_raises` 與 `test_filter_invalid_compound_via_cut_raises`、`test_fuse_with_sliver_solid_keeps_one_solid` 與 `test_tiny_sliver_solid_is_dropped_after_cut` 近似重複；`test_absolute_volume_floor_drops_1e12_sliver` 名稱與實際碎片體積（1.25e-10）不符。
