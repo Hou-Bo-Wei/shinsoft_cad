@@ -7,6 +7,7 @@
 - 分層：`core/`、`kernel/`、`sketch/`、`assembly/`、`drawing/`、`llm/` **絕對不可 import PySide6 / vtk**；只有 `gui/` 可以。
 - 單位 mm、Z 軸朝上；上視=XY、前視=XZ、右視=YZ。
 - 使用者介面文字用繁體中文；程式識別字、docstring 用英文；註解只在「為什麼」不明顯時才寫。
+- 依賴方向：`core` 可以 import `kernel`，`kernel` 不可以 import `core`；`sketch`/`assembly`/`drawing` 可 import `kernel` 與 `core`；`llm` 可 import `core`；只有 `gui` 可 import Qt/vtk。
 - 所有使用者動作都實作成 Command（`core/commands.py`），GUI 與 LLM 共用，不要在 GUI 事件裡直接改文件。
 - 型別標註、dataclass 優先；不要新增 requirements.txt 以外的相依套件，需要時先在回報裡說明。
 - 不要刪除或改寫與任務無關的檔案；不要 git push / reset / clean（版本控制由外部流程處理）。
