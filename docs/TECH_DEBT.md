@@ -26,3 +26,8 @@
 ## M2-2（相機 / 互動）
 - `gui/camera.py`：`zoom_at` docstring 有排版殘留 `(    no error)`；orbit 沒有極點夾限（連續拖曳會翻過極點，ViewUp 仍正常，是否要夾限待 UX 決定）；Qt 高 DPI 下 `on_left_click`/`on_right_click` 給的是裝置像素，之後做拾取時要換算。
 - 燈光：軸向對齊的面在預設燈光下顏色幾乎相同（頂面/前面/右面對比低），M2 收尾時調整燈光或加輕微面向著色。
+
+## M1-3（Document / Part）
+- `core/document.py`：`remove_part` 沒有先補計數器（規格 C5 要求；目前只有 `new_id`/`to_dict` 會補）；`Part` 沒有 Document 參考，直接 `insert_feature(Feature("f7"))` 後在沒呼叫任何 Document 方法前就 `remove_feature`，之後 `new_id` 會回到 `f7`（設計限制）。
+- 測試缺口：沒有測 `to_dict` 內的補計數器（只做 `add_part` + `insert_feature(Feature("f7"))` 後直接 `to_dict()`，斷言 `counters["f"] == 7`）。
+- 測試瑕疵：`test_document.py:461` 的 `doc2.parts == [doc2.parts[0]]` 恆真；`test_rebuild.py:245` 的 `counting_build` 沒有計數；`test_rebuild.py:113` 的 `"切除" in … or "cut" in …` 偏鬆。

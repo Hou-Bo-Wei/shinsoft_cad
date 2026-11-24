@@ -1,0 +1,423 @@
+"""Document / Part model and the feature tree rebuild engine.
+
+A ``Document`` holds named ``Part``s; each ``Part`` is an ordered list of
+``Feature`` records plus a parameter table. ``Part.rebuild()`` replays the
+feature list in order: a failing feature is flagged, and later ones may
+continue from the last good shape, without aborting the whole tree.
+Runtime fields (``shape``, ``statuses``) are never serialized.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import cadquery
+
+from shincad.core.features import BuildContext, Feature, FeatureError, FeatureType, get_feature_type
+from shincad.core.params import ParameterTable
+from shincad.kernel.inspect import shape_summary
+
+__all__ = ["Document", "FeatureStatus", "Part", "RebuildResult"]
+
+_logger = logging.getLogger("shincad.core")
+
+_ID_PREFIX_RE = re.compile(r"[A-Za-z_]+")
+_ID_SUFFIX_RE = re.compile(r"([A-Za-z_]+)(\d+)")
+
+
+@dataclass(frozen=True)
+class FeatureStatus:
+    """Rebuild outcome of one feature."""
+
+    state: str  # "ok" | "error" | "suppressed" | "rolled_back"
+    message: str = ""
+
+
+@dataclass
+class RebuildResult:
+    """Aggregate rebuild outcome for a part."""
+
+    shape: cadquery.Shape | None
+    statuses: dict[str, FeatureStatus]  # keyed by feature id, in feature order
+
+    @property
+    def errors(self) -> list[tuple[str, str]]:
+        """(feature_id, message) pairs for features whose state is error."""
+        return [
+            (feature_id, status.message)
+            for feature_id, status in self.statuses.items()
+            if status.state == "error"
+        ]
+
+    @property
+    def ok(self) -> bool:
+        """True when no feature ended in the error state."""
+        return not self.errors
+
+
+def _check_non_empty_str(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{what} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _check_clean_str(value: object, what: str) -> str:
+    # Trailing newline/space ids are unreachable via exact-match lookups.
+    _check_non_empty_str(value, what)
+    if value != value.strip():
+        raise ValueError(f"{what} must not have surrounding whitespace, got {value!r}")
+    return value
+
+
+def _ensure_unique_id(prefix: str, existing: dict[str, Any], candidate: str) -> None:
+    if candidate in existing:
+        raise ValueError(f"duplicate {prefix} id: {candidate!r}")
+
+
+class Part:
+    """A named part: ordered features + parameters; rebuilds into one shape."""
+
+    def __init__(self, id: str, name: str) -> None:
+        self.id = _check_clean_str(id, "part id")
+        self.name = _check_non_empty_str(name, "part name")
+        self.features: list[Feature] = []
+        self.params = ParameterTable()
+        self.rollback: int | None = None
+        self.shape: cadquery.Shape | None = None
+        self.statuses: dict[str, FeatureStatus] = {}
+
+    def _check_feature_id_unique(self, feature: Feature) -> None:
+        for existing in self.features:
+            if existing.id == feature.id:
+                raise ValueError(f"duplicate feature id: {feature.id!r}")
+
+    def _check_rollback_value(self, n: int) -> None:
+        if not isinstance(n, int) or isinstance(n, bool):
+            raise ValueError(f"rollback must be an integer, got {n!r}")
+        if not 0 <= n <= len(self.features):
+            raise ValueError(
+                f"rollback {n} is out of range 0..{len(self.features)}"
+            )
+
+    def _normalize_rollback(self) -> None:
+        if self.rollback is not None and self.rollback >= len(self.features):
+            self.rollback = None
+
+    def rebuild(self) -> RebuildResult:
+        """Replay features in order; isolate per-feature failures.
+
+        - features after the rollback bar: state ``rolled_back``, not built;
+        - features flagged ``suppressed``: state ``suppressed``, not built;
+        - unknown feature type: state ``error``, not an internal error;
+        - the rest: built against the current shape. ``FeatureError``, any
+          unexpected exception, and a non-shape build result become a
+          per-feature error; the shape stays as it was and later features
+          continue. The feature record passed to ``build`` is a copy, so a
+          custom type cannot mutate the stored parameters.
+        """
+        current: cadquery.Shape | None = None
+        statuses: dict[str, FeatureStatus] = {}
+        for index, feature in enumerate(self.features):
+            if self.rollback is not None and index >= self.rollback:
+                statuses[feature.id] = FeatureStatus(state="rolled_back")
+                continue
+            if feature.suppressed:
+                statuses[feature.id] = FeatureStatus(state="suppressed")
+                continue
+            try:
+                feature_type: FeatureType = get_feature_type(feature.type)
+            except KeyError:
+                statuses[feature.id] = FeatureStatus(
+                    state="error", message=f"未知的特徵型別 '{feature.type}'"
+                )
+                continue
+            try:
+                feature_copy = replace(feature, params=copy.deepcopy(feature.params))
+                context = BuildContext(self.params, feature_copy, current)
+                built: Any = feature_type.build(context)
+            except FeatureError as exc:
+                statuses[feature.id] = FeatureStatus(state="error", message=str(exc))
+                continue
+            except Exception as exc:  # noqa: BLE001  (keep the tree alive)
+                statuses[feature.id] = FeatureStatus(
+                    state="error", message=f"internal error: {exc}"
+                )
+                continue
+            if not isinstance(built, cadquery.Shape):
+                statuses[feature.id] = FeatureStatus(
+                    state="error", message="特徵未回傳有效的實體"
+                )
+                continue
+            current = built
+            statuses[feature.id] = FeatureStatus(state="ok")
+        self.shape = current
+        self.statuses = statuses
+        return RebuildResult(shape=current, statuses=dict(statuses))
+
+    def find(self, feature_id: str) -> Feature:
+        """Return the feature with ``feature_id``; KeyError when missing."""
+        return self.features[self.index_of(feature_id)]
+
+    def index_of(self, feature_id: str) -> int:
+        """Return the index of ``feature_id``; KeyError (with the id) when missing."""
+        for index, feature in enumerate(self.features):
+            if feature.id == feature_id:
+                return index
+        raise KeyError(f"unknown feature id: {feature_id!r}")
+
+    def insert_feature(self, feature: Feature, index: int | None = None) -> None:
+        """Insert ``feature``; without an index, above the rollback bar (if any).
+
+        With a rollback bar and no explicit index the feature goes at the bar
+        and the bar moves down by one (the new feature stays active). With an
+        explicit index below the bar the bar also shifts down; an explicit
+        index equal to the bar leaves the bar and the feature is rolled back.
+        """
+        if not isinstance(feature, Feature):
+            raise TypeError(
+                f"insert_feature expects a Feature, got {type(feature).__name__}"
+            )
+        self._check_feature_id_unique(feature)
+        if index is None:
+            if self.rollback is None:
+                self.features.append(feature)
+            else:
+                self.features.insert(self.rollback, feature)
+                self.rollback += 1
+            self._normalize_rollback()
+            return
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError(f"index must be an integer, got {index!r}")
+        if not 0 <= index <= len(self.features):
+            raise IndexError(f"index {index} is out of range 0..{len(self.features)}")
+        self.features.insert(index, feature)
+        if self.rollback is not None and index < self.rollback:
+            self.rollback += 1
+        self._normalize_rollback()
+
+    def remove_feature(self, feature_id: str) -> Feature:
+        """Remove and return the feature ``feature_id``; fixes the bar if needed."""
+        index = self.index_of(feature_id)
+        removed = self.features.pop(index)
+        if self.rollback is not None and index < self.rollback:
+            self.rollback -= 1
+        self._normalize_rollback()
+        return removed
+
+    def move_feature(self, feature_id: str, new_index: int) -> None:
+        """Move a feature to ``new_index``; the rollback bar stays put."""
+        if not isinstance(new_index, int) or isinstance(new_index, bool):
+            raise TypeError(f"new_index must be an integer, got {new_index!r}")
+        if not 0 <= new_index < len(self.features):
+            raise IndexError(
+                f"new_index {new_index} is out of range 0..{len(self.features) - 1}"
+            )
+        current_index = self.index_of(feature_id)
+        feature = self.features.pop(current_index)
+        self.features.insert(new_index, feature)
+        self._normalize_rollback()
+
+    def set_rollback(self, n: int | None) -> None:
+        """Set the rollback bar; ``n == len(features)`` is stored as ``None``."""
+        if n is not None:
+            self._check_rollback_value(n)
+            if n == len(self.features):
+                n = None
+        self.rollback = n
+        self._normalize_rollback()
+
+    def summary(self) -> dict | None:
+        """Geometric summary of the current shape (None when never rebuilt)."""
+        if self.shape is None:
+            return None
+        return shape_summary(self.shape)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe dict; runtime fields (shape/statuses) are excluded."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "features": [feature.to_dict() for feature in self.features],
+            "params": self.params.to_dict(),
+            "rollback": self.rollback,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Part":
+        """Deserialize; unknown keys ignored, rebuild is never run automatically."""
+        if not isinstance(d, dict):
+            raise ValueError(f"part record must be an object, got {type(d).__name__}")
+        missing = [key for key in ("id", "name") if key not in d]
+        if missing:
+            raise ValueError(f"part record is missing required keys: {', '.join(missing)}")
+        part = cls(id=d["id"], name=d["name"])
+        features = d.get("features", [])
+        if not isinstance(features, list):
+            raise ValueError(f"part {d['id']!r}: features must be a list")
+        for item in features:
+            feature = Feature.from_dict(item)
+            part._check_feature_id_unique(feature)
+            part.features.append(feature)
+        params = d.get("params", {})
+        part.params = ParameterTable.from_dict(params)
+        rollback = d.get("rollback", None)
+        if rollback is not None:
+            if isinstance(rollback, bool) or not isinstance(rollback, int):
+                raise ValueError(f"part {d['id']!r}: rollback must be an integer or null")
+            part._check_rollback_value(rollback)
+        part.rollback = rollback
+        part._normalize_rollback()
+        return part
+
+
+@dataclass
+class _Counters:
+    """Per-prefix id counters; deleted ids are never reused."""
+
+    by_prefix: dict[str, int] = field(default_factory=dict)
+
+
+class Document:
+    """Collection of parts with unique ids, listeners and serialization."""
+
+    def __init__(self, name: str = "未命名") -> None:
+        self.name = _check_non_empty_str(name, "document name")
+        self.parts: list[Part] = []
+        self._counters = _Counters()
+        self._listeners: list[Callable[[Document], None]] = []
+
+    def _all_ids(self) -> set[str]:
+        ids: set[str] = set()
+        for part in self.parts:
+            ids.add(part.id)
+            for feature in part.features:
+                ids.add(feature.id)
+        return ids
+
+    def _bump_counters_to_cover_existing_ids(self) -> None:
+        """Raise each counter to the largest digit suffix already in use.
+
+        Suffixes longer than 18 digits are treated as opaque user ids, not
+        counter results (they can never collide with generated candidates,
+        and parsing them as ints risks unbounded growth).
+        """
+        for candidate in self._all_ids():
+            match = _ID_SUFFIX_RE.fullmatch(candidate)
+            if match is None:
+                continue
+            if len(match.group(2)) > 18:
+                continue
+            prefix, suffix = match.group(1), int(match.group(2))
+            if suffix > self._counters.by_prefix.get(prefix, 0):
+                self._counters.by_prefix[prefix] = suffix
+
+    def new_id(self, prefix: str) -> str:
+        """Fresh id like ``part1``/``f2``; never repeats an id already in use."""
+        if not isinstance(prefix, str) or not _ID_PREFIX_RE.fullmatch(prefix):
+            raise ValueError(f"invalid id prefix: {prefix!r}")
+        self._bump_counters_to_cover_existing_ids()
+        existing = self._all_ids()
+        while True:
+            counter = self._counters.by_prefix.get(prefix, 0) + 1
+            self._counters.by_prefix[prefix] = counter
+            candidate = f"{prefix}{counter}"
+            if candidate not in existing:
+                return candidate
+
+    def add_part(self, name: str, id: str | None = None) -> Part:
+        """Append a part; id defaults to ``new_id("part")``; duplicates raise."""
+        _check_non_empty_str(name, "part name")
+        if id is None:
+            part = Part(id=self.new_id("part"), name=name)
+        else:
+            _check_clean_str(id, "part id")
+            _ensure_unique_id("part", {part.id: part for part in self.parts}, id)
+            part = Part(id=id, name=name)
+        self.parts.append(part)
+        self._bump_counters_to_cover_existing_ids()
+        return part
+
+    def remove_part(self, part_id: str) -> Part:
+        """Remove and return the part ``part_id``; KeyError when missing."""
+        part = self.get_part(part_id)
+        self.parts.remove(part)
+        return part
+
+    def get_part(self, part_id: str) -> Part:
+        """Return the part ``part_id``; KeyError when missing."""
+        for part in self.parts:
+            if part.id == part_id:
+                return part
+        raise KeyError(f"unknown part id: {part_id!r}")
+
+    def rebuild_all(self) -> dict[str, RebuildResult]:
+        """Rebuild every part, keyed by part id."""
+        return {part.id: part.rebuild() for part in self.parts}
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe dict; counters survive roundtrips so ids never repeat."""
+        self._bump_counters_to_cover_existing_ids()
+        return {
+            "name": self.name,
+            "counters": dict(self._counters.by_prefix),
+            "parts": [part.to_dict() for part in self.parts],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Document":
+        """Deserialize; missing name/counters/parts use defaults."""
+        if not isinstance(d, dict):
+            raise ValueError(f"document record must be an object, got {type(d).__name__}")
+        document = cls(name=d.get("name", "未命名"))
+        counters = d.get("counters", {})
+        if not isinstance(counters, dict):
+            raise ValueError("document record: counters must be an object")
+        for key, value in counters.items():
+            if not isinstance(key, str):
+                raise ValueError("document record: counters keys must be strings")
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(
+                    f"document record: counters[{key!r}] must be a non-negative integer,"
+                    f" got {value!r}"
+                )
+        document._counters.by_prefix = dict(counters)
+        parts = d.get("parts", [])
+        if not isinstance(parts, list):
+            raise ValueError("document record: parts must be a list")
+        for item in parts:
+            part = Part.from_dict(item)
+            _ensure_unique_id("part", {p.id: p for p in document.parts}, part.id)
+            document.parts.append(part)
+        document._bump_counters_to_cover_existing_ids()
+        return document
+
+    def load_state(self, d: dict[str, Any]) -> None:
+        """Replace contents in place from ``d`` (same object kept, for undo)."""
+        replacement = Document.from_dict(d)
+        self.name = replacement.name
+        self.parts = replacement.parts
+        self._counters = replacement._counters
+
+    def add_listener(self, cb: Callable[[Document], None]) -> None:
+        """Register a change listener; listener exceptions are logged, not fatal."""
+        self._listeners.append(cb)
+
+    def remove_listener(self, cb: Callable[[Document], None]) -> None:
+        """Remove a listener; ValueError with the callback when not registered."""
+        try:
+            self._listeners.remove(cb)
+        except ValueError:
+            raise ValueError(f"listener not registered: {cb!r}") from None
+
+    def notify(self) -> None:
+        """Call all listeners in order; one failing listener must not stop the rest."""
+        for listener in list(self._listeners):
+            try:
+                listener(self)
+            except Exception:
+                _logger.exception("document listener raised: %r", listener)
