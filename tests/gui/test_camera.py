@@ -197,6 +197,10 @@ def _scene_with_box_viewport_pixels(view):
     # Attach the window and render it before set_view: ResetCamera needs the
     # final window aspect ratio.
     window.AddRenderer(scene.renderer)
+    # Datum actors (on by default, later resized to the model) must be absent
+    # from both baseline and model renders.
+    for kind in ("origin", "planes", "axes"):
+        scene.datum.set_visible(kind, False)
     window.Render()
     baseline = _window_pixels(window)
 

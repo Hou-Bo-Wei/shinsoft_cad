@@ -73,6 +73,17 @@ class ViewportWidget(QWidget):
             self._axes_marker.EnabledOff()
         self.render()
 
+    DATUM_KINDS = ("origin", "planes", "axes")
+
+    def set_datum_visible(self, kind: str, visible: bool) -> None:
+        """Toggle one datum display group and redraw."""
+        self.scene.datum.set_visible(kind, visible)
+        self.render()
+
+    def is_datum_visible(self, kind: str) -> bool:
+        """Visibility flag of one datum display group."""
+        return self.scene.datum.is_visible(kind)
+
     def render(self) -> None:
         self._vtk_widget.GetRenderWindow().Render()
 

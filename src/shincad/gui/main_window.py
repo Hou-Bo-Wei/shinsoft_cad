@@ -74,6 +74,22 @@ class MainWindow(QMainWindow):
             self.standard_view_actions[name] = action
         self._add_enabled(view_menu, "等角視圖", self.viewport.iso_view)
 
+        self.datum_actions: dict[str, QAction] = {}
+        datum_labels = (
+            ("origin", "顯示原點"),
+            ("planes", "顯示基準面"),
+            ("axes", "顯示座標軸（模型空間）"),
+        )
+        for kind, label in datum_labels:
+            action = self._add_enabled(
+                view_menu,
+                label,
+                lambda checked=False, k=kind: self.viewport.set_datum_visible(k, checked),
+            )
+            action.setCheckable(True)
+            action.setChecked(True)
+            self.datum_actions[kind] = action
+
         help_menu = self.menuBar().addMenu("說明")
         self._add_enabled(help_menu, "關於", self._about)
 

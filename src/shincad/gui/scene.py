@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import vtk
 from vtkmodules.util import numpy_support
 
 from shincad.gui.camera import apply_standard_view
+from shincad.gui.datum import DEFAULT_HALF_EXTENT, DatumDisplay
 from shincad.kernel.mesh import tessellate
 
 
@@ -41,6 +44,33 @@ class Scene:
         self.renderer.SetBackground2(top)
         self.renderer.GradientBackgroundOn()
         self._actors: list = []
+        self.datum = DatumDisplay(self.renderer)
+
+    def model_bounds(self) -> tuple[float, float, float, float, float, float] | None:
+        """Bounds of the currently shown model actors (None when empty)."""
+        if not self._actors:
+            return None
+        minimum = [math.inf] * 3
+        maximum = [-math.inf] * 3
+        for actor in self._actors:
+            bounds = actor.GetBounds()
+            if bounds is None:
+                continue
+            for axis in range(3):
+                minimum[axis] = min(minimum[axis], bounds[2 * axis])
+                maximum[axis] = max(maximum[axis], bounds[2 * axis + 1])
+        if any(math.isinf(value) for value in minimum):
+            return None
+        return (minimum[0], maximum[0], minimum[1], maximum[1], minimum[2], maximum[2])
+
+    def update_datum_size(self) -> None:
+        """Size the datum display to the model bounds (default when empty)."""
+        bounds = self.model_bounds()
+        if bounds is None:
+            self.datum.set_size(DEFAULT_HALF_EXTENT)
+            return
+        extent = max(abs(value) for value in bounds)
+        self.datum.set_size(max(10.0, 1.2 * extent))
 
     def show_shape(
         self,
@@ -94,11 +124,13 @@ class Scene:
         edge_actor.GetProperty().SetLineWidth(edge_line_width)
         self.renderer.AddActor(edge_actor)
         self._actors.append(edge_actor)
+        self.update_datum_size()
 
     def clear(self) -> None:
         for actor in list(self._actors):
             self.renderer.RemoveActor(actor)
         self._actors.clear()
+        self.update_datum_size()
 
     def actor_count(self) -> int:
         return len(self._actors)
