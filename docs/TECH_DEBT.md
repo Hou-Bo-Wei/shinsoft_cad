@@ -48,3 +48,9 @@
 - `test_kernel_must_not_import_core` 只檢查絕對 import，沒涵蓋相對 import（`from ..core import ...`）。
 - `fileio` 的 `NotImplementedError` 轉換與 `RuntimeError` 等價（子類別），無法以測試區分，僅作文件用途。
 - 暫存檔放在目標同資料夾（為了原子 `os.replace`）；唯讀目錄會得到 `FileFormatError`/`ExportError`，不會退回系統暫存。
+
+## M4-0（幾何選取器 `kernel/selectors.py`）
+- 突變測試（149 個）殘留存活 23 個，多為容差等級的細節，行為已由 539 個測試、約 6 萬次 fuzz 與新舊版 2500 組等價比對支撐：
+  `normal`/`axis_parallel`/`side` 預設 `angle_tol` 放寬 10 倍或縮小到 0.1° 沒有測試失敗（`g07`/`g11`/`g14`/`y02`）；`side` 與 `extreme` 的並列容差（`i06`/`i10`/`y08`）；`near` 在 dist=0 時的容差下限（`y03`）；邊的 `in_box` 永遠不命中（`h10`）與 `_in_range` 上界容差（`h12`）；`index` 差一（`j03`）；`on_face` 改 AND 語意（`j05`）；`pick.nth` 接受 bool（`k04`）；`between_faces` 深度防護（`l04`）；`in_box.max`、`between_faces` 元素型別、面選取器接受 `on_face` 的驗證（`m10`/`m12`/`m13`）；`face_edges`/`edge_by_index` 快取（`f05`/`f06`）。`d02`/`m16`/`y07` 為等價突變。
+- 另有 21 個突變因 fix2a 改了程式碼而找不到錨點，未重新評估。
+- 同一個 dict 重複引用（DAG）靠節點預算 10000 防護；純 JSON 輸入不會遇到。

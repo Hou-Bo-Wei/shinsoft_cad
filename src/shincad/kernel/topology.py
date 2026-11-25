@@ -208,7 +208,11 @@ def _edge_to_face_indices(shape: cadquery.Shape) -> dict[int, tuple[int, ...]]:
     for edge_index, edge in enumerate(shape.Edges()):
         ancestors = ancestor_map.FindFromKey(edge.wrapped)
         indices: list[int] = []
-        for occ_face in ancestors:
+        # Stepping by Size() avoids the StopIteration that ends a plain
+        # ``for`` over an OCP list; that exception is costly (~0.4 s for 600 edges).
+        iterator = iter(ancestors)
+        for _ in range(ancestors.Size()):
+            occ_face = next(iterator)
             face_ds = TopoDS.Face_s(occ_face)
             face_index = face_map.FindIndex(face_ds) - 1
             if face_index >= 0:
