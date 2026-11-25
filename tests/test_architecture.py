@@ -31,3 +31,20 @@ def test_no_gui_imports_in_lower_layers(path):
     roots = _imports_of(tree)
     bad = sorted(set(roots) & BANNED_MODULES)
     assert not bad, f"{path} imports banned modules: {bad}"
+
+
+def test_kernel_must_not_import_core():
+    """kernel is below core in the dependency direction and must not import it."""
+    kernel_dir = SRC / "kernel"
+    violations = []
+    for path in kernel_dir.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "shincad.core" or alias.name.startswith("shincad.core."):
+                        violations.append(f"{path.name}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                if node.module == "shincad.core" or node.module.startswith("shincad.core."):
+                    violations.append(f"{path.name}: from {node.module} import ...")
+    assert not violations, f"kernel files import shincad.core: {violations}"

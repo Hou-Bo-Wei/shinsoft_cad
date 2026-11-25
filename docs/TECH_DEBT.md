@@ -41,3 +41,10 @@
 - `tessellate_faces` 會對傳入形狀執行 `BRepTools.Clean_s`（清掉既有網格再重建，避免容差被快取忽略）；呼叫端若依賴形狀上既有的三角化要注意。
 - 測試把三角形數寫死（`[124, 2162]`、1260 等），換 OCCT 版本可能需要更新；退化三角形門檻 5e-13 與 1e-12 的差別在真實網格測不出來（需要合成三角形）。
 - 球極點法向用「兩個一階偏導叉積 < 1e-9 視為奇異點，走鄰接面法向修復」處理；其他奇異曲面（圓錐頂點、圓環退化點）已測，但沒有窮舉所有曲面型態。
+
+## M1-5（.shcad 存讀檔 / 匯出）
+- 讀檔含重建：50 零件 × 10 特徵約 6 秒，幾乎都是重建時間（IO 約 20 ms）；大型文件時考慮背景載入或快取形狀。
+- STEP 寫出狀態檢查只以 fake writer 驗證（真 OCC 寫出失敗難以重現）。
+- `test_kernel_must_not_import_core` 只檢查絕對 import，沒涵蓋相對 import（`from ..core import ...`）。
+- `fileio` 的 `NotImplementedError` 轉換與 `RuntimeError` 等價（子類別），無法以測試區分，僅作文件用途。
+- 暫存檔放在目標同資料夾（為了原子 `os.replace`）；唯讀目錄會得到 `FileFormatError`/`ExportError`，不會退回系統暫存。
