@@ -54,3 +54,15 @@
   `normal`/`axis_parallel`/`side` 預設 `angle_tol` 放寬 10 倍或縮小到 0.1° 沒有測試失敗（`g07`/`g11`/`g14`/`y02`）；`side` 與 `extreme` 的並列容差（`i06`/`i10`/`y08`）；`near` 在 dist=0 時的容差下限（`y03`）；邊的 `in_box` 永遠不命中（`h10`）與 `_in_range` 上界容差（`h12`）；`index` 差一（`j03`）；`on_face` 改 AND 語意（`j05`）；`pick.nth` 接受 bool（`k04`）；`between_faces` 深度防護（`l04`）；`in_box.max`、`between_faces` 元素型別、面選取器接受 `on_face` 的驗證（`m10`/`m12`/`m13`）；`face_edges`/`edge_by_index` 快取（`f05`/`f06`）。`d02`/`m16`/`y07` 為等價突變。
 - 另有 21 個突變因 fix2a 改了程式碼而找不到錨點，未重新評估。
 - 同一個 dict 重複引用（DAG）靠節點預算 10000 防護；純 JSON 輸入不會遇到。
+
+## M5-1（LLM 用戶端 `llm/client.py`）
+獨立審核（Sonnet）驗證過、尚未修的 low 項目（medium 的 `list_models` 外洩內部重試訊號、`error.code` 的 `ValueError`、`Transfer-Encoding: gzip, chunked` 已修）：
+- 伺服器用 JSON 跳脫形式（`\/`、`/`）回顯 API key，且欄位不是 `error.message`/`message`（例如 FastAPI 的 `detail`）時，`_key_forms` 沒涵蓋，key 會出現在例外訊息。修法：補 `json.dumps(key)` 形式，或 fallback 先 `json.loads` 再遮蔽字串。
+- `base_url` 內含帳密（userinfo）：`to_dict()`／`save_config(include_key=False)` 會把它寫進檔案，client 實際請求又靜默丟掉；`urlsplit` 的 NFKC 驗證失敗訊息會帶整個 netloc。修法：驗證時直接拒絕含 userinfo 的 URL，訊息用固定文字。
+- 串流 tool call 以 `index` 合併：多個 call 全用 `index:0` 但 id 不同時只剩第一個。修法：同 index 收到不同的非空新 id 視為新 call（尚未確認目標伺服器 LiteLLM + GLM 會不會這樣送）。
+- chunk 大小行沒有長度上限（25 MiB 無換行垃圾會全部緩衝）；大小行接受 `5_b`、`+5b`、`0x5b`。
+- 取消發生在 DNS 階段時，helper 執行緒之後仍會連線（短命連線，`ResourceWarning`）。
+- 連線後 `settimeout(0.05)` 也套用在送出 payload：Linux 上大 payload 遇到慢伺服器會誤報逾時（Windows 不受影響）；5-4 要送截圖給 VLM 或跨平台打包前要處理。
+- 非串流 `chat()` 收到 204 要等滿 `timeout_read`；`stream()` 的未知參數延遲到第一次 `next()` 才丟 `TypeError`；非串流接受 `finish_reason == "tool_calls"` 卻沒有 tool_calls（串流會拒絕）。
+- SSE：單獨 CR 結尾的行、多行 `data:` 事件不合併（OpenAI/LiteLLM 實務上不會送）。
+- 測試缺口：HTTPS 成功路徑、JSON 訊息／串流錯誤路徑的「先遮蔽再截斷」、`_chunked_chunks` 結尾 CRLF 檢查、`quote(key)` 與非 ASCII 金鑰。
