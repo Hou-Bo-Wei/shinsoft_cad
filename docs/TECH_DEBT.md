@@ -36,3 +36,8 @@
 - 每個指令對整棵樹重建兩次（handler 內 `part.rebuild()` 加 Session 的 `rebuild_all()`），依規格所致；大型零件（30 ms/步）時再優化。
 - `Session.execute` 的 schema 驗證訊息夾帶英文原因（`SchemaError` 來自 `core/schema.py`）；`CommandResult.to_dict()` 不檢查 `data` 可否 JSON 序列化。
 - `end_group` 忘記呼叫時沒有自動重設手段（已提供 `in_group`/`abort_group`，GUI/LLM 層要記得在例外時呼叫）。
+
+## M2-4a（網格 / 拓撲）
+- `tessellate_faces` 會對傳入形狀執行 `BRepTools.Clean_s`（清掉既有網格再重建，避免容差被快取忽略）；呼叫端若依賴形狀上既有的三角化要注意。
+- 測試把三角形數寫死（`[124, 2162]`、1260 等），換 OCCT 版本可能需要更新；退化三角形門檻 5e-13 與 1e-12 的差別在真實網格測不出來（需要合成三角形）。
+- 球極點法向用「兩個一階偏導叉積 < 1e-9 視為奇異點，走鄰接面法向修復」處理；其他奇異曲面（圓錐頂點、圓環退化點）已測，但沒有窮舉所有曲面型態。
