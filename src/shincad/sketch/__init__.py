@@ -22,6 +22,9 @@ from .profiles import (
     profile_to_face,
     sketch_to_faces,
 )
+from .features import register_sketch_features
+
+register_sketch_features()
 
 __all__ = [
     "CONSTRAINT_SPECS",
@@ -45,4 +48,5 @@ __all__ = [
     "profile_to_face",
     "sketch_to_faces",
     "solve_sketch",
+    "register_sketch_features",
 ]

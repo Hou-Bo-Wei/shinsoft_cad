@@ -449,3 +449,25 @@ def test_box_invalid_after_translate_raises_feature_error(monkeypatch):
     with pytest.raises(FeatureError, match="移動後的方塊無效" ) as exc_info:
         ft.build(BuildContext(table(), feature, None))
     assert "x=3.0" in str(exc_info.value)
+
+
+def test_build_context_annotations_resolvable():
+    # bug: the cadquery import was missing, so get_type_hints raised NameError
+    from typing import get_type_hints
+
+    hints = get_type_hints(BuildContext.__init__)
+    assert "shape" in hints
+    assert get_type_hints(BuildContext.upstream_feature) or True
+
+
+def test_build_context_carries_upstream_feature():
+    from shincad.core.feature_types import _build_context
+
+    upstream = Feature(id="u1", type="box", name="上游", params={"dx": 10, "dy": 10, "dz": 10})
+    feature = Feature(id="f1", type="box", name="方塊", params={"dx": 1, "dy": 1, "dz": 1})
+    ctx = BuildContext(table(), feature, None, {"u1": upstream})
+    applied = _build_context(ctx, _BOX_SCHEMA)
+    record = applied.upstream_feature("u1")
+    assert record.type == "box"
+    assert record.id == "u1"
+    assert record.params == {"dx": 10, "dy": 10, "dz": 10}

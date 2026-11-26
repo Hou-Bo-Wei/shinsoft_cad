@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import cadquery
 
+from shincad import _plugins
 from shincad.core.params import ParameterError, ParameterTable
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "get_feature_type",
     "list_feature_types",
     "register_feature_type",
+    "unknown_type_message",
 ]
 
 
@@ -80,18 +82,69 @@ class Feature:
         )
 
 
+class _UpstreamRecords(Mapping[str, Feature]):
+    """Read-only view of earlier feature records; every access returns a copy.
+
+    Handing out the stored records would let one feature type change what the
+    later ones read.
+    """
+
+    def __init__(self, records: Mapping[str, Feature]) -> None:
+        self._records = dict(records)
+
+    def __getitem__(self, feature_id: str) -> Feature:
+        return copy.deepcopy(self._records[feature_id])
+
+    def __contains__(self, feature_id: object) -> bool:
+        return feature_id in self._records
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._records)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
 class BuildContext:
-    """Per-feature build context: current shape, feature, parameter table."""
+    """Per-feature build context: current shape, feature, parameter table.
+
+    ``upstream`` maps feature id -> record of every earlier feature that built
+    successfully in the same rebuild pass. Each access (indexing, ``get``,
+    ``values``, ``upstream_feature``) returns a fresh deep copy, so changes to
+    it reach neither the document nor any other reader. ``upstream_feature``
+    raises ``FeatureError`` when the id is missing.
+    """
 
     def __init__(
         self,
         params: ParameterTable,
         feature: Feature,
         shape: cadquery.Shape | None,
+        upstream: Mapping[str, Feature] | None = None,
+        unavailable_reason: Callable[[str], str] | None = None,
     ) -> None:
         self.table = params
         self.feature = feature
         self.shape = shape
+        # an existing view is reused: rewrapping it would copy every record
+        self.upstream: Mapping[str, Feature] = (
+            upstream
+            if isinstance(upstream, _UpstreamRecords)
+            else _UpstreamRecords(upstream or {})
+        )
+        self.unavailable_reason = unavailable_reason
+
+    def upstream_feature(self, feature_id: str) -> Feature:
+        """Return a deep copy of the successful earlier feature with ``feature_id``."""
+        if not isinstance(feature_id, str) or feature_id not in self.upstream:
+            raise FeatureError(self._missing_message(feature_id))
+        return self.upstream[feature_id]
+
+    def _missing_message(self, feature_id: object) -> str:
+        prefix = f"特徵 {self.feature.name!r} 找不到上游特徵 {feature_id!r}"
+        if self.unavailable_reason is not None:
+            return f"{prefix}（{self.unavailable_reason(str(feature_id))}）"
+        return f"{prefix}（不存在、不是先前的特徵，或該特徵未成功建構）"
 
     def num(self, key: str, default: float | None = None) -> float:
         """Evaluate ``feature.params[key]`` via the table; FeatureError on failure."""
@@ -150,12 +203,18 @@ def _require_finite(value: float, key: str, feature_name: str) -> float:
 
 @dataclass(frozen=True)
 class FeatureType:
-    """Registered feature behavior: display label, params schema, build callable."""
+    """Registered feature behavior: display label, params schema, build callable.
+
+    ``produces_geometry`` is False for feature types that only record data
+    (e.g. a sketch); their build never sees shape combination and a
+    successful build keeps the current shape unchanged.
+    """
 
     name: str
     label: str
     schema: dict
-    build: Callable[[BuildContext], cadquery.Shape]
+    build: Callable[[BuildContext], Any]
+    produces_geometry: bool = True
 
 
 _REGISTRY: dict[str, FeatureType] = {}
@@ -171,12 +230,26 @@ def register_feature_type(ft: FeatureType, *, replace: bool = False) -> None:
 
 
 def get_feature_type(name: str) -> FeatureType:
-    """Look up a registered feature type; raises KeyError when unknown."""
+    """Look up a registered feature type; raises KeyError when unknown.
+
+    The first lookup loads deferred plugin packages (e.g. sketch/extrude).
+    """
+    # a type that is already there must not pay for retrying a broken plugin
+    known = isinstance(name, str) and name in _REGISTRY
+    _plugins.ensure_loaded(retry_failed=not known)
     if not isinstance(name, str) or name not in _REGISTRY:
         raise KeyError(f"unknown feature type: {name!r}")
     return _REGISTRY[name]
 
 
+def unknown_type_message(name: str) -> str:
+    """User-facing reason for a missing feature type, with any plugin failure."""
+    message = f"未知的特徵型別 '{name}'"
+    failures = _plugins.load_failure_summary()
+    return f"{message}（{failures}）" if failures else message
+
+
 def list_feature_types() -> list[FeatureType]:
     """Return all registered feature types in registration order."""
+    _plugins.ensure_loaded()
     return list(_REGISTRY.values())

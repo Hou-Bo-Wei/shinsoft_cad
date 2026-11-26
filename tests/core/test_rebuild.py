@@ -11,9 +11,11 @@ import cadquery
 import pytest
 
 import shincad.core  # noqa: F401  (import registers built-in feature types)
+import shincad.sketch  # noqa: F401  (import registers sketch/extrude feature types)
 from shincad.core import features
 from shincad.core.document import FeatureStatus, Part
-from shincad.core.features import Feature, FeatureError, FeatureType, register_feature_type
+from shincad.core.features import BuildContext, Feature, FeatureError, FeatureType, register_feature_type
+from shincad.core.params import ParameterTable
 
 
 def make_box(fid: str = "f1", dx: float = 10, dy: float = 10, dz: float = 10) -> Feature:
@@ -522,4 +524,479 @@ def test_rebuild_statuses_order_matches_features():
 
 
 def test_registry_has_only_builtin_types_after_all_tests():
-    assert set(features._REGISTRY) == {"box", "cylinder"}
+    # sketch/extrude are official built-ins from shincad.sketch (registered on
+    # package import), so the check still guards only against leftover test types.
+    assert set(features._REGISTRY) == {"box", "cylinder", "sketch", "extrude"}
+
+
+# ---------------------------------------------------------------------------
+# BuildContext.upstream / produces_geometry (Task 4-1, spec section 1)
+# ---------------------------------------------------------------------------
+
+
+def test_rebuild_upstream_records_only_successful_predecessors(register_test_type):
+    captures: dict[str, BuildContext] = {}
+
+    def capture_build(ctx):
+        captures[ctx.feature.id] = ctx
+        return cadquery.Workplane("XY").box(10, 10, 10).val()
+
+    probe = register_test_type(capture_build)
+    part = Part(id="p1", name="上")
+    part.features.append(make_box("f1"))
+    part.features.append(make_cyl("c1", mode="cut", center={"x": 5, "y": 5}))
+    part.rebuild()
+    part.features.append(Feature(id="p1x", type=probe, name="探", params={}))
+    part.features.append(make_box("f3", dx=1, dy=1, dz=1))
+    part.features.append(make_box("f4", dx=1, dy=1, dz=1))  # same shape after cut
+    part.features[1].suppressed = True  # only f1 stays successful before probe
+    result = part.rebuild()
+    assert result.ok
+    assert result.statuses["p1x"].state == "ok"
+    ctx = captures["p1x"]
+    assert set(ctx.upstream) == {"f1"}  # c1 suppressed, f3/f4 come after
+    record = ctx.upstream_feature("f1")
+    assert record.type == "box"
+    assert record.params == {"dx": 10, "dy": 10, "dz": 10}
+
+
+def test_rebuild_upstream_record_is_a_copy(register_test_type):
+    captures: list[BuildContext] = []
+
+    def mutating_probe(ctx):
+        captures.append(ctx)
+        record = ctx.upstream_feature("f1")
+        record.params["dx"] = 999
+        record.name = "改過的"
+        return cadquery.Workplane("XY").box(1, 1, 1).val()
+
+    probe = register_test_type(mutating_probe)
+    part = Part(id="p1", name="副")
+    part.features.append(make_box("f1"))
+    part.features.append(Feature(id="p1x", type=probe, name="改", params={}))
+    result = part.rebuild()
+    assert result.ok
+    assert result.statuses["p1x"].state == "ok"
+    # The handed-out record is a copy: not the document's Feature object, and
+    # the document record was never touched by the mutation.
+    record = captures[0].upstream_feature("f1")
+    assert record is not part.features[0]
+    assert part.features[0].name == "box-f1"
+    assert part.features[0].params == {"dx": 10, "dy": 10, "dz": 10}
+
+
+def test_rebuild_upstream_feature_missing_id_message(register_test_type):
+    def probe_build(ctx):
+        ctx.upstream_feature("不存在")
+        return cadquery.Workplane("XY").box(1, 1, 1).val()
+
+    probe = register_test_type(probe_build)
+    part = Part(id="p1", name="缺")
+    part.features.append(Feature(id="f1", type=probe, name="查", params={}))
+    result = part.rebuild()
+    assert result.statuses["f1"].state == "error"
+    assert "找不到上游特徵 '不存在'" in result.statuses["f1"].message
+
+
+def test_upstream_feature_returns_deep_copies_each_time(register_test_type):
+    captures: list[BuildContext] = []
+
+    def mutating_probe(ctx):
+        captures.append(ctx)
+        record = ctx.upstream_feature("f1")
+        record.params["nested"] = {"deep": [1]}
+        record.params["dx"] = 999
+        return cadquery.Workplane("XY").box(1, 1, 1).val()
+
+    probe = register_test_type(mutating_probe, name="test_deep_probe")
+    part = Part(id="p1", name="deepcopy")
+    part.features.append(make_box("f1"))
+    part.features.append(Feature(id="p1x", type=probe, name="probe", params={}))
+    result = part.rebuild()
+    assert result.ok
+    assert result.statuses["p1x"].state == "ok"
+
+    # the document feature record was never touched
+    assert part.features[0].params["dx"] == 10
+    assert "nested" not in part.features[0].params
+
+
+def test_produces_geometry_false_keeps_shape_none(register_test_type):
+    builds: list[BuildContext] = []
+
+    def data_build(ctx):
+        builds.append(ctx)
+        return {"recorded": True}
+
+    data_type = FeatureType(
+        name="test_data",
+        label="資料",
+        schema={"type": "object", "properties": {}},
+        build=data_build,
+        produces_geometry=False,
+    )
+    register_feature_type(data_type, replace=True)
+    try:
+        part = Part(id="p1", name="紀")
+        part.features.append(Feature(id="d1", type="test_data", name="紀錄", params={}))
+        result = part.rebuild()
+        assert result.ok
+        assert result.statuses["d1"] == FeatureStatus(state="ok")
+        assert part.shape is None  # no geometry type ran; nothing to build
+        assert [fid for fid, _ in result.errors] == []
+    finally:
+        features._REGISTRY.pop("test_data", None)
+
+
+def test_produces_geometry_none_return_is_still_error(register_test_type):
+    none_type = register_test_type(lambda ctx: None, name="test_none_geom")
+    part = Part(id="p1", name="實")
+    part.features.append(Feature(id="n1", type=none_type, name="空", params={}))
+    result = part.rebuild()
+    assert result.statuses["n1"].state == "error"
+    assert result.statuses["n1"].message == "特徵未回傳有效的實體"
+    assert part.shape is None
+
+
+def test_upstream_excludes_errored_and_rolled_back_features(register_test_type):
+    captures: list[BuildContext] = []
+
+    def capture_build(ctx):
+        captures.append(ctx)
+        return cadquery.Workplane("XY").box(1, 1, 1).val()
+
+    def failing_build(ctx):
+        raise FeatureError("刻意失敗")
+
+    probe = register_test_type(capture_build, name="test_up_probe")
+    breaker = register_test_type(failing_build, name="test_up_breaker")
+    rollback_probe = register_test_type(capture_build, name="test_up_probe2")
+    part = Part(id="p1", name="濾")
+    part.features.append(make_box("f1"))
+    part.features.append(Feature(id="bad", type=breaker, name="壞", params={}))
+    part.features.append(make_box("after_bad", dx=1, dy=1, dz=1))
+    part.features.append(Feature(id="probe", type=probe, name="探", params={}))
+    part.features.append(make_box("tail", dx=1, dy=1, dz=1))
+    part.set_rollback(4)  # "tail" is rolled back, nothing else
+    result = part.rebuild()
+    assert result.statuses["bad"].state == "error"
+    assert result.statuses["tail"].state == "rolled_back"
+    assert result.statuses["probe"].state == "ok"
+    # f1 (success) and after_bad (success) are upstream; bad is not in the map
+    # and upstream_feature() reports it as missing.
+    assert set(captures[0].upstream) == {"f1", "after_bad"}
+    with pytest.raises(FeatureError, match="找不到上游特徵 'bad'"):
+        captures[0].upstream_feature("bad")
+
+
+def test_build_context_legacy_call_still_works():
+    """BuildContext(table, feature, shape) without upstream, as before Task 4-1."""
+    table = ParameterTable()
+    feature = make_box("f1")
+    ctx = BuildContext(table, feature, None)
+    assert ctx.shape is None
+    assert ctx.upstream == {}
+    with pytest.raises(FeatureError, match="找不到上游特徵"):
+        ctx.upstream_feature("anything")
+    old_style = BuildContext(table, feature, None, None)
+    assert old_style.upstream == {}
+
+
+def test_missing_upstream_message_says_why(register_test_type):
+    """Rebuild explains why a referenced feature id is not available (t41b-5)."""
+    captures: dict[str, BuildContext] = {}
+
+    def probe_build(ctx):
+        captures[ctx.feature.id] = ctx
+        return cadquery.Workplane("XY").box(1, 1, 1).val()
+
+    def failing_build(ctx):
+        raise FeatureError("刻意失敗")
+
+    probe = register_test_type(probe_build, name="test_why_probe")
+    breaker = register_test_type(failing_build, name="test_why_breaker")
+    part = Part(id="p1", name="why")
+    part.features.append(make_box("f1"))
+    part.features.append(Feature(id="bad", type=breaker, name="壞", params={}))
+    part.features.append(make_box("after_bad", dx=1, dy=1, dz=1))
+    part.features[2].suppressed = True
+    part.features.append(Feature(id="probe_pre_bad", type=probe, name="探A", params={}))
+    part.features.append(make_box("tail", dx=1, dy=1, dz=1))
+    part.set_rollback(4)  # "tail" (index 5) is behind the rollback bar
+    result = part.rebuild()
+    assert result.statuses["probe_pre_bad"].state == "ok"
+    assert result.statuses["tail"].state == "rolled_back"
+    ctx = captures["probe_pre_bad"]
+
+    # nonexistent id (fallback message: id not in the feature list)
+    with pytest.raises(FeatureError, match="不存在、不是先前的特徵"):
+        ctx.upstream_feature("Ghost")
+    # a feature behind the rollback bar (tail index 5, rollback 4)
+    with pytest.raises(FeatureError, match="在回溯棒之後"):
+        ctx.upstream_feature("tail")
+    # suppressed features are skipped too
+    with pytest.raises(FeatureError, match="已被抑制"):
+        ctx.upstream_feature("after_bad")
+    # a feature that failed to build
+    with pytest.raises(FeatureError, match="本身建構失敗"):
+        ctx.upstream_feature("bad")
+
+    # a future feature, after the current one, with no rollback bar involved
+    future = Part(id="p2", name="future")
+    future.features.append(Feature(id="f1", type=probe, name="探B", params={}))
+    future.features.append(make_box("later", dx=1, dy=1, dz=1))
+    future.rebuild()
+    fut_ctx = captures["f1"]
+    with pytest.raises(FeatureError, match="排在本特徵之後"):
+        fut_ctx.upstream_feature("later")
+
+
+def _rectangle_sketch_dict() -> dict:
+    from shincad.sketch.model import Sketch, SketchPlane
+
+    sketch = Sketch(SketchPlane.named("top"))
+    sketch.add_rectangle(0, 0, 4, 4)
+    return sketch.to_dict()
+
+
+def _sketch_feature(fid: str, sketch_dict: dict | None = None) -> Feature:
+    return Feature(
+        id=fid,
+        type="sketch",
+        name=f"sk-{fid}",
+        params={"sketch": sketch_dict or _rectangle_sketch_dict()},
+    )
+
+
+def _extrude_feature(fid: str, sketch_id: str, depth: float = 3.0) -> Feature:
+    return Feature(
+        id=fid,
+        type="extrude",
+        name=f"ex-{fid}",
+        params={"sketch": sketch_id, "depth": depth},
+    )
+
+
+def test_extrude_missing_sketch_message_says_why():
+    """The real extrude feature reports why its sketch is unavailable (t41c)."""
+    from shincad.core.features import get_feature_type
+
+    break_cause: list[str] = ["二次"]
+
+    def break_sketch(ctx) -> None:
+        # the sketch feature builds fine by itself; we break it to force errors
+        raise FeatureError(f"刻意失敗：{break_cause[0]}")
+
+    extrude_ft = get_feature_type("extrude")
+    sketch_ft = get_feature_type("sketch")
+
+    # 1) sketch suppressed -> 已被抑制
+    part = Part(id="p1", name="壓")
+    part.features.append(_sketch_feature("sk1"))
+    part.features.append(_extrude_feature("ex1", "sk1"))
+    part.features[0].suppressed = True
+    result = part.rebuild()
+    assert result.statuses["ex1"].state == "error"
+    assert "已被抑制" in result.statuses["ex1"].message
+    assert part.shape is None
+    part.features[0].suppressed = False
+
+    # sketch failed first so later cases share this part
+    sketch_broken = FeatureType(
+        name="sketch",
+        label=sketch_ft.label,
+        schema=sketch_ft.schema,
+        build=break_sketch,
+        produces_geometry=False,
+    )
+    register_feature_type(sketch_broken, replace=True)
+    try:
+        # 2) sketch build failed -> 本身建構失敗（…），detail reaches the message
+        result = part.rebuild()
+        assert result.statuses["sk1"].state == "error"
+        assert result.statuses["ex1"].state == "error"
+        assert "刻意失敗：二次" in result.statuses["ex1"].message
+        exp = result.statuses["ex1"].message
+        assert "本身建構失敗" in exp
+    finally:
+        register_feature_type(sketch_ft, replace=True)
+
+    # 3) sketch behind the rollback bar -> 在回溯棒之後
+    #    (the extrude stays active only when it comes before the sketch)
+    bar = Part(id="p2", name="棒")
+    bar.features.append(_extrude_feature("ex2", "sk2"))
+    bar.features.append(_sketch_feature("sk2"))
+    bar.set_rollback(1)
+    result = bar.rebuild()
+    assert result.statuses["sk2"].state == "rolled_back"
+    assert result.statuses["ex2"].state == "error"
+    assert "在回溯棒之後" in result.statuses["ex2"].message
+
+    # 4) sketch after the extrude -> 排在本特徵之後
+    reordered = Part(id="p3", name="序")
+    reordered.features.append(_extrude_feature("ex3", "sk3"))
+    reordered.features.append(_sketch_feature("sk3"))
+    result = reordered.rebuild()
+    assert result.statuses["ex3"].state == "error"
+    assert "排在本特徵之後" in result.statuses["ex3"].message
+
+    # 5) sketch id does not exist -> fallback
+    ghost = Part(id="p4", name="無")
+    ghost.features.append(_extrude_feature("ex4", "ghost_sk"))
+    result = ghost.rebuild()
+    assert result.statuses["ex4"].state == "error"
+    assert "不存在、不是先前的特徵" in result.statuses["ex4"].message
+
+    # sanity: with everything fine the extrude builds off the sketch
+    ok_part = Part(id="p5", name="好")
+    ok_part.features.append(_sketch_feature("sk5"))
+    ok_part.features.append(_extrude_feature("ex5", "sk5"))
+    result = ok_part.rebuild()
+    assert result.ok
+    assert result.statuses["ex5"].state == "ok"
+    assert ok_part.shape is not None
+    assert math.isclose(ok_part.shape.Volume(), 4 * 4 * 3.0, rel_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# upstream records are isolated between features
+# ---------------------------------------------------------------------------
+
+
+def _unit_solid() -> cadquery.Shape:
+    return cadquery.Workplane("XY").box(1, 1, 1).val()
+
+
+def _nested_probe(fid: str, type_name: str) -> Feature:
+    return Feature(id=fid, type=type_name, name=fid, params={})
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda ctx: ctx.upstream_feature("f1").params.update(dx=999),
+        lambda ctx: ctx.upstream["f1"].params.update(dx=999),
+        lambda ctx: ctx.upstream.get("f1").params.update(dx=999),
+        lambda ctx: [record.params.update(dx=999) for record in ctx.upstream.values()],
+        lambda ctx: [record.params.update(dx=999) for _, record in ctx.upstream.items()],
+        lambda ctx: dict(ctx.upstream)["f1"].params.update(dx=999),
+    ],
+    ids=["upstream_feature", "getitem", "get", "values", "items", "dict-copy"],
+)
+def test_upstream_changes_are_invisible_to_everyone_else(register_test_type, tamper):
+    seen: list[tuple] = []
+
+    def tampering_build(ctx):
+        tamper(ctx)
+        seen.append(("same", ctx.upstream_feature("f1").params["dx"], ctx.upstream["f1"].params["dx"]))
+        return _unit_solid()
+
+    def reading_build(ctx):
+        seen.append(("later", ctx.upstream_feature("f1").params["dx"], ctx.upstream["f1"].params["dx"]))
+        return _unit_solid()
+
+    part = Part(id="p1", name="隔")
+    part.features.append(make_box("f1"))
+    part.features.append(_nested_probe("t", register_test_type(tampering_build)))
+    part.features.append(_nested_probe("r", register_test_type(reading_build)))
+    result = part.rebuild()
+    assert result.ok, result.errors
+    assert seen == [("same", 10, 10), ("later", 10, 10)]
+    assert part.features[0].params["dx"] == 10
+
+
+def test_upstream_mapping_rejects_assignment(register_test_type):
+    def assigning_build(ctx):
+        ctx.upstream["f1"] = ctx.feature
+        return _unit_solid()
+
+    part = Part(id="p1", name="唯")
+    part.features.append(make_box("f1"))
+    part.features.append(_nested_probe("t", register_test_type(assigning_build)))
+    result = part.rebuild()
+    assert result.statuses["t"].state == "error"
+    assert "does not support item assignment" in result.statuses["t"].message
+
+
+def test_upstream_record_ignores_what_its_own_build_changed(register_test_type):
+    def self_modifying_build(ctx):
+        ctx.feature.params["nested"]["values"].append("added by build")
+        ctx.feature.params["extra"] = True
+        return _unit_solid()
+
+    seen: list[dict] = []
+
+    def reading_build(ctx):
+        seen.append(ctx.upstream_feature("m").params)
+        return _unit_solid()
+
+    modifier = register_test_type(self_modifying_build)
+    part = Part(id="p1", name="自")
+    part.features.append(
+        Feature(id="m", type=modifier, name="m", params={"nested": {"values": []}})
+    )
+    part.features.append(_nested_probe("r", register_test_type(reading_build)))
+    assert part.rebuild().ok
+    assert seen == [{"nested": {"values": []}}]
+
+
+def test_upstream_record_is_a_snapshot_of_the_rebuild(register_test_type):
+    captures: list[BuildContext] = []
+
+    def capture_build(ctx):
+        captures.append(ctx)
+        return _unit_solid()
+
+    part = Part(id="p1", name="快")
+    part.features.append(make_box("f1"))
+    part.features.append(_nested_probe("c", register_test_type(capture_build)))
+    part.rebuild()
+    part.features[0].params["dx"] = 77
+    assert captures[0].upstream_feature("f1").params["dx"] == 10
+
+
+def test_later_extrude_survives_an_earlier_feature_tampering_with_its_sketch(register_test_type):
+    def tampering_build(ctx):
+        ctx.upstream["s1"].params["sketch"] = {"tampered": True}
+        return ctx.shape
+
+    part = Part(id="p1", name="拉")
+    part.features.append(_sketch_feature("s1"))
+    part.features.append(_extrude_feature("e1", "s1", depth=5.0))
+    part.features.append(_nested_probe("m", register_test_type(tampering_build)))
+    part.features.append(_extrude_feature("e2", "s1", depth=7.0))
+    result = part.rebuild()
+    assert result.ok, result.errors
+    assert math.isclose(part.shape.Volume(), 4 * 4 * 7.0, rel_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# why an upstream feature is unavailable
+# ---------------------------------------------------------------------------
+
+
+def _crashing_build(ctx):
+    raise RuntimeError("kernel exploded")
+
+
+@pytest.mark.parametrize(
+    ("build", "type_override", "expected"),
+    [
+        (_crashing_build, None, "internal error: kernel exploded"),
+        (lambda ctx: None, None, "特徵未回傳有效的實體"),
+        (None, "no_such_type_xyz", "未知的特徵型別 'no_such_type_xyz'"),
+    ],
+    ids=["internal-error", "missing-shape", "unknown-type"],
+)
+def test_upstream_reason_names_every_kind_of_failure(
+    register_test_type, build, type_override, expected
+):
+    type_name = type_override or register_test_type(build)
+    part = Part(id="p1", name="因")
+    part.features.append(Feature(id="bad", type=type_name, name="壞", params={}))
+    part.features.append(_extrude_feature("e1", "bad"))
+    result = part.rebuild()
+    assert expected in result.statuses["bad"].message
+    message = result.statuses["e1"].message
+    assert "本身建構失敗" in message
+    assert expected in message

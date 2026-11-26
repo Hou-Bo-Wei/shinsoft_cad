@@ -18,7 +18,14 @@ from typing import Any
 
 import cadquery
 
-from shincad.core.features import BuildContext, Feature, FeatureError, FeatureType, get_feature_type
+from shincad.core.features import (
+    BuildContext,
+    Feature,
+    FeatureError,
+    FeatureType,
+    get_feature_type,
+    unknown_type_message,
+)
 from shincad.core.params import ParameterTable
 from shincad.kernel.inspect import shape_summary
 
@@ -118,10 +125,43 @@ class Part:
           unexpected exception, and a non-shape build result become a
           per-feature error; the shape stays as it was and later features
           continue. The feature record passed to ``build`` is a copy, so a
-          custom type cannot mutate the stored parameters.
+          custom type cannot mutate the stored parameters. A second copy,
+          taken before the build, is what later feature types see in
+          ``BuildContext.upstream`` (only successful builds enter it).
         """
         current: cadquery.Shape | None = None
         statuses: dict[str, FeatureStatus] = {}
+        upstream: dict[str, Feature] = {}
+
+        # per-feature failure messages, only kept for the callers that follow
+        built_failure: dict[int, str] = {}
+
+        def fail(index: int, message: str) -> None:
+            statuses[self.features[index].id] = FeatureStatus(
+                state="error", message=message
+            )
+            built_failure[index] = message
+
+        def make_explainer(own_index: int) -> Callable[[str], str]:
+            # Binds the feature's own position so probes called after the loop
+            # (part.future.rebuild()) still report against the right feature.
+            def explain_unavailable(feature_id: str) -> str:
+                reason = "不存在、不是先前的特徵，或該特徵未成功建構"
+                for other_index, other in enumerate(self.features):
+                    if other.id == feature_id:
+                        if self.rollback is not None and other_index >= self.rollback:
+                            reason = "在回溯棒之後"
+                        elif other_index > own_index:
+                            reason = "排在本特徵之後"
+                        elif other.suppressed:
+                            reason = "已被抑制"
+                        elif other_index in built_failure:
+                            reason = f"本身建構失敗（{built_failure[other_index]}）"
+                        break
+                return reason
+
+            return explain_unavailable
+
         for index, feature in enumerate(self.features):
             if self.rollback is not None and index >= self.rollback:
                 statuses[feature.id] = FeatureStatus(state="rolled_back")
@@ -132,29 +172,28 @@ class Part:
             try:
                 feature_type: FeatureType = get_feature_type(feature.type)
             except KeyError:
-                statuses[feature.id] = FeatureStatus(
-                    state="error", message=f"未知的特徵型別 '{feature.type}'"
-                )
+                fail(index, unknown_type_message(feature.type))
                 continue
             try:
                 feature_copy = replace(feature, params=copy.deepcopy(feature.params))
-                context = BuildContext(self.params, feature_copy, current)
+                record = replace(feature, params=copy.deepcopy(feature.params))
+                context = BuildContext(
+                    self.params, feature_copy, current, upstream, make_explainer(index)
+                )
                 built: Any = feature_type.build(context)
             except FeatureError as exc:
-                statuses[feature.id] = FeatureStatus(state="error", message=str(exc))
+                fail(index, str(exc))
                 continue
             except Exception as exc:  # noqa: BLE001  (keep the tree alive)
-                statuses[feature.id] = FeatureStatus(
-                    state="error", message=f"internal error: {exc}"
-                )
+                fail(index, f"internal error: {exc}")
                 continue
-            if not isinstance(built, cadquery.Shape):
-                statuses[feature.id] = FeatureStatus(
-                    state="error", message="特徵未回傳有效的實體"
-                )
-                continue
-            current = built
+            if feature_type.produces_geometry:
+                if not isinstance(built, cadquery.Shape):
+                    fail(index, "特徵未回傳有效的實體")
+                    continue
+                current = built
             statuses[feature.id] = FeatureStatus(state="ok")
+            upstream[feature.id] = record
         self.shape = current
         self.statuses = statuses
         return RebuildResult(shape=current, statuses=dict(statuses))

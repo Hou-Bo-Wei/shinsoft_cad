@@ -8,8 +8,11 @@ verbatim (schema defaults are applied at build time, not storage time).
 
 from __future__ import annotations
 
+import copy
+import json
 from typing import TYPE_CHECKING
 
+from shincad._plugins import load_failure_summary
 from shincad.core.commands import (
     CommandError,
     CommandRegistry,
@@ -39,17 +42,40 @@ def _get_feature(part: "Part", feature_id: str) -> "Feature":
     raise CommandError(f"找不到特徵 '{feature_id}'（零件 '{part.id}'）")
 
 
+def _unknown_type_error(type_name: str) -> CommandError:
+    failures = load_failure_summary()
+    detail = f"（{failures}）" if failures else ""
+    return CommandError(f"找不到特徵型別 '{type_name}'{detail}")
+
+
+def _check_storable(feature_name: str, params: dict) -> None:
+    """Reject values a project file cannot hold, so saving never fails later.
+
+    Needed because a schema may leave a property unconstrained.
+    """
+    for key, value in params.items():
+        try:
+            text = json.dumps({key: value}, ensure_ascii=False, allow_nan=False)
+            text.encode("utf-8")
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise CommandError(
+                f"特徵 '{feature_name}' 的參數 {key!r} 含有無法存檔的值"
+                "（只接受有限數值、字串、布林、null、清單與物件）"
+            ) from None
+
+
 def _validated_params(feature_name: str, params: dict, type_name: str) -> None:
     """Validate ``params`` against the feature type schema; defaults not stored."""
     try:
         feature_type = get_feature_type(type_name)
     except KeyError:
-        raise CommandError(f"找不到特徵型別 '{type_name}'") from None
+        raise _unknown_type_error(type_name) from None
     try:
         filled = apply_defaults(dict(params), feature_type.schema)
         validate(filled, feature_type.schema)
     except SchemaError as exc:
         raise CommandError(f"特徵 '{feature_name}' 的參數不符合規格：{exc}") from None
+    _check_storable(feature_name, params)
 
 
 def _feature_result(part: "Part", feature: "Feature") -> dict:
@@ -157,11 +183,13 @@ def _cmd_feature_add(document: "Document", params: dict) -> dict:
     try:
         feature_type = get_feature_type(type_name)
     except KeyError:
-        raise CommandError(f"找不到特徵型別 '{type_name}'") from None
+        raise _unknown_type_error(type_name) from None
 
     user_params = dict(params.get("params") or {})
     provided_name = (params.get("name") or "").strip()
     _validated_params(provided_name or feature_type.label, user_params, type_name)
+    # copy the caller's dict so later mutation cannot reach into the document
+    user_params = copy.deepcopy(user_params)
 
     same_type = sum(1 for feature in part.features if feature.type == type_name)
     feature = Feature(
@@ -190,7 +218,8 @@ def _cmd_feature_edit(document: "Document", params: dict) -> dict:
             else:
                 merged[key] = value
         _validated_params(feature.name, merged, feature.type)
-        feature.params = merged
+        # detached from both the caller's dict and the previous record
+        feature.params = copy.deepcopy(merged)
     if "name" in params:
         new_name = params["name"].strip()
         if not new_name:

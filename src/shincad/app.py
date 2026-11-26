@@ -8,6 +8,8 @@ from collections.abc import Callable
 from shincad.gui.scene import Scene
 from shincad.kernel.primitives import make_box
 
+import shincad.sketch  # noqa: F401  (registers the sketch/extrude feature types)
+
 
 def show_demo_box(scene: Scene) -> None:
     """Shared demo content: one 100x60x40 box shown in iso view."""

@@ -40,7 +40,8 @@ def _build_context(ctx: BuildContext, schema: dict) -> BuildContext:
     """Return a context whose feature params have the schema defaults applied.
 
     The original ``ctx.feature`` is never mutated: a copy of the feature with
-    defaults filled in is used for the build only.
+    defaults filled in is used for the build only. The upstream feature map
+    carries over unchanged.
     """
     try:
         applied = apply_defaults(dict(ctx.feature.params), schema)
@@ -48,7 +49,9 @@ def _build_context(ctx: BuildContext, schema: dict) -> BuildContext:
     except SchemaError as exc:
         raise FeatureError(f"特徵 {ctx.feature.name!r} 的參數不符合規格：{exc}") from None
     replaced = dataclasses.replace(ctx.feature, params=applied)
-    return BuildContext(ctx.table, replaced, ctx.shape)
+    return BuildContext(
+        ctx.table, replaced, ctx.shape, ctx.upstream, ctx.unavailable_reason
+    )
 
 
 def _mode(ctx: BuildContext) -> str:
@@ -60,13 +63,13 @@ def _combine(ctx: BuildContext, primitive: cadquery.Shape, mode: str) -> cadquer
         if ctx.shape is None:
             return primitive
         try:
-            return fuse(ctx.shape, primitive)
+            return fuse(ctx.shape, primitive, keep_small_solids=True)
         except KernelError as exc:
             raise FeatureError(f"特徵 {ctx.feature.name!r} 合併失敗：{exc}") from None
     if ctx.shape is None:
         raise FeatureError(f"特徵 {ctx.feature.name!r}：切除（cut）需要已存在的實體")
     try:
-        return cut(ctx.shape, primitive)
+        return cut(ctx.shape, primitive, keep_small_solids=True)
     except KernelError as exc:
         raise FeatureError(f"特徵 {ctx.feature.name!r} 切除失敗：{exc}") from None
 

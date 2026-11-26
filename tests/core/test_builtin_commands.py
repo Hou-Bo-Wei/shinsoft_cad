@@ -522,6 +522,54 @@ def test_feature_add_stores_params_without_defaults():
     assert feature.params == {"dx": 10, "dy": 10, "dz": 10}
 
 
+def test_feature_add_deep_copies_caller_params():
+    from shincad.sketch.model import Sketch, SketchPlane
+
+    sketch = Sketch(SketchPlane.named("top"))
+    sketch.add_rectangle(0, 0, 10, 10)
+    sketch_dict = sketch.to_dict()
+    caller = {"sketch": sketch_dict}
+    session = make_session()
+    part_id = session.execute("part_create", {}).data["part_id"]
+    result = session.execute(
+        "feature_add",
+        {"part_id": part_id, "type": "sketch", "params": caller},
+    )
+    assert result.ok
+    sketch_dict["name"] = "caller-side 改名"
+    sketch_dict["entities"][0]["x"] = 999.0
+    feature = session.document.get_part(part_id).features[0]
+    assert feature.params["sketch"]["name"] != "caller-side 改名"
+    assert feature.params["sketch"]["entities"][0]["x"] == 0.0
+
+
+def test_feature_edit_deep_copies_caller_params():
+    from shincad.sketch.model import Sketch, SketchPlane
+
+    sketch = Sketch(SketchPlane.named("top"))
+    sketch.add_rectangle(0, 0, 10, 10)
+    sketch_dict = sketch.to_dict()
+    session = make_session()
+    part_id = session.execute("part_create", {}).data["part_id"]
+    # the sketch feature exists first; then edit its params in place
+    added = session.execute(
+        "feature_add", {"part_id": part_id, "type": "sketch", "params": {"sketch": sketch_dict}}
+    )
+    assert added.ok
+    feature_id = session.document.get_part(part_id).features[0].id
+    patch = {"sketch": dict(sketch_dict)}
+    result = session.execute(
+        "feature_edit",
+        {"part_id": part_id, "feature_id": feature_id, "params": patch},
+    )
+    assert result.ok
+    patch["sketch"]["name"] = "patch 改名"
+    patch["sketch"]["entities"][0]["x"] = 123.0
+    feature = session.document.get_part(part_id).features[0]
+    assert feature.params["sketch"]["name"] != "patch 改名"
+    assert feature.params["sketch"]["entities"][0]["x"] == 0.0
+
+
 def test_feature_add_default_names_increment_per_type():
     session = make_session()
     part_id = session.execute("part_create", {}).data["part_id"]
