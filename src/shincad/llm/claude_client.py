@@ -1,10 +1,13 @@
 """Claude API client with the same interface as the OpenAI-compatible ``LlmClient``.
 
-The Anthropic SDK is imported on the first request, not with this module.
+The Anthropic SDK is not imported with this module. Importing it takes seconds, so it
+happens on a background thread: at the first request, or earlier through
+``ClaudeClient.preload_sdk``.
 """
 
 from __future__ import annotations
 
+import importlib
 import math
 import os
 import threading
@@ -16,13 +19,14 @@ from typing import Any, Callable, Iterator, TypeVar
 from .claude_messages import build_params
 from .claude_redact import Secret, protect
 from .claude_stream import ClaudeAccumulator
-from .config import ANTHROPIC_BASE_URL, ANTHROPIC_KEY_PREFIX, LlmConfig
+from .config import ANTHROPIC_BASE_URL, ANTHROPIC_KEY_PREFIX, MAX_CLAUDE_MAX_TOKENS, LlmConfig
 from .errors import LlmAuthError, LlmCancelled, LlmRequestError, LlmResponseError
 from .types import ChatResult, StreamDone, StreamEvent
 
 _ALLOWED_OVERRIDES = {"model", "temperature", "max_tokens", "timeout_read"}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _MAX_MODEL_PAGES = 100
+_IMPORT_TICK_SECONDS = 0.05
 
 _T = TypeVar("_T")
 
@@ -43,14 +47,49 @@ def _positive(value: Any, name: str) -> float:
     return float(value)
 
 
-def _transport() -> ModuleType:
-    try:
-        from . import claude_transport
-    except ImportError as exc:
-        missing = exc.name
-    else:
-        return claude_transport
-    raise LlmRequestError(f"無法載入 Claude SDK（缺少 {missing}）；請安裝 requirements.txt 的套件")
+class _SdkImport:
+    """One attempt to import ``claude_transport``, and with it the SDK, on its own thread.
+
+    An import cannot be interrupted, so a cancelled caller only stops waiting for it.
+    """
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.module: ModuleType | None = None
+        self.failure = ""
+        threading.Thread(target=self._run, daemon=True, name="shincad-llm-import").start()
+
+    def _run(self) -> None:
+        try:
+            self.module = importlib.import_module(".claude_transport", __package__)
+        except ImportError as exc:
+            self.failure = f"無法載入 Claude SDK（缺少 {exc.name}）；請安裝 requirements.txt 的套件"
+        except BaseException as exc:  # noqa: BLE001 - reported to whoever is waiting
+            self.failure = f"無法載入 Claude SDK（{type(exc).__name__}）"
+        finally:
+            self.done.set()
+
+
+_import_lock = threading.Lock()
+_sdk_import: _SdkImport | None = None
+
+
+def _start_import() -> _SdkImport:
+    """The running or successful attempt; a failed one is followed by a new attempt."""
+    global _sdk_import
+    with _import_lock:
+        if _sdk_import is None or (_sdk_import.done.is_set() and _sdk_import.module is None):
+            _sdk_import = _SdkImport()
+        return _sdk_import
+
+
+def _transport(cancel: threading.Event | None) -> ModuleType:
+    attempt = _start_import()
+    while not attempt.done.wait(_IMPORT_TICK_SECONDS):
+        _check_cancel(cancel)
+    if attempt.module is None:
+        raise LlmRequestError(attempt.failure)
+    return attempt.module
 
 
 def _key_problem(secret: Secret, config: LlmConfig) -> str | None:
@@ -83,6 +122,16 @@ class ClaudeClient:
                 )
         self.config = config
         self.base_url = base_url or ANTHROPIC_BASE_URL
+
+    @staticmethod
+    def preload_sdk() -> threading.Event:
+        """Import the SDK in the background so that the first request does not wait for it.
+
+        For application start-up: returns at once, is safe to repeat and sends nothing.
+        The event is set when the attempt has finished. A failure is not raised here;
+        the next request tries again and reports it.
+        """
+        return _start_import().done
 
     def _secret(self) -> Secret:
         secret = Secret((self.config.resolve_claude_key() or "").strip())
@@ -153,6 +202,7 @@ class ClaudeClient:
         max_tokens = self.config.claude_max_tokens if max_tokens is None else max_tokens
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
             raise LlmRequestError("「max_tokens」必須是正整數")
+        max_tokens = min(max_tokens, MAX_CLAUDE_MAX_TOKENS)
         timeout_read = overrides.get("timeout_read")
         timeout_read = self.config.timeout_read if timeout_read is None else timeout_read
         timeout_read = _positive(timeout_read, "timeout_read")
@@ -160,7 +210,7 @@ class ClaudeClient:
         params = build_params(
             messages, tools, tool_choice, model=model, max_tokens=max_tokens, effort=self.config.effort
         )
-        transport = _transport()
+        transport = _transport(cancel)
         accumulator = ClaudeAccumulator(secret)
         failure: BaseException | None = None
         try:
@@ -203,7 +253,7 @@ class ClaudeClient:
         _check_cancel(cancel)
         timeout_read = _positive(self.config.timeout_read, "timeout_read")
         secret = self._secret()
-        transport = _transport()
+        transport = _transport(cancel)
         failure: BaseException | None = None
         try:
             with self._open(transport, secret, cancel, timeout_read) as client:

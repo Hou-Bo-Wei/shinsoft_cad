@@ -106,6 +106,58 @@ def test_cancel_on_stalled_stream() -> None:
     _assert_no_new_threads(before)
 
 
+def test_cancel_during_a_stalled_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server accepts the connection but never reads the request."""
+    blocked = threading.Event()
+    sockets: list = []
+
+    class SmallSends(socket.socket):
+        # Windows loopback takes one send of any size, so the upload would never block;
+        # a real link accepts a large body a piece at a time.
+        def send(self, data, *flags):
+            try:
+                return super().send(data[:65536], *flags)
+            except BlockingIOError:
+                blocked.set()
+                raise
+
+    open_socket = claude_transport._Backend._open_socket
+
+    def open_small(backend, *args):
+        sock = SmallSends(fileno=open_socket(backend, *args).detach())
+        sock.setblocking(False)
+        sockets.append(sock)
+        return sock
+
+    monkeypatch.setattr(claude_transport._Backend, "_open_socket", open_small)
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    accepted: list = []
+
+    def accept() -> None:
+        accepted.append(listener.accept()[0])
+
+    acceptor = threading.Thread(target=accept, daemon=True)
+    acceptor.start()
+    try:
+        before = set(threading.enumerate())
+        client = ClaudeClient(
+            LlmConfig(provider="anthropic", api_key=FAKE_KEY, max_retries=2, timeout_read=60),
+            base_url=f"http://127.0.0.1:{listener.getsockname()[1]}",
+        )
+        question = [user_message("x" * 4_000_000)]
+        assert _cancel_after(lambda c: client.chat(question, cancel=c), blocked) < LIMIT
+        assert len(sockets) == 1 and sockets[0].fileno() == -1
+        _assert_no_new_threads(before | {acceptor})
+    finally:
+        for sock in sockets + accepted:
+            sock.close()
+        listener.close()
+        acceptor.join(2.0)
+
+
 def test_cancel_between_events_stops_the_stream() -> None:
     with FakeClaude(text_reply("一二三四五六七八九十" * 5)) as server:
         cancel = threading.Event()

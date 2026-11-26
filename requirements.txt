@@ -7,3 +7,6 @@ numpy
 pytest
 pyinstaller==6.22.3
 anthropic==2.14.0
+# claude_transport.py relies on internals of these two.
+httpx2==2.16.2
+httpcore2==2.16.2

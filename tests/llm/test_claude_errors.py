@@ -348,6 +348,59 @@ def test_unexpected_internal_failure_is_wrapped_and_scrubbed(monkeypatch: pytest
     assert "RuntimeError" in str(info.value)
 
 
+@pytest.mark.parametrize("method", ["chat", "ping", "list_models"])
+def test_error_raised_inside_an_except_block_drops_its_context(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An LlmError may be raised while a lower-level exception that quotes the key is handled."""
+    from shincad.llm import claude_client, claude_transport
+
+    def fail(*args, **kwargs):
+        try:
+            raise RuntimeError(f"request headers: Bearer {FAKE_KEY}")
+        except RuntimeError:
+            raise LlmResponseError("壞掉的回應")
+
+    if method == "chat":
+        monkeypatch.setattr(claude_client.ClaudeAccumulator, "feed", fail)
+    else:
+        monkeypatch.setattr(claude_transport, "open_client", fail)
+    with FakeClaude(text_reply()) as server:
+        with pytest.raises(LlmResponseError) as info:
+            client = make_client(server)
+            client.chat(ASK) if method == "chat" else getattr(client, method)()
+    _assert_clean(info.value)
+
+
+def test_protected_log_records_keep_no_live_exception_objects() -> None:
+    """A live exception holds the request and its headers; any handler could read it."""
+    from shincad.llm.claude_redact import Secret, protect
+
+    protect(Secret(FAKE_KEY))
+    logger = logging.getLogger("anthropic._base_client")
+    records: list = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = Keep()
+    logger.addHandler(handler)
+    try:
+        try:
+            raise RuntimeError(f"request headers: Bearer {FAKE_KEY}")
+        except RuntimeError:
+            logger.error("request failed", exc_info=True)
+    finally:
+        logger.removeHandler(handler)
+    (record,) = records
+    assert record.exc_info is None
+    # The traceback itself is kept, as cleaned text.
+    assert "RuntimeError" in record.exc_text
+    assert FAKE_KEY not in record.exc_text
+    assert FAKE_KEY not in logging.Formatter().format(record)
+
+
 def test_refusal_error_is_clean() -> None:
     with FakeClaude(_echo_refusal()) as server:
         with pytest.raises(LlmRefusalError) as info:

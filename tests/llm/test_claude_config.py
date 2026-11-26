@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from claude_fake_server import FAKE_KEY, GATEWAY_KEY, claude_env  # noqa: F401
-from shincad.llm import ClaudeClient, LlmClient, create_client
+from claude_fake_server import FAKE_KEY, GATEWAY_KEY, FakeClaude, claude_env, json_reply  # noqa: F401
+from shincad.llm import ClaudeClient, LlmClient, create_client, user_message
 from shincad.llm.config import LlmConfig, default_config_path, load_config, save_config
 
 OFFICIAL = "https://api.anthropic.com"
@@ -82,6 +82,39 @@ def test_invalid_new_settings_are_rejected(bad: dict) -> None:
     _write_config(bad)
     with pytest.raises(ValueError):
         load_config()
+
+
+@pytest.mark.parametrize(
+    "given,kept", [(127_999, 127_999), (128_000, 128_000), (128_001, 128_000), (1_000_000, 128_000), (1e12, 128_000)]
+)
+def test_claude_max_tokens_is_capped(given: float, kept: int) -> None:
+    assert LlmConfig(claude_max_tokens=given).claude_max_tokens == kept
+    _write_config({"claude_max_tokens": given})
+    assert load_config().claude_max_tokens == kept
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SHINCAD_ANTHROPIC_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "anthropic_api_key",
+        "Anthropic_Auth_Token",
+    ],
+)
+def test_gateway_api_key_env_cannot_name_an_anthropic_variable(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No "sk-ant-" prefix, so only the name of the variable gives it away.
+    monkeypatch.setenv(name, "FAKE-anthropic-token-without-the-usual-prefix")
+    reply = json_reply({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+    with FakeClaude(reply) as server:
+        config = LlmConfig(base_url=f"{server.url}/v1", api_key_env=name)
+        assert config.resolve_gateway_key() is None
+        assert config.resolve_api_key() is None
+        LlmClient(config).chat([user_message("x")])
+        assert "authorization" not in server.requests[0]["headers"]
 
 
 def test_environment_cannot_redirect_claude(monkeypatch: pytest.MonkeyPatch) -> None:

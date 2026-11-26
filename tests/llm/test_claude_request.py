@@ -375,6 +375,205 @@ def test_replay_prefers_raw_blocks_over_edited_text() -> None:
     assert body["messages"][1]["content"] == [{"type": "text", "text": "原文", "citations": None}]
 
 
+# ------------------------------------------------------------------ blank text
+
+BLANK = ["", " ", "\n\n", "\t \r\n", "　"]
+
+
+def _every_text(body: dict) -> list[str]:
+    """Every piece of text content the request carries."""
+    found: list[str] = [block["text"] for block in body.get("system", [])]
+    for message in body["messages"]:
+        for block in message["content"]:
+            if block["type"] == "text":
+                found.append(block["text"])
+            elif block["type"] == "tool_result" and "content" in block:
+                content = block["content"]
+                found += [content] if isinstance(content, str) else [part["text"] for part in content]
+    return found
+
+
+def _parts(*texts: str) -> list:
+    return [_text(text) for text in texts]
+
+
+@pytest.mark.parametrize("blank", BLANK)
+def test_blank_text_is_never_sent(blank: str) -> None:
+    from shincad.llm import ToolCall
+
+    body = _body(
+        [
+            system_message(blank),
+            {"role": "user", "content": _parts(blank, " 問 ")},
+            assistant_message(blank, [ToolCall("t1", "f", "{}")]),
+            tool_result_message("t1", blank),
+            assistant_message(blank),
+            {"role": "tool", "tool_call_id": "t1", "content": _parts(blank, "r")},
+            system_message(blank),
+            user_message("後續"),
+        ],
+        tools=[ADD_TOOL],
+    )
+    assert all(text.strip() for text in _every_text(body))
+    assert "system" not in body
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant", "user"]
+    # Text that is not blank is passed on untouched.
+    assert body["messages"][0]["content"] == [_text(" 問 ")]
+    assert [b["type"] for b in body["messages"][1]["content"]] == ["tool_use"]
+    assert body["messages"][2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "t1"},
+        {"type": "tool_result", "tool_use_id": "t1", "content": [_text("r")]},
+        _text("後續"),
+    ]
+
+
+def test_blank_system_parts_are_dropped_around_real_ones() -> None:
+    body = _body(
+        [{"role": "system", "content": _parts("規則", "  ")}, system_message("\n"), user_message("a")]
+    )
+    assert body["system"] == [{**_text("規則"), "cache_control": {"type": "ephemeral"}}]
+
+
+@pytest.mark.parametrize("content", ["", "  \n", None, [], [{"type": "text", "text": " "}]])
+def test_empty_error_result_gets_placeholder_text(content: Any) -> None:
+    from shincad.llm import ToolCall
+
+    result = {"role": "tool", "tool_call_id": "t1", "content": content, "is_error": True}
+    body = _body([user_message("x"), assistant_message("", [ToolCall("t1", "f", "{}")]), result])
+    block = body["messages"][2]["content"][0]
+    assert block["is_error"] is True
+    assert isinstance(block["content"], str) and block["content"].strip()
+
+
+def test_blank_user_text_after_tool_results_is_dropped() -> None:
+    from shincad.llm import ToolCall
+
+    body = _body(
+        [
+            user_message("a"),
+            assistant_message("", [ToolCall("t1", "f", "{}")]),
+            tool_result_message("t1", "r"),
+            user_message(""),
+        ]
+    )
+    assert body["messages"][-1]["content"] == [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "r"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [user_message("")],
+        [user_message(" \n\t")],
+        [{"role": "user", "content": []}],
+        [{"role": "user", "content": [{"type": "text", "text": " "}]}],
+        [system_message("sys"), user_message("")],
+        [user_message("a"), assistant_message("b"), user_message("")],
+        [user_message(""), assistant_message("b"), user_message("c")],
+        [user_message("a"), assistant_message("b"), user_message(" "), system_message("note")],
+    ],
+)
+def test_empty_user_turn_is_rejected_locally(messages: list) -> None:
+    with FakeClaude(text_reply()) as server:
+        with pytest.raises(LlmRequestError) as info:
+            make_client(server).chat(messages)
+        assert server.requests == []
+    assert "使用者訊息" in str(info.value) and "空白" in str(info.value)
+
+
+def test_replayed_blocks_keep_their_blank_text() -> None:
+    blocks = [
+        {"type": "text", "text": "\n\n"},
+        {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+    ]
+    body = _body(
+        [user_message("x"), assistant_message("\n\n", content_blocks=blocks), tool_result_message("t1", "r")]
+    )
+    assert body["messages"][1]["content"] == blocks
+
+
+# ------------------------------------------------------------- effort and limits
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-sonnet-4-6", "claude-opus-4-6", "claude-opus-4-6-20260205"]
+)
+def test_xhigh_effort_becomes_high_where_unsupported(model: str) -> None:
+    configured = _body([user_message("x")], config={"claude_model": model, "effort": "xhigh"})
+    assert configured["output_config"] == {"effort": "high"}
+    overridden = _body([user_message("x")], config={"effort": "xhigh"}, model=model)
+    assert overridden["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    "model,effort",
+    [
+        ("claude-sonnet-4-6", "max"),
+        ("claude-opus-4-6", "low"),
+        ("claude-opus-4-7", "xhigh"),
+        ("claude-sonnet-5-5", "xhigh"),
+    ],
+)
+def test_supported_effort_is_sent_as_configured(model: str, effort: str) -> None:
+    body = _body([user_message("x")], config={"claude_model": model, "effort": effort})
+    assert body["output_config"] == {"effort": effort}
+
+
+@pytest.mark.parametrize("asked,sent", [(128_000, 128_000), (128_001, 128_000), (10**9, 128_000)])
+def test_per_call_max_tokens_is_capped(asked: int, sent: int) -> None:
+    assert _body([user_message("x")], max_tokens=asked)["max_tokens"] == sent
+
+
+def test_max_tokens_assigned_after_construction_is_capped() -> None:
+    with FakeClaude(text_reply()) as server:
+        client = make_client(server)
+        client.config.claude_max_tokens = 500_000
+        client.chat([user_message("x")])
+        assert server.requests[0]["body"]["max_tokens"] == 128_000
+
+
+# ------------------------------------------------------------ non-finite numbers
+
+
+@pytest.mark.parametrize(
+    "arguments", ['{"a": 1e999}', '{"a": -1e999}', '{"a": [1.5, {"b": 1E+400}]}', '{"a": NaN}']
+)
+def test_non_finite_argument_text_is_treated_as_invalid(arguments: str) -> None:
+    from shincad.llm import ToolCall
+
+    body = _body(
+        [
+            user_message("x"),
+            assistant_message("", [ToolCall("t1", "f", arguments)]),
+            tool_result_message("t1", "r"),
+        ]
+    )
+    assert body["messages"][1]["content"][0]["input"] == {"INVALID_JSON": arguments}
+
+
+@pytest.mark.parametrize("number", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("where", ["arguments", "replayed block", "tool schema"])
+def test_non_finite_number_is_rejected_locally(where: str, number: float) -> None:
+    history: list = [user_message("x")]
+    tools = None
+    if where == "arguments":
+        call = {"id": "t1", "type": "function", "function": {"name": "f", "arguments": {"a": number}}}
+        history.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        history.append(tool_result_message("t1", "r"))
+    elif where == "replayed block":
+        block = {"type": "tool_use", "id": "t1", "name": "f", "input": {"a": number}}
+        history.append(assistant_message("", content_blocks=[block]))
+        history.append(tool_result_message("t1", "r"))
+    else:
+        schema = {"type": "object", "properties": {"a": {"type": "number", "maximum": number}}}
+        tools = [{"type": "function", "function": {"name": "f", "parameters": schema}}]
+    with FakeClaude(text_reply()) as server:
+        with pytest.raises(LlmRequestError):
+            make_client(server).chat(history, tools=tools)
+        assert server.requests == []
+
+
 def test_history_with_fallback_block_keeps_beta_header_after_model_change() -> None:
     blocks = [
         {"type": "fallback", "from": {"model": "claude-sonnet-5-5"}, "to": {"model": "claude-sonnet-5"}},

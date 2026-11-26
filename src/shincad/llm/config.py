@@ -25,7 +25,8 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 # The documented starting point for Claude Sonnet 5.5 agentic tool use.
 _DEFAULT_EFFORT = "medium"
 _DEFAULT_CLAUDE_MAX_TOKENS = 64000
-_MAX_CLAUDE_MAX_TOKENS = 1_000_000
+# The largest max_tokens any Claude model accepts; larger settings are lowered to it.
+MAX_CLAUDE_MAX_TOKENS = 128_000
 # Environment variables that hold Anthropic credentials; the gateway may not read them.
 _ANTHROPIC_ENV_NAMES = {CLAUDE_API_KEY_ENV, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
 
@@ -205,16 +206,10 @@ class LlmConfig:
             raise ValueError("設定「claude_model」必須是非空字串")
         if not isinstance(self.effort, str) or self.effort not in EFFORT_LEVELS:
             raise ValueError(f"設定「effort」必須是以下之一：{', '.join(EFFORT_LEVELS)}")
-        self.claude_max_tokens = int(
-            _num(
-                self.claude_max_tokens,
-                "claude_max_tokens",
-                int,
-                lo=1,
-                hi=_MAX_CLAUDE_MAX_TOKENS,
-                whole=True,
-            )
+        requested = _num(
+            self.claude_max_tokens, "claude_max_tokens", int, lo=1, hi=math.inf, whole=True
         )
+        self.claude_max_tokens = min(int(requested), MAX_CLAUDE_MAX_TOKENS)
         if not isinstance(self.verify_tls, bool):
             raise ValueError("設定「verify_tls」必須是布林值")
         self.base_url = _validate_base_url(self.base_url)

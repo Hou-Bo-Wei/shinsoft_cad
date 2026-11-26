@@ -11,6 +11,7 @@ from claude_fake_server import (
     FakeClaude,
     block_events,
     claude_env,  # noqa: F401
+    encode_events,
     json_reply,
     make_client,
     message_end,
@@ -140,6 +141,8 @@ def test_max_tokens_message_explains_truncation() -> None:
         ["null"],
         ['{"a": NaN}'],
         ['{"a": Infinity}'],
+        ['{"a": 1e999}'],
+        ['{"a": -1e', '999}'],
         ["not json"],
         ["[" * 100000],
     ],
@@ -162,6 +165,23 @@ def test_unterminated_tool_block_is_never_runnable(fragments: list) -> None:
     result = _chat(reply([_tool(_partial=fragments, _no_stop=True)], "tool_use"))
     assert result.tool_calls[0].arguments_error() is not None
     assert result.content_blocks[0]["input"] == {"INVALID_JSON": "".join(fragments)}
+
+
+def test_non_finite_input_on_the_block_itself_is_never_runnable() -> None:
+    start = _tool(input={"a": float("inf")})
+    events = [
+        message_start(),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": start}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+    ]
+    result = _chat(sse(events + message_end("tool_use")))
+    assert result.tool_calls[0].arguments_error() is not None
+    json.dumps(result.to_message(), allow_nan=False)
+
+
+def test_finite_numbers_in_tool_input_still_run() -> None:
+    result = _chat(reply([_tool(_partial=['{"a": 1e300, "b": -2.5e-3}'])], "tool_use"))
+    assert result.tool_calls[0].arguments == {"a": 1e300, "b": -0.0025}
 
 
 def test_empty_input_means_no_arguments() -> None:
@@ -404,6 +424,42 @@ def test_malformed_events_are_clean_errors(events: list) -> None:
     prefix = [] if events and events[0][0] == "message_delta" else [message_start()]
     with pytest.raises(LlmResponseError):
         _chat(sse(prefix + events))
+
+
+def _raw_stream(body: bytes):
+    def behavior(handler, fake) -> None:
+        handler.send_response_only(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    return behavior
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        b"retry: 3000\n\n",
+        b"retry: 3000\r\n\r\n",
+        b"id: 7\n\n",
+        b"data:\n\n",
+        b": keep-alive\n\n",
+        b"event: content_block_delta\n\n",
+        b"event: future_event\nretry: 5\n\n",
+    ],
+)
+def test_events_without_data_are_skipped(extra: bytes) -> None:
+    events = message_events([{"type": "text", "text": "ok"}])
+    body = b"".join(extra + encode_events([event]) for event in events)
+    assert _chat(_raw_stream(body)).content == "ok"
+
+
+def test_error_event_without_data_is_not_skipped() -> None:
+    events = message_events([{"type": "text", "text": "ok"}])
+    body = encode_events(events[:1]) + b"event: error\n\n" + encode_events(events[1:])
+    with pytest.raises(LlmError):
+        _chat(_raw_stream(body))
 
 
 def test_garbage_event_data_is_a_clean_error() -> None:

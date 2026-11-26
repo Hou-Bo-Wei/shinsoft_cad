@@ -11,9 +11,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable, TypeVar
 
 from .config import default_config_path
 from .errors import LlmAuthError
@@ -24,6 +26,10 @@ _ENTROPY = b"ShinCAD Anthropic API key"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 _MAX_KEY_LENGTH = 1024
 _MAX_FILE_BYTES = 64 * 1024
+# How long to keep trying while the key file is in use.
+_BUSY_SECONDS = 1.0
+
+_T = TypeVar("_T")
 
 
 class KeyStoreError(LlmAuthError):
@@ -59,19 +65,31 @@ def _require_windows() -> None:
         )
 
 
-def validate_api_key(key: object) -> str:
-    """Return the stripped key, or raise InvalidKeyError without echoing the input."""
+def _check_key(key: object) -> tuple[str, str | None]:
+    """(stripped key, None), or ("", why it is not acceptable) without echoing the input.
+
+    It returns instead of raising so that its locals never end up in a traceback.
+    """
     if not isinstance(key, str):
-        raise InvalidKeyError("API 金鑰必須是文字")
+        return "", "API 金鑰必須是文字"
     value = key.strip()
     if not value:
-        raise InvalidKeyError("API 金鑰不可為空白")
+        return "", "API 金鑰不可為空白"
     if any(char.isspace() for char in value):
-        raise InvalidKeyError("API 金鑰中間不可含有空白或換行，請重新複製貼上")
+        return "", "API 金鑰中間不可含有空白或換行，請重新複製貼上"
     if not value.isascii() or not value.isprintable():
-        raise InvalidKeyError("API 金鑰只能包含英文字母、數字與半形符號，請重新複製貼上")
+        return "", "API 金鑰只能包含英文字母、數字與半形符號，請重新複製貼上"
     if len(value) > _MAX_KEY_LENGTH:
-        raise InvalidKeyError(f"API 金鑰過長（超過 {_MAX_KEY_LENGTH} 個字元）")
+        return "", f"API 金鑰過長（超過 {_MAX_KEY_LENGTH} 個字元）"
+    return value, None
+
+
+def validate_api_key(key: object) -> str:
+    """Return the stripped key, or raise InvalidKeyError without echoing the input."""
+    value, problem = _check_key(key)
+    if problem is not None:
+        key = None  # keep the rejected text out of the traceback's locals
+        raise InvalidKeyError(problem)
     return value
 
 
@@ -128,8 +146,13 @@ def _info_for(key: str, saved_at: datetime) -> KeyInfo:
 
 def save_api_key(key: str) -> KeyInfo:
     """Encrypt and atomically store the key, replacing any previous (even corrupt) one."""
+    if not is_supported():
+        key = ""  # keep the text out of the traceback's locals
     _require_windows()
-    value = validate_api_key(key)
+    value, problem = _check_key(key)
+    key = ""
+    if problem is not None:
+        raise InvalidKeyError(problem)
     saved_at = datetime.now(timezone.utc)
     info = _info_for(value, saved_at)
     path = key_store_path()
@@ -141,9 +164,27 @@ def save_api_key(key: str) -> KeyInfo:
     except OSError as exc:
         failure = f"無法儲存 API 金鑰到 {path}：{exc.strerror or type(exc).__name__}"
     if failure is not None:
-        key = value = record = ""  # keep the plaintext out of the traceback's locals
+        value = record = ""  # keep the plaintext out of the traceback's locals
         raise KeyStoreError(failure)
     return info
+
+
+def _when_free(operation: Callable[[], _T]) -> _T:
+    """Run a file operation, retrying briefly on PermissionError.
+
+    Windows refuses to replace or delete a file that is being read, and can refuse
+    to open one that is being replaced.
+    """
+    deadline = time.monotonic() + _BUSY_SECONDS
+    pause = 0.001
+    while True:
+        try:
+            return operation()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(pause)
+        pause = min(pause * 2, 0.05)
 
 
 def _write_atomically(path: Path, data: bytes) -> None:
@@ -155,9 +196,14 @@ def _write_atomically(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        _when_free(lambda: os.replace(tmp_path, path))
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _read_bytes(path: Path) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read(_MAX_FILE_BYTES)
 
 
 def _read_record() -> tuple[str, datetime] | None:
@@ -166,8 +212,7 @@ def _read_record() -> tuple[str, datetime] | None:
     data: bytes | None = None
     failure: str | None = None
     try:
-        with open(path, "rb") as handle:
-            data = handle.read(_MAX_FILE_BYTES)
+        data = _when_free(lambda: _read_bytes(path))
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -211,7 +256,7 @@ def delete_api_key() -> bool:
     path = key_store_path()
     failure: str | None = None
     try:
-        path.unlink()
+        _when_free(path.unlink)
     except FileNotFoundError:
         return False
     except OSError as exc:

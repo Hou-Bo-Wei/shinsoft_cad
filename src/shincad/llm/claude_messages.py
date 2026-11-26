@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from typing import Any
 
@@ -48,32 +49,46 @@ _NO_ADAPTIVE_PREFIXES = (
     "claude-opus-4-2",
     "claude-opus-4-5",
 )
+# Models that take adaptive thinking but have no "xhigh" effort level.
+_NO_XHIGH_MODELS = frozenset({"claude-opus-4-6", "claude-sonnet-4-6"})
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 _TOOL_ID_RE = re.compile(r"[a-zA-Z0-9_-]+")
+# An error result must have content.
+_NO_ERROR_DETAIL = "工具執行失敗，沒有提供錯誤訊息。"
 
 
 def _reject_constant(name: str) -> None:
     raise ValueError(f"{name} is not valid JSON")
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999, which JSON cannot carry back
+        raise ValueError("number is out of range")
+    return value
+
+
 def parse_tool_input(text: str) -> dict[str, Any] | None:
-    """Strictly parse tool arguments; None unless the text is a valid JSON object."""
+    """Strictly parse tool arguments; None unless a valid JSON object with finite numbers."""
     try:
-        value = json.loads(text, parse_constant=_reject_constant)
+        value = json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
     except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 
 
 def _text_blocks(content: Any, role: str) -> list[dict[str, Any]]:
+    """Text blocks for ``content``, without blank ones: the API rejects those."""
     if isinstance(content, str):
-        return [{"type": "text", "text": content}]
-    if isinstance(content, list) and all(
+        texts = [content]
+    elif isinstance(content, list) and all(
         isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
         for part in content
     ):
-        return [{"type": "text", "text": part["text"]} for part in content]
-    raise LlmRequestError(f"「{role}」訊息的 content 必須是字串或文字片段清單")
+        texts = [part["text"] for part in content]
+    else:
+        raise LlmRequestError(f"「{role}」訊息的 content 必須是字串或文字片段清單")
+    return [{"type": "text", "text": text} for text in texts if text.strip()]
 
 
 def _safe_id(original: str, used: set[str]) -> str:
@@ -107,7 +122,6 @@ def _assistant_blocks(
             return copy.deepcopy(raw)
     content = message.get("content")
     blocks = [] if content is None else _text_blocks(content, "assistant")
-    blocks = [block for block in blocks if block["text"]]
     calls = message.get("tool_calls") or []
     if not isinstance(calls, list):
         raise LlmRequestError("助理訊息的 tool_calls 必須是陣列")
@@ -141,11 +155,16 @@ def _tool_result(message: dict[str, Any], id_map: dict[str, str]) -> dict[str, A
     block: dict[str, Any] = {"type": "tool_result", "tool_use_id": id_map.get(call_id, call_id)}
     content = message.get("content")
     if isinstance(content, list):
-        block["content"] = _text_blocks(content, "tool")
-    elif content is not None and content != "":
-        block["content"] = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        content = _text_blocks(content, "tool")
+    elif content is not None and not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False)
+    if isinstance(content, str) and not content.strip():
+        content = None
     if message.get("is_error"):
         block["is_error"] = True
+        content = content or _NO_ERROR_DETAIL
+    if content:
+        block["content"] = content
     return block
 
 
@@ -167,9 +186,14 @@ def convert_messages(
     used_ids: set[str] = set()
     id_map: dict[str, str] = {}
     started = False
+    asked = False  # the pending turn includes a user message
 
     def flush() -> None:
+        nonlocal asked
         content = results + texts
+        if asked and not content:
+            raise LlmRequestError("使用者訊息是空白的，沒有內容可傳給 Claude；請輸入文字後再送出")
+        asked = False
         if notices:
             if not content:
                 raise LlmRequestError("對話中途的系統訊息必須接在使用者訊息或工具結果之後")
@@ -191,11 +215,12 @@ def convert_messages(
             raise LlmRequestError("每一則訊息都必須是物件")
         role = message.get("role")
         if role == "system":
-            blocks = [b for b in _text_blocks(message.get("content"), "system") if b["text"]]
+            blocks = _text_blocks(message.get("content"), "system")
             (notices if started else system).extend(blocks)
             continue
         if role == "user":
             texts.extend(_text_blocks(message.get("content"), "user"))
+            asked = True
         elif role == "tool":
             results.append(_tool_result(message, id_map))
         elif role == "assistant":
@@ -280,6 +305,8 @@ def build_params(
         api_tools[-1]["cache_control"] = dict(_CACHE)
     if not model.startswith(_NO_ADAPTIVE_PREFIXES):
         params["thinking"] = {"type": "adaptive", "display": "summarized"}
+        if effort == "xhigh" and base_model in _NO_XHIGH_MODELS:
+            effort = "high"
         params["output_config"] = {"effort": effort}
     fallbacks = base_model in _FALLBACK_MODELS
     if fallbacks:
@@ -294,7 +321,7 @@ def build_params(
         params["betas"] = [FALLBACK_BETA]
     failure: str | None = None
     try:
-        json.dumps(params, ensure_ascii=False).encode("utf-8")
+        json.dumps(params, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError) as exc:
         failure = f"請求內容無法轉成 JSON：{type(exc).__name__}"
     if failure is not None:

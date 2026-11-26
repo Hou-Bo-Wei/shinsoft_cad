@@ -94,7 +94,8 @@ class ClaudeAccumulator:
         self.done = False
 
     def feed(self, event: str | None, data: str) -> list[StreamEvent]:
-        if event == "ping":
+        # An event without data (say, only "retry:") carries nothing; an error always counts.
+        if event == "ping" or (not data.strip() and event != "error"):
             return []
         payload: Any = None
         try:
@@ -255,8 +256,9 @@ class ClaudeAccumulator:
         if raw.strip():
             parsed = parse_tool_input(raw)
         elif block.stopped and isinstance(block.data.get("input"), dict):
-            parsed = block.data["input"]
-            raw = json.dumps(parsed, ensure_ascii=False)
+            # Nothing was streamed: the input came with the block and is checked alike.
+            raw = json.dumps(block.data["input"], ensure_ascii=False)
+            parsed = parse_tool_input(raw)
         problem = None
         if not block.stopped:
             problem = "工具輸入被截斷"

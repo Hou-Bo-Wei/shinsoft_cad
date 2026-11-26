@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
+import threading
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -179,6 +182,191 @@ def test_failed_replace_keeps_old_key_and_removes_temp(monkeypatch: pytest.Monke
     assert OTHER_KEY not in "".join(traceback.format_exception(info.value))
     assert keystore.load_api_key() == FAKE_KEY
     assert [p.name for p in keystore.key_store_path().parent.iterdir()] == [keystore.key_store_path().name]
+
+
+# ------------------------------------------------- Windows "file busy" errors
+
+
+def _hold_reader(seconds: float) -> threading.Timer:
+    """Have the key file open like a concurrent load does; this blocks replace and delete."""
+    handle = open(keystore.key_store_path(), "rb")
+    timer = threading.Timer(seconds, handle.close)
+    timer.start()
+    return timer
+
+
+def _hold_exclusively(seconds: float) -> threading.Timer:
+    """Open the key file with no sharing at all; this blocks every other open."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.restype = ctypes.c_void_p
+    create.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    close = kernel32.CloseHandle
+    close.argtypes = [ctypes.c_void_p]
+    generic_read, open_existing, normal = 0x80000000, 3, 0x80
+    handle = create(str(keystore.key_store_path()), generic_read, 0, None, open_existing, normal, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+    timer = threading.Timer(seconds, close, args=(handle,))
+    timer.start()
+    return timer
+
+
+@windows_only
+def test_save_waits_for_a_reader_to_finish() -> None:
+    keystore.save_api_key(FAKE_KEY)
+    timer = _hold_reader(0.2)
+    try:
+        keystore.save_api_key(OTHER_KEY)
+    finally:
+        timer.join()
+    assert keystore.load_api_key() == OTHER_KEY
+    assert [p.name for p in keystore.key_store_path().parent.iterdir()] == [keystore.key_store_path().name]
+
+
+@windows_only
+def test_load_waits_while_the_file_is_locked() -> None:
+    keystore.save_api_key(FAKE_KEY)
+    timer = _hold_exclusively(0.2)
+    try:
+        assert keystore.load_api_key() == FAKE_KEY
+    finally:
+        timer.join()
+
+
+@windows_only
+def test_delete_waits_for_a_reader_to_finish() -> None:
+    keystore.save_api_key(FAKE_KEY)
+    timer = _hold_reader(0.2)
+    try:
+        assert keystore.delete_api_key() is True
+    finally:
+        timer.join()
+    assert keystore.load_api_key() is None
+
+
+@windows_only
+def test_reading_while_saving_never_fails() -> None:
+    keystore.save_api_key(FAKE_KEY)
+    stop = threading.Event()
+    failures: list = []
+    reads = [0]
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                assert keystore.load_api_key() in (FAKE_KEY, OTHER_KEY)
+                reads[0] += 1
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                failures.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    saves = 0
+    try:
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            keystore.save_api_key((FAKE_KEY, OTHER_KEY)[saves % 2])
+            saves += 1
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+    assert saves and reads[0]
+    assert failures == []
+
+
+@windows_only
+@pytest.mark.parametrize("operation", ["save", "load", "delete"])
+def test_file_that_stays_busy_gives_a_clear_error_soon(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keystore.save_api_key(FAKE_KEY)
+    attempts: list = []
+
+    def busy(*args, **kwargs):
+        attempts.append(args)
+        raise PermissionError(13, "Access is denied")
+
+    with monkeypatch.context() as patch:
+        if operation == "save":
+            patch.setattr(keystore.os, "replace", busy)
+            call = lambda: keystore.save_api_key(OTHER_KEY)  # noqa: E731
+        elif operation == "load":
+            patch.setattr(keystore, "open", busy, raising=False)
+            call = keystore.load_api_key
+        else:
+            patch.setattr(Path, "unlink", busy)
+            call = keystore.delete_api_key
+        started = time.monotonic()
+        with pytest.raises(keystore.KeyStoreError) as info:
+            call()
+        elapsed = time.monotonic() - started
+    assert 1 < len(attempts) and elapsed < 5.0
+    assert info.value.__context__ is None
+    assert keystore.load_api_key() == FAKE_KEY
+
+
+# ------------------------------------------------------ nothing left in frames
+
+
+def _locals_in_keystore(error: BaseException) -> str:
+    """repr of every local of every keystore frame in the traceback."""
+    shown: list = []
+    frame = error.__traceback__
+    while frame is not None:
+        if frame.tb_frame.f_code.co_filename == keystore.__file__:
+            shown.append(repr(dict(frame.tb_frame.f_locals)))
+        frame = frame.tb_next
+    assert shown, "no keystore frame in the traceback"
+    return "\n".join(shown)
+
+
+_SECRET_PART = FAKE_KEY[8:30]
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        f"{FAKE_KEY} trailing",
+        f"{FAKE_KEY}\nnext line",
+        f"{FAKE_KEY}中",
+        f"{FAKE_KEY}\x00",
+        FAKE_KEY + "x" * 2000,
+        FAKE_KEY.encode(),
+    ],
+    ids=["space", "newline", "non-ascii", "control", "too-long", "bytes"],
+)
+@pytest.mark.parametrize("function", ["save_api_key", "validate_api_key"])
+@windows_only
+def test_rejected_key_is_not_kept_in_traceback_locals(function: str, pasted) -> None:
+    with pytest.raises(keystore.InvalidKeyError) as info:
+        getattr(keystore, function)(pasted)
+    assert info.value.__context__ is None and info.value.__cause__ is None
+    assert _SECRET_PART not in _locals_in_keystore(info.value)
+
+
+def test_key_is_not_kept_in_traceback_locals_without_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(keystore.KeyStoreError) as info:
+        keystore.save_api_key(FAKE_KEY)
+    assert _SECRET_PART not in _locals_in_keystore(info.value)
+
+
+@windows_only
+def test_key_is_not_kept_in_traceback_locals_when_saving_fails() -> None:
+    keystore.key_store_path().mkdir(parents=True)
+    with pytest.raises(keystore.KeyStoreError) as info:
+        keystore.save_api_key(FAKE_KEY)
+    assert _SECRET_PART not in _locals_in_keystore(info.value)
 
 
 @pytest.mark.parametrize(
