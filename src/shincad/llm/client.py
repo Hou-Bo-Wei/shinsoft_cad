@@ -27,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover - package always importable in tests
     shincad = None
 
-from .config import LlmConfig
+from .config import ANTHROPIC_KEY_PREFIX, LlmConfig
 from .errors import (
     LlmAuthError,
     LlmCancelled,
@@ -41,6 +41,7 @@ from .errors import (
     LlmTlsError,
 )
 from .types import (
+    CLAUDE_BLOCKS_KEY,
     ChatResult,
     ReasoningDelta,
     StreamDone,
@@ -63,6 +64,7 @@ _TICK_SECONDS = 0.05
 _RECV_SIZE = 65536
 _MAX_HEAD_BYTES = 65536
 _ALLOWED_OVERRIDES = {"model", "temperature", "max_tokens", "timeout_read"}
+_CLAUDE_ONLY_KEYS = frozenset({CLAUDE_BLOCKS_KEY, "is_error"})
 _STATUS_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:\s+.*$)?")
 
 
@@ -1010,10 +1012,24 @@ class LlmClient:
             raise LlmCancelled(f"{where}前被使用者取消")
 
     def _api_key(self) -> str | None:
-        key = self.config.resolve_api_key()
-        if key is None:
-            return None
-        key = key.strip()
+        """The gateway key; also keeps Anthropic keys and gateway traffic apart."""
+        host = urllib.parse.urlsplit(self.config.base_url).hostname or ""
+        try:
+            # Resolve look-alike spellings (e.g. full-width letters) the way the lookup would.
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            pass
+        host = host.rstrip(".")
+        if host == "anthropic.com" or host.endswith(".anthropic.com"):
+            raise LlmRequestError(
+                "OpenAI 相容模式不可連到 Anthropic 主機；要使用 Claude 請把 provider 設為 anthropic"
+            )
+        key = (self.config.resolve_gateway_key() or "").strip()
+        if key.startswith(ANTHROPIC_KEY_PREFIX):
+            key = ""  # keep it out of the traceback's locals
+            raise LlmAuthError(
+                "拒絕把 Anthropic API 金鑰傳給閘道伺服器；要使用 Claude 請把 provider 設為 anthropic"
+            )
         return key or None
 
     @staticmethod
@@ -1287,6 +1303,16 @@ class LlmClient:
         stream: bool,
         overrides: dict[str, Any],
     ) -> dict[str, Any]:
+        # Claude-only keys mean nothing to (and may be rejected by) the gateway.
+        if isinstance(messages, list) and any(
+            isinstance(m, dict) and not _CLAUDE_ONLY_KEYS.isdisjoint(m) for m in messages
+        ):
+            messages = [
+                {k: v for k, v in m.items() if k not in _CLAUDE_ONLY_KEYS}
+                if isinstance(m, dict)
+                else m
+                for m in messages
+            ]
         body: dict[str, Any] = {
             "model": overrides.get("model", self.config.model),
             "messages": messages,

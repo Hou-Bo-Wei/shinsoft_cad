@@ -1,4 +1,4 @@
-"""Exceptions for the LLM (OpenAI-compatible) client layer."""
+"""Exceptions shared by the LLM clients."""
 
 from __future__ import annotations
 
@@ -45,6 +45,15 @@ class LlmRequestError(LlmError):
 
 class LlmResponseError(LlmError):
     """Response is not valid JSON/SSE or is missing required fields."""
+
+
+class LlmRefusalError(LlmResponseError):
+    """The model declined to answer (Claude ``stop_reason: "refusal"``)."""
+
+    def __init__(self, message: str, *, category: str | None = None, usage: object = None) -> None:
+        super().__init__(message)
+        self.category = category
+        self.usage = usage
 
 
 class LlmTlsError(LlmError):

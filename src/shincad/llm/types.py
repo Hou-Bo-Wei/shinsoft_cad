@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,9 +17,15 @@ class ToolCall:
     id: str
     name: str
     arguments_json: str
+    # Set when the call must not run even if the text happens to parse (e.g. truncated reply).
+    invalid_reason: str | None = None
 
     def _parsed(self) -> dict[str, Any]:
         text = self.arguments_json or ""
+        if self.invalid_reason is not None:
+            raise LlmResponseError(
+                f"工具 {self.name!r} 的呼叫不可執行：{self.invalid_reason}（內容前 200 字：{text[:200]}）"
+            )
         if not text.strip():
             text = "{}"
         try:
@@ -49,11 +56,17 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class Usage:
-    """Token usage counts; missing fields count as 0."""
+    """Token usage counts; missing fields count as 0.
+
+    ``prompt_tokens`` is the whole prompt; the cache counts are the parts of it
+    that were read from or written to the prompt cache (billed differently).
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> Usage:
@@ -80,15 +93,23 @@ def system_message(text: str) -> dict[str, Any]:
     return {"role": "system", "content": text}
 
 
+# Message key holding Claude's raw content blocks; only the Claude client reads it.
+CLAUDE_BLOCKS_KEY = "anthropic_content"
+
+
 def assistant_message(
     content: str | None,
     tool_calls: list[ToolCall] | None = None,
     *,
     reasoning: str | None = None,
+    content_blocks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Assistant history entry; ``content_blocks`` are replayed to Claude verbatim."""
     msg: dict[str, Any] = {"role": "assistant", "content": content}
     if reasoning:
         msg["reasoning_content"] = reasoning
+    if content_blocks:
+        msg[CLAUDE_BLOCKS_KEY] = copy.deepcopy(content_blocks)
     if tool_calls:
         msg["tool_calls"] = [
             {
@@ -117,10 +138,17 @@ class ChatResult:
     finish_reason: str | None = None
     usage: Usage | None = None
     raw_model: str | None = None
+    # Claude only: the JSON-serializable blocks to replay, and the API's own stop reason.
+    content_blocks: list[dict[str, Any]] | None = None
+    stop_reason: str | None = None
 
     def to_message(self) -> dict[str, Any]:
         """Assistant message for the conversation history; reasoning is NOT included."""
-        return assistant_message(self.content, self.tool_calls if self.tool_calls else None)
+        return assistant_message(
+            self.content,
+            self.tool_calls if self.tool_calls else None,
+            content_blocks=self.content_blocks,
+        )
 
 
 @dataclass(frozen=True)
