@@ -1,0 +1,48 @@
+"""公開介面匯出（Public API exports）。"""
+
+from .errors import SketchError, SketchProfileError
+from .model import (
+    CONSTRAINT_SPECS,
+    Arc,
+    Circle,
+    Constraint,
+    Line,
+    Point,
+    RectangleIds,
+    Sketch,
+)
+from .plane import SketchPlane
+from .solver import SketchSolverError, SolveResult, solve_sketch
+from .profiles import (
+    Loop,
+    LoopSegment,
+    Profile,
+    ProfileSet,
+    find_profiles,
+    profile_to_face,
+    sketch_to_faces,
+)
+
+__all__ = [
+    "CONSTRAINT_SPECS",
+    "Arc",
+    "Circle",
+    "Constraint",
+    "Line",
+    "Loop",
+    "LoopSegment",
+    "Point",
+    "Profile",
+    "ProfileSet",
+    "RectangleIds",
+    "Sketch",
+    "SketchError",
+    "SketchPlane",
+    "SketchProfileError",
+    "SketchSolverError",
+    "SolveResult",
+    "find_profiles",
+    "profile_to_face",
+    "sketch_to_faces",
+    "solve_sketch",
+]

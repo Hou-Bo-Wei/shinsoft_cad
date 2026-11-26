@@ -49,6 +49,22 @@
 - `fileio` 的 `NotImplementedError` 轉換與 `RuntimeError` 等價（子類別），無法以測試區分，僅作文件用途。
 - 暫存檔放在目標同資料夾（為了原子 `os.replace`）；唯讀目錄會得到 `FileFormatError`/`ExportError`，不會退回系統暫存。
 
+## M3-1（草圖模型 `sketch/{model,plane,profiles}.py`）
+- 突變測試殘留：model/plane 存活 `M21`/`M46`/`M47`/`M50`/`L06`，另有「`new_id` 忽略撞號」的手動突變存活（防禦性檢查，目前接受）。
+- profiles 存活 18 個（`P01`/`P11`/`P14`/`P19`–`P25`/`P29`/`P31`/`P45`–`P47`/`P50`/`P75`/`P76`），多為等價或防禦性分支。
+
+## M3-2（草圖求解器 `sketch/solver.py`）
+已知限制（同模組 docstring 的 Known limitations），M3-3 草圖 UI 要配合：
+- 重複求解不具冪等性：含 `point_on(point, line)` 或線–曲線相切時，每次 `apply=True` 未被拖曳的幾何會緩慢漂移（約線長 0.5%／次），UI 要避免無變更的重解。
+- 拖曳點是硬釘：目標不可行時整體回 `inconsistent`，不會給最接近的可行位置。
+- `did_not_converge`／`over_constrained` 的 `conflicting` 可能為空或不穩定。
+- 弧半徑是自由變數；要固定大小需加 radius/diameter 限制。
+
+測試缺口（突變存活，低風險）：
+- `_read_solution` 的點座標非有限值檢查：現有測試的草圖含圓，被半徑檢查擋下；需要只有點／線的草圖。
+- `Sketch.set_geometry` 的半徑有限值／正值檢查：後面的 `Circle.__post_init__` 也會擋，差別只在原子性；需要「同時傳 points 與無效 radii，斷言草圖完全不變」。
+- 等價突變（不需處理）：`ARC_LINE_TANGENT` 的第二個端點旗標核心不使用（2026-11-26 實測四種組合結果相同）；相切限制對 point 簽名的提前返回。
+
 ## M4-0（幾何選取器 `kernel/selectors.py`）
 - 突變測試（149 個）殘留存活 23 個，多為容差等級的細節，行為已由 539 個測試、約 6 萬次 fuzz 與新舊版 2500 組等價比對支撐：
   `normal`/`axis_parallel`/`side` 預設 `angle_tol` 放寬 10 倍或縮小到 0.1° 沒有測試失敗（`g07`/`g11`/`g14`/`y02`）；`side` 與 `extreme` 的並列容差（`i06`/`i10`/`y08`）；`near` 在 dist=0 時的容差下限（`y03`）；邊的 `in_box` 永遠不命中（`h10`）與 `_in_range` 上界容差（`h12`）；`index` 差一（`j03`）；`on_face` 改 AND 語意（`j05`）；`pick.nth` 接受 bool（`k04`）；`between_faces` 深度防護（`l04`）；`in_box.max`、`between_faces` 元素型別、面選取器接受 `on_face` 的驗證（`m10`/`m12`/`m13`）；`face_edges`/`edge_by_index` 快取（`f05`/`f06`）。`d02`/`m16`/`y07` 為等價突變。
