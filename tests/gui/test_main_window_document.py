@@ -125,6 +125,7 @@ def test_extrude_from_selected_sketch_shows_shape_and_keeps_camera(window, qapp)
     window.edit_feature(window.feature_tree.selected_feature_id())
     panel.set_field("depth", "20")
     assert panel.apply()
+    panel.cancel()  # while the form is open the model is shown as it was before the feature
     _pump(qapp)
     assert window.viewport.scene.model_bounds()[5] == pytest.approx(20.0)
     assert _camera_state(window) == first_camera

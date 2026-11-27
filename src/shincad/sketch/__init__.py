@@ -21,6 +21,7 @@ from .profiles import (
     find_profiles,
     profile_to_face,
     sketch_to_faces,
+    sketch_to_wire,
 )
 from .features import register_sketch_features
 
@@ -47,6 +48,7 @@ __all__ = [
     "find_profiles",
     "profile_to_face",
     "sketch_to_faces",
+    "sketch_to_wire",
     "solve_sketch",
     "register_sketch_features",
 ]

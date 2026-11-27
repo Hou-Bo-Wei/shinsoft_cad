@@ -56,7 +56,7 @@ class ModelPicker(QObject):
         """Rebuild the pickable content from the part and what is currently drawn."""
         controller = self.sync.controller
         part = controller.part
-        shape = part.shape if part is not None else None
+        shape = controller.display_shape
         scene = self.viewport.scene
         if shape is not self._shape_token:
             try:
@@ -89,7 +89,7 @@ class ModelPicker(QObject):
         self.selection.retain(
             lambda pick: pick.is_topology
             or self.scene.has(pick)
-            or (pick.kind == "sketch" and pick.key in features)
+            or (pick.kind in ("sketch", "feature") and pick.key in features)
         )
         self._hover_target = None
         self._draw_hover()

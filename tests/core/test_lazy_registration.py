@@ -143,7 +143,7 @@ def test_list_feature_types_in_fresh_interpreter():
     assert rc == 0, err
     assert _line(out, "NAMES") == (
         "['box', 'cylinder', 'ref_plane', 'ref_axis', 'fillet', 'chamfer', 'hole', 'shell', 'draft', "
-        "'sketch', 'extrude', 'revolve']"
+        "'linear_pattern', 'circular_pattern', 'mirror', 'sketch', 'extrude', 'revolve', 'sweep', 'loft']"
     )
 
 
@@ -176,8 +176,8 @@ def test_app_path_registers_sketch_features_and_loads_a_document(sketch_asset):
     assert rc == 0, err
     assert _line(out, "EAGER") == "True"
     assert _line(out, "REGISTERED") == (
-        "['box', 'chamfer', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', 'ref_axis', "
-        "'ref_plane', 'revolve', 'shell', 'sketch']"
+        "['box', 'chamfer', 'circular_pattern', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', "
+        "'linear_pattern', 'loft', 'mirror', 'ref_axis', 'ref_plane', 'revolve', 'shell', 'sketch', 'sweep']"
     )
     assert _line(out, "STATES") == "['ok', 'ok']"
     assert _line(out, "VOLUME") == "500.0"
@@ -195,7 +195,7 @@ def test_ensure_loaded_is_idempotent():
     names = [ft.name for ft in list_feature_types()]
     assert names == [
         "box", "cylinder", "ref_plane", "ref_axis", "fillet", "chamfer", "hole", "shell", "draft",
-        "sketch", "extrude", "revolve",
+        "linear_pattern", "circular_pattern", "mirror", "sketch", "extrude", "revolve", "sweep", "loft",
     ]
     assert sys.modules["shincad.sketch"] is module
 

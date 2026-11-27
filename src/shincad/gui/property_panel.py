@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from shincad.core.features import get_feature_type
+from shincad.core.pattern_features import feature_for_face
 from shincad.core.reference_features import describe_reference
 from shincad.core.solid_features import HOLE_SIZES
 from shincad.kernel import references as kernel_refs
@@ -83,6 +84,26 @@ KEY_LABELS = {
     "thin": "薄件特徵",
     "thin_thickness": "壁厚 (mm)",
     "thin_side": "壁的位置",
+    "target": "複製排列對象",
+    "features": "要複製排列的特徵",
+    "spacing": "間距 (mm)",
+    "count": "實例數（含原件）",
+    "reverse2": "反轉方向 2",
+    "direction2": "方向 2",
+    "spacing2": "間距 2 (mm)",
+    "count2": "實例數 2",
+    "skip": "跳過的副本",
+    "merge": "合併實體",
+    "plane": "鏡射面",
+    "equal_spacing": "等距",
+    "profile": "輪廓草圖",
+    "path": "路徑草圖",
+    "profiles": "輪廓草圖（依序）",
+    "orientation": "輪廓方向",
+    "transition": "轉角",
+    "ruled": "直紋",
+    "start_tangency": "起始相切",
+    "end_tangency": "結束相切",
 }
 #: Labels that differ from ``KEY_LABELS`` for one feature type.
 LABEL_OVERRIDES = {
@@ -96,6 +117,11 @@ LABEL_OVERRIDES = {
     ("chamfer", "angle"): "角度 (°)",
     ("chamfer", "flip"): "改量另一面",
     ("draft", "angle"): "拔模角度 (°)",
+    ("linear_pattern", "direction"): "方向 1",
+    ("linear_pattern", "reverse"): "反轉方向 1",
+    ("circular_pattern", "axis"): "旋轉軸",
+    ("circular_pattern", "angle"): "角度 (°)",
+    ("circular_pattern", "reverse"): "反轉方向",
 }
 VALUE_LABELS = {
     "mode": {
@@ -119,6 +145,11 @@ VALUE_LABELS = {
     "direction": {"one_way": "單向", "mid_plane": "中間平面（對稱）", "two_way": "兩個方向"},
     "hole_type": {"simple": "直孔", "counterbore": "柱孔", "countersink": "錐孔"},
     "thin_side": {"inside": "向內", "outside": "向外", "mid": "中間"},
+    "target": {"features": "特徵", "bodies": "實體"},
+    "orientation": {"follow_path": "隨路徑轉向", "keep_normal": "保持法線不變"},
+    "transition": {"right": "尖角", "round": "圓角"},
+    "start_tangency": {"none": "無"},
+    "end_tangency": {"none": "無"},
 }
 VALUE_LABELS["mode"].update({"distance": "距離–距離", "angle_distance": "角度–距離"})
 # Fields that only matter for some value of another field: type -> [(controlling key,
@@ -137,6 +168,9 @@ CONDITIONAL_FIELDS: dict[str, list[tuple[str, dict[Any, set[str]]]]] = {
         ("thin", {True: {"thin_thickness", "thin_side"}, False: set()}),
     ],
     "chamfer": [("mode", {"distance": {"distance2"}, "angle_distance": {"angle"}})],
+    "linear_pattern": [("target", {"features": {"features"}, "bodies": {"merge"}})],
+    "circular_pattern": [("target", {"features": {"features"}, "bodies": {"merge"}})],
+    "mirror": [("target", {"features": {"features"}, "bodies": {"merge"}})],
     "hole": [
         ("hole_type", {
             "simple": set(),
@@ -152,7 +186,10 @@ MODE_FIELDS = {
     "ref_plane": {"offset": {"offset"}, "angle": {"axis", "angle"}},
 }
 #: Feature types whose form opens with its first selection box ready to take picks.
-AUTO_ACTIVATE_TYPES = ("fillet", "chamfer", "hole", "shell", "draft", "revolve")
+AUTO_ACTIVATE_TYPES = (
+    "fillet", "chamfer", "hole", "shell", "draft", "revolve",
+    "linear_pattern", "circular_pattern", "mirror", "sweep", "loft",
+)
 
 
 @dataclass(frozen=True)
@@ -163,6 +200,9 @@ class RefSpec:
     count: int = 1  # 1: the value is one reference dict; more: a list of exactly ``count``
     hint: str = "在 3D 視圖或特徵樹選取"
     multi: bool = False  # a list of any length (picks accumulate while the box is active)
+    #: When set, the parameter holds feature ids (one string, or a list when ``multi``) and
+    #: the box shows them as ``{"kind": id_kind, "feature": id}`` references.
+    id_kind: str = ""
 
 
 _PLANE_KINDS = ("datum", "face", "plane_feature")
@@ -183,6 +223,30 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("draft", "neutral"): RefSpec(_PLANE_KINDS, hint="選取中立面（基準面或平面）"),
     ("draft", "faces"): RefSpec(("face",), multi=True, hint="點選要拔模的面"),
     ("revolve", "axis"): RefSpec(("edge", "axis_feature"), hint="選填：直線邊或基準軸（省略＝草圖中的建構線）"),
+    ("linear_pattern", "features"): RefSpec(
+        ("feature", "face"), multi=True, id_kind="feature", hint="在特徵樹點選特徵，或在 3D 點選特徵產生的面"
+    ),
+    ("linear_pattern", "direction"): RefSpec(
+        ("edge", "axis_feature", *_PLANE_KINDS), hint="選取直線邊、基準軸，或平面（沿其法向）"
+    ),
+    ("linear_pattern", "direction2"): RefSpec(
+        ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：第二個方向（直線邊、基準軸或平面）"
+    ),
+    ("circular_pattern", "features"): RefSpec(
+        ("feature", "face"), multi=True, id_kind="feature", hint="在特徵樹點選特徵，或在 3D 點選特徵產生的面"
+    ),
+    ("circular_pattern", "axis"): RefSpec(
+        ("edge", "axis_feature", "face"), hint="選取基準軸、直線邊或圓柱面"
+    ),
+    ("mirror", "features"): RefSpec(
+        ("feature", "face"), multi=True, id_kind="feature", hint="在特徵樹點選特徵，或在 3D 點選特徵產生的面"
+    ),
+    ("mirror", "plane"): RefSpec(_PLANE_KINDS, hint="選取鏡射面（基準面或實體的平面）"),
+    ("sweep", "profile"): RefSpec(("sketch",), id_kind="sketch", hint="選取輪廓草圖（封閉輪廓）"),
+    ("sweep", "path"): RefSpec(("sketch",), id_kind="sketch", hint="選取路徑草圖（開放或封閉的連續曲線）"),
+    ("loft", "profiles"): RefSpec(
+        ("sketch",), multi=True, id_kind="sketch", hint="依序選取兩個以上的輪廓草圖（先選的在前）"
+    ),
     ("extrude", "up_to"): RefSpec(_PLANE_KINDS, hint="選取終止面（面或基準面）"),
     ("extrude", "direction_ref"): RefSpec(
         ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：直線邊、基準軸或平面（沿其法向）"
@@ -492,6 +556,7 @@ class PropertyPanel(QWidget):
         self.preview_error = ""
         self.preview_changed.emit(None)
         self.stop_placement()
+        self.controller.set_edit_context(None)
         self._mode = "idle"
         self._feature_id = None
         self._type_name = None
@@ -519,6 +584,8 @@ class PropertyPanel(QWidget):
             return False
         self._mode = "edit"
         self._feature_id = feature_id
+        # the model is shown as it was just before this feature, like SolidWorks does while editing
+        self.controller.set_edit_context(feature_id)
         self._type_name = feature.type
         self._original = dict(feature.params)
         self._original_name = feature.name
@@ -538,6 +605,7 @@ class PropertyPanel(QWidget):
             return False
         self._mode = "new"
         self._feature_id = None
+        self.controller.set_edit_context(None)
         self._type_name = type_name
         self._original = {}
         self._original_name = ""
@@ -545,7 +613,7 @@ class PropertyPanel(QWidget):
         if type_name == "hole":
             self._apply_hole_size(only_empty=True)
         if type_name != "draft":  # the neutral plane and the faces to draft are picked one after the other
-            self._fill_from_selection()
+            self._fill_from_selection(first_only=type_name == "sweep")  # profile first, then the path
         if type_name in AUTO_ACTIVATE_TYPES:
             boxes = [f.widget for f in self._fields.values() if isinstance(f.widget, ReferenceBox)]
             first = next((b for b in boxes if b.value() is None or b.spec.multi), boxes[0] if boxes else None)
@@ -676,6 +744,8 @@ class PropertyPanel(QWidget):
             return self._reference_box_field(key, spec, value)
         if type_name == "hole" and key == "points":
             return self._points_field(key, value)
+        if key == "skip" and type_name in ("linear_pattern", "circular_pattern"):
+            return self._skip_field(type_name, key, value)
         if key == "sketch" and "string" in types:
             return self._reference_field(key, value if value is not _UNSET else "")
         if "enum" in prop:
@@ -707,12 +777,55 @@ class PropertyPanel(QWidget):
 
     def _reference_box_field(self, key: str, spec: RefSpec, value: Any) -> _Field:
         box = ReferenceBox(spec, self._describe)
+        box.activated.connect(self._activate_box)
+        if spec.id_kind:
+            # the parameter holds feature ids; the box shows them as references
+            def write(v: Any) -> None:
+                ids = [v] if isinstance(v, str) else [i for i in (v or []) if isinstance(i, str)]
+                box.set_value([{"kind": spec.id_kind, "feature": i} for i in ids])
+
+            def read() -> Any:
+                ids = [r["feature"] for r in box.refs() if isinstance(r.get("feature"), str)]
+                if not ids:
+                    return _UNSET
+                return ids if spec.multi else ids[0]
+
+            if value is not _UNSET:
+                write(value)
+            return _Field(key, box, read, write)
         if value is not _UNSET:
             box.set_value(value)
-        box.activated.connect(self._activate_box)
         return _Field(
             key, box, lambda: _UNSET if box.value() is None else box.value(), box.set_value
         )
+
+    def _skip_field(self, type_name: str, key: str, value: Any) -> _Field:
+        """Instances to leave out: ``i, j; i, j`` for a linear pattern, ``i, i`` for a circular one."""
+        grid = type_name == "linear_pattern"
+        edit = QLineEdit()
+        edit.setPlaceholderText("例如 1,1; 2,0（方向 1 序號, 方向 2 序號）" if grid else "例如 2, 4（序號從 1 起，0 是原件）")
+
+        def write(v: Any) -> None:
+            if not isinstance(v, list):
+                edit.setText("")
+                return
+            items = [", ".join(str(i) for i in item) if isinstance(item, (list, tuple)) else str(item) for item in v]
+            edit.setText("; ".join(items) if grid else ", ".join(items))
+
+        def read() -> Any:
+            text = edit.text().replace("，", ",").replace("；", ";").strip()
+            if not text:
+                return _UNSET
+            try:
+                if grid:
+                    return [[int(n) for n in chunk.replace(",", " ").split()] for chunk in text.split(";") if chunk.strip()]
+                return [int(n) for n in text.replace(",", " ").replace(";", " ").split()]
+            except ValueError:
+                return [text]  # reported by the schema check
+
+        if value is not _UNSET:
+            write(value)
+        return _Field(key, edit, read, write)
 
     def _points_field(self, key: str, value: Any) -> _Field:
         editor = PointsEdit()
@@ -729,23 +842,30 @@ class PropertyPanel(QWidget):
         # whatever is selected right now already counts
         self._on_selection_changed()
 
-    def _fill_from_selection(self) -> None:
+    def _fill_from_selection(self, *, first_only: bool = False) -> None:
         """New features start with the current selection in their first fitting boxes."""
         for field in self._fields.values():
             if isinstance(field.widget, ReferenceBox) and field.widget.value() is None:
                 self._take_selection(field.widget)
+                if first_only:
+                    break
 
     def _take_selection(self, box: ReferenceBox) -> None:
         part = self.controller.part
+        shape = self.controller.display_shape
         if self._selection is None or part is None:
             return
         found: list[dict] = []
         for pick in self._selection.items():
             try:
-                ref = reference_from_pick(pick, part.shape)
+                ref = reference_from_pick(pick, shape)
+                if "feature" in box.spec.accepts and pick.kind == "face":
+                    # a face stands for the feature that made it (patterns repeat features)
+                    owner = feature_for_face(part, pick.index, shape, self.controller.edit_context)
+                    ref = {"kind": "feature", "feature": owner} if owner is not None else None
             except Exception:  # noqa: BLE001  (a pick that cannot become a reference is skipped)
                 ref = None
-            if ref is not None:
+            if ref is not None and ref not in found:
                 found.append(ref)
         box.accept(found)
         if box.spec.multi:
@@ -769,14 +889,15 @@ class PropertyPanel(QWidget):
     def _reselect_boxes(self) -> None:
         """Keep everything the selection boxes hold highlighted (a plain click would replace it)."""
         part = self.controller.part
-        if self._selection is None or part is None or part.shape is None:
+        shape = self.controller.display_shape
+        if self._selection is None or part is None or shape is None:
             return
         picks: list[Pick] = []
         for field in self._fields.values():
             if not isinstance(field.widget, ReferenceBox) or not field.widget.spec.multi:
                 continue
             for ref in field.widget.refs():
-                pick = pick_for_reference(ref, part.shape)
+                pick = pick_for_reference(ref, shape)
                 if pick is not None and pick not in picks:
                     picks.append(pick)
         if not picks:
@@ -843,9 +964,9 @@ class PropertyPanel(QWidget):
         """A click on face ``face_index`` at ``point`` while placing holes; True when a point was added."""
         part = self.controller.part
         field = self._fields.get("points")
-        if part is None or part.shape is None or field is None or not isinstance(field.widget, PointsEdit):
+        shape = self.controller.display_shape
+        if part is None or shape is None or field is None or not isinstance(field.widget, PointsEdit):
             return False
-        shape = part.shape
         face_box = self.reference_box("face")
         try:
             if face_box.value() is None:
@@ -965,18 +1086,7 @@ class PropertyPanel(QWidget):
         payload: dict = {"part_id": self.controller.part_id, "type": self._type_name, "params": params}
         if self._name_text():
             payload["name"] = self._name_text()
-        else:
-            payload["name"] = self._default_name(params)
         return payload
-
-    def _default_name(self, params: dict) -> str:
-        """伸長填料N / 旋轉除料N / 圓角N …: counts the features with the same displayed label."""
-        label = type_label(self._type_name or "", params)
-        part = self.controller.part
-        same = sum(
-            1 for f in (part.features if part is not None else []) if type_label(f.type, f.params) == label
-        )
-        return f"{label}{same + 1}"
 
     def _edit_payload(self) -> dict | None:
         """feature_edit parameters holding only what the form changed; None when nothing did."""

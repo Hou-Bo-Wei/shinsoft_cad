@@ -34,6 +34,7 @@ class ViewportSync:
         self.after_update: list = []
         controller.replaced.connect(self._reset)
         controller.changed.connect(self.update)
+        controller.display_changed.connect(self.update)
         controller.view_changed.connect(self.apply_view)
         self.update()
 
@@ -69,6 +70,13 @@ class ViewportSync:
         if part is None:
             return []
         consumed = {f.params.get("sketch") for f in part.features if f.type == "extrude" and not f.suppressed}
+        for f in part.features:
+            if f.suppressed:
+                continue
+            if f.type == "sweep":
+                consumed.update((f.params.get("profile"), f.params.get("path")))
+            elif f.type == "loft" and isinstance(f.params.get("profiles"), list):
+                consumed.update(f.params["profiles"])
         entries = []
         for feature in part.features:
             if feature.type != "sketch" or feature.suppressed or feature.id == self._hidden_sketch:
@@ -94,16 +102,19 @@ class ViewportSync:
 
     def update(self) -> None:
         part = self.controller.part
-        shape = part.shape if part is not None else None
+        # what is drawn may be an earlier state of the part while a feature form is open;
+        # the camera only follows the part's own shape
+        has_shape = part is not None and part.shape is not None
+        shape = self.controller.display_shape
         try:
             # first shape after an empty view fits; losing the last shape goes back to the default view
-            fit = self._fit_next or (shape is not None) != self._had_shape
+            fit = self._fit_next or has_shape != self._had_shape
             self.viewport.set_shape(shape, fit=fit)
         except Exception:  # noqa: BLE001  (a display failure must not break editing)
             _logger.exception("could not display the part shape")
             self.viewport.set_shape(None, fit=False)
-            shape = None
-        self._had_shape = shape is not None
+            has_shape = False
+        self._had_shape = has_shape
         self._fit_next = False
         self.refresh_wires()
         self.apply_view(render=False)

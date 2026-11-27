@@ -27,6 +27,7 @@ KINDS = (
     "ref_plane",  # key = feature id
     "ref_axis",  # key = feature id
     "sketch",  # key = feature id
+    "feature",  # key = feature id (a solid feature picked in the tree)
 )
 
 
@@ -45,7 +46,7 @@ class Pick:
     @property
     def feature_id(self) -> str | None:
         """Feature owning the pick (reference plane/axis or sketch), else None."""
-        return self.key if self.kind in ("ref_plane", "ref_axis", "sketch") else None
+        return self.key if self.kind in ("ref_plane", "ref_axis", "sketch", "feature") else None
 
 
 class SelectionModel(QObject):
@@ -107,7 +108,7 @@ def reference_from_pick(pick: Pick, shape) -> dict | None:  # type: ignore[no-un
     """Persistent reference (see ``core.reference_features``) for ``pick``, or None.
 
     Topology picks need the displayed ``shape``; a pick that cannot be turned
-    into a reference (origin, sketch) gives None.
+    into a reference (the origin) gives None.
     """
     if pick.kind == "datum_plane":
         return {"kind": "datum", "name": pick.key}
@@ -115,6 +116,8 @@ def reference_from_pick(pick: Pick, shape) -> dict | None:  # type: ignore[no-un
         return {"kind": "plane_feature", "feature": pick.key}
     if pick.kind == "ref_axis":
         return {"kind": "axis_feature", "feature": pick.key}
+    if pick.kind in ("sketch", "feature"):
+        return {"kind": pick.kind, "feature": pick.key}
     if shape is None or not pick.is_topology:
         return None
     if pick.kind == "face":

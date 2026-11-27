@@ -123,6 +123,7 @@ class BuildContext:
         upstream: Mapping[str, Feature] | None = None,
         unavailable_reason: Callable[[str], str] | None = None,
         resolved: Mapping[str, dict] | None = None,
+        traces: Mapping[str, tuple[cadquery.Shape | None, cadquery.Shape]] | None = None,
     ) -> None:
         self.table = params
         self.feature = feature
@@ -137,12 +138,30 @@ class BuildContext:
         # data computed by earlier non-geometry features (resolved sketch planes,
         # reference planes and axes), keyed by feature id
         self._resolved: Mapping[str, dict] = resolved if resolved is not None else {}
+        # (shape before, shape after) of every earlier feature that produced geometry
+        self._traces: Mapping[str, tuple[cadquery.Shape | None, cadquery.Shape]] = (
+            traces if traces is not None else {}
+        )
 
     def with_feature(self, feature: Feature) -> "BuildContext":
         """A context for ``feature`` (e.g. with defaults applied) sharing everything else."""
         return BuildContext(
-            self.table, feature, self.shape, self.upstream, self.unavailable_reason, self._resolved
+            self.table, feature, self.shape, self.upstream, self.unavailable_reason, self._resolved,
+            self._traces,
         )
+
+    def upstream_trace(self, feature_id: str) -> tuple[cadquery.Shape | None, cadquery.Shape]:
+        """``(shape before, shape after)`` of an earlier feature that produced geometry.
+
+        Patterns and mirrors use it to find out what the feature added or removed.
+        ``FeatureError`` when the feature is missing or produced no geometry.
+        """
+        if not isinstance(feature_id, str) or feature_id not in self.upstream:
+            raise FeatureError(self._missing_message(feature_id))
+        if feature_id not in self._traces:
+            name = self.upstream[feature_id].name
+            raise FeatureError(f"特徵 {self.feature.name!r}：特徵 {name!r} 沒有產生實體，不能複製排列或鏡射")
+        return self._traces[feature_id]
 
     def upstream_resolved(self, feature_id: str) -> dict:
         """Deep copy of the data an earlier non-geometry feature resolved.
@@ -245,6 +264,18 @@ class FeatureType:
     produces_geometry: bool = True
     description: str = ""
     tool_schema: dict | None = None
+    #: Maps a feature's params to the name stem of new features of this type
+    #: (SolidWorks terms such as 伸長填料 / 伸長除料); ``label`` when not given.
+    label_for: Callable[[dict], str] | None = None
+
+    def display_label(self, params: dict | None = None) -> str:
+        """Label that depends on the parameters (e.g. fill vs. cut), else ``label``."""
+        if self.label_for is not None:
+            try:
+                return self.label_for(params or {})
+            except Exception:  # noqa: BLE001  (a naming helper must never break a command)
+                pass
+        return self.label
 
     def documented_schema(self) -> dict:
         """The schema to show the LLM: ``tool_schema`` when given, else ``schema``."""

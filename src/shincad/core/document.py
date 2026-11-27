@@ -99,6 +99,20 @@ class Part:
         self.statuses: dict[str, FeatureStatus] = {}
         # data of the last rebuild's non-geometry features, keyed by feature id
         self.resolved: dict[str, dict] = {}
+        # shape each feature was built on, and (before, after) of the geometry features,
+        # both keyed by feature id and refreshed by every rebuild
+        self.before_shapes: dict[str, cadquery.Shape | None] = {}
+        self.traces: dict[str, tuple[cadquery.Shape | None, cadquery.Shape]] = {}
+
+    def shape_before(self, feature_id: str) -> cadquery.Shape | None:
+        """The solid as it was just before ``feature_id`` was built (None: nothing yet).
+
+        This is what a SolidWorks feature form shows while the feature is edited.
+        Features that were not built (rolled back) fall back to the final shape.
+        """
+        if feature_id in self.before_shapes:
+            return self.before_shapes[feature_id]
+        return self.shape
 
     def _check_feature_id_unique(self, feature: Feature) -> None:
         for existing in self.features:
@@ -135,6 +149,8 @@ class Part:
         statuses: dict[str, FeatureStatus] = {}
         upstream: dict[str, Feature] = {}
         resolved: dict[str, dict] = {}
+        before_shapes: dict[str, cadquery.Shape | None] = {}
+        traces: dict[str, tuple[cadquery.Shape | None, cadquery.Shape]] = {}
 
         # per-feature failure messages, only kept for the callers that follow
         built_failure: dict[int, str] = {}
@@ -169,6 +185,7 @@ class Part:
             if self.rollback is not None and index >= self.rollback:
                 statuses[feature.id] = FeatureStatus(state="rolled_back")
                 continue
+            before_shapes[feature.id] = current
             if feature.suppressed:
                 statuses[feature.id] = FeatureStatus(state="suppressed")
                 continue
@@ -181,7 +198,7 @@ class Part:
                 feature_copy = replace(feature, params=copy.deepcopy(feature.params))
                 record = replace(feature, params=copy.deepcopy(feature.params))
                 context = BuildContext(
-                    self.params, feature_copy, current, upstream, make_explainer(index), resolved
+                    self.params, feature_copy, current, upstream, make_explainer(index), resolved, traces
                 )
                 built: Any = feature_type.build(context)
             except FeatureError as exc:
@@ -194,6 +211,7 @@ class Part:
                 if not isinstance(built, cadquery.Shape):
                     fail(index, "特徵未回傳有效的實體")
                     continue
+                traces[feature.id] = (current, built)
                 current = built
             elif isinstance(built, dict):
                 resolved[feature.id] = built
@@ -202,6 +220,8 @@ class Part:
         self.shape = current
         self.statuses = statuses
         self.resolved = resolved
+        self.before_shapes = before_shapes
+        self.traces = traces
         return RebuildResult(shape=current, statuses=dict(statuses))
 
     def find(self, feature_id: str) -> Feature:

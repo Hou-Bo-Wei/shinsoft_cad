@@ -1,4 +1,4 @@
-# ShinCAD 目前進度與待辦（2026-11-27 晚，含 Wave C）
+# ShinCAD 目前進度與待辦（2026-11-27 晚，含 Wave D）
 
 完整規劃見 `docs/ROADMAP.md`，低優先問題見 `docs/TECH_DEBT.md`。本檔是接續開發用的現況快照。
 
@@ -32,12 +32,17 @@
 | 薄殼 | 選要移除的面（可多個）→ 厚度，預設向內，可勾「向外加厚」 |
 | 拔模 | 先點中立面（自動跳到下一格）再點要拔模的面；角度、反向。拔模方向是中立面的法向（面朝外），斷面沿該方向變大 |
 | 即時預覽 | 圓角、倒角、孔、薄殼、拔模、旋轉、伸長的表單改動後約 0.35 秒，原模型淡化並以半透明綠色顯示結果；失敗時屬性面板顯示「預覽：…原因」。預覽在複本上建構，不影響文件與復原記錄 |
-| 編輯特徵 | 特徵樹雙擊或右鍵：編輯、編輯草圖、重新命名、刪除、抑制、上移／下移、回溯到此 |
+| 線性複製排列 | 「插入 → 線性複製排列」或工具列：先在特徵樹點選要複製的特徵（可連續點多個），或在 3D 點特徵做出來的面（例如孔的壁）自動對應到該特徵；方向 1 選直線邊／基準軸／平面（沿法向），填間距與實例數（含原件），可反轉；選填方向 2 排成矩陣；「跳過的副本」填序號（方向 1, 方向 2；原件是 0,0 不可跳過）；「複製排列對象」改成「實體」則複製整個實體（可選是否與原實體合併）。填料特徵的副本長出材料，除料特徵與孔精靈的孔切出材料。副本離開材料（填料副本不相連、除料副本完全落空）會顯示中文錯誤 |
+| 環狀複製排列 | 同上；旋轉軸可選基準軸、直線邊或圓柱面（取其軸線），角度預設 360 並「等距」（小於 360 度時首尾相隔該角度；取消等距則角度是相鄰實例的夾角），可反轉、跳過副本 |
+| 鏡射 | 「插入 → 鏡射」：鏡射面選基準面或實體的平面，鏡射特徵或整個實體（可選合併） |
+| 掃出填料／除料 | 先選輪廓草圖（封閉輪廓，可含孔）再「插入 → 掃出填料」，接著選路徑草圖（開放或封閉的連續線／弧，可在另一個平面，例如前視面畫的 L 形路徑；路徑的一端要落在輪廓平面上，從哪一端畫都可以）；轉角（尖角／圓角）、輪廓方向（隨路徑轉向／保持法線不變）；路徑轉彎半徑小於輪廓、輪廓自我相交會顯示「自我相交」錯誤 |
+| 疊層拉伸（放樣） | 「插入 → 疊層拉伸填料／除料」：依序在特徵樹點選兩個以上的輪廓草圖（各在不同平面，每個草圖一個沒有孔的封閉輪廓），可選直紋；相切條件目前只有「無」，沒有引導曲線 |
+| 編輯特徵 | 特徵樹雙擊或右鍵：編輯、編輯草圖、重新命名、刪除、抑制、上移／下移、回溯到此。編輯特徵時 3D 視窗會顯示該特徵之前的模型（像 SolidWorks 的編輯回溯）：選取框的面／邊、高亮與預覽都在那個位置運作，關閉表單後恢復完整模型 |
 | 全域參數 | 右側「參數」分頁 |
 | 3D 檢視 | 中鍵旋轉、Ctrl+中鍵平移、滾輪縮放、`F` 適合視窗、Ctrl+1～7 標準視角 |
 | Claude 金鑰 | 「工具 → AI 助手設定…」（金鑰須以 `sk-ant-` 開頭） |
 
-**還不能用：** 對話面板（AI 建模）、陣列、掃掠／放樣、組合件、工程圖。
+**還不能用：** 對話面板（AI 建模）、曲線導出的複製排列、草圖導出、掃出引導線、放樣引導曲線與相切、組合件、工程圖。
 
 ### 已知限制（草圖）
 - 沒有格線、沒有「點在線上」的鎖點、沒有框選、草圖內沒有右鍵選單。
@@ -47,7 +52,7 @@
 - 角度欄位會在草圖裡加一條隱藏的建構軸（原點與 (10,0) 兩個固定點）；它是建構線，不影響輪廓。
 - 尺寸文字、箭頭用 VTK 畫（字型沒有中文，只畫數字、R、Ø、°）；限制條件圖示是 SVG 轉成貼圖，縮放時尺寸固定為 20 px。
 - 「修改」小框是 Popup 視窗並用區域事件迴圈等待，不是真正的就地編輯欄。
-- 伸長特徵在特徵樹的預設名稱仍是「拉伸N」（引擎命名），類型標籤已是伸長填料／除料。
+- 特徵預設名稱由引擎產生並用 SolidWorks 詞彙：伸長填料N／伸長除料N、旋轉填料N／除料N、掃出填料N、疊層拉伸填料N、線性複製排列N、環狀複製排列N、鏡射N、圓角N…（`FeatureType.label_for`，編號取同名稱的最大號加 1）；舊檔裡的「拉伸N」名稱保留不變。
 
 ## 3. 里程碑狀態
 
@@ -65,7 +70,8 @@
 | M4-2 | 旋轉填料／除料（含薄件） | 完成（Wave C，未 commit） |
 | M4-3 | 圓角、倒角 | 完成（Wave C，未 commit） |
 | M4-4 | 孔（直／柱／錐孔）、薄殼、拔模 | 完成（Wave C，未 commit） |
-| M4-5／4-6 | 陣列、掃掠放樣 | 未做 |
+| M4-5 | 線性／環狀複製排列、鏡射 | 完成（Wave D，未 commit） |
+| M4-6 | 掃出、疊層拉伸 | 完成（Wave D，未 commit；無引導線／相切） |
 | M4-7 | 參考幾何（基準面、基準軸） | 完成（Wave A） |
 | M5-1～5-3 | Claude 連線層、金鑰加密、對話建模迴圈 | 完成（未用真 API 驗證） |
 | M5-4a | AI 助手設定視窗 | 完成 |
@@ -75,13 +81,20 @@
 
 最近一次完整測試：見最新 commit 訊息；全部通過。
 
+### Wave D 實作備忘（複製排列、鏡射、掃出、疊層拉伸、編輯回溯）
+- **複製排列的做法**（`core/pattern_features.py`、`kernel/patterns.py`）：`Part.rebuild` 現在記錄每個特徵建構前後的形狀（`Part.before_shapes`、`Part.traces`，`BuildContext.upstream_trace`、`Part.shape_before(id)`）。複製排列／鏡射對每個來源特徵取「建構後減建構前」＝填料體、「建構前減建構後」＝除料體（`feature_delta`，原始 OCC 布林），把這些體搬到每個實例位置：填料體副本逐個聯集（檢查沒有變成不相連的新實體）、除料體副本一次切除（失敗退回逐個，錯誤會指出第幾個副本）。所以任何會改變實體的特徵（伸長、旋轉、孔精靈、掃出…）都能複製排列，不必知道它怎麼做出來。限制：它複製的是特徵「造成的改變」，不是重新執行特徵，所以貫穿到材料外的除料副本只切到有重疊的部分；來源特徵之後才被改動的面不會跟著變。
+- 特徵型別：`linear_pattern`（`target`=features／bodies、`features`＝特徵 id 清單、`direction`／`direction2`＝直線或平面參照、`spacing`、`count`、`reverse`、`skip`＝[[i,j],…]、`merge`）、`circular_pattern`（`axis` 可為圓柱面、`count`、`angle`、`equal_spacing`、`skip`＝[i,…]）、`mirror`（`plane`）。全部有完整中文 schema 說明。`feature_for_face(part, face_index, shape, before)`：用各特徵的改變體判斷某個面是哪個特徵做的（3D 點面→特徵）。
+- 掃出／疊層拉伸（`sketch/sweep_features.py`、`kernel/sweep.py`）：`sweep`（`profile`、`path`、`mode`、`orientation`、`transition`）、`loft`（`profiles`、`mode`、`ruled`、`start_tangency`／`end_tangency` 只有 none）。`sketch/profiles.py` 新增 `sketch_to_wire`（把非建構的線／弧接成一條開放或封閉的線；不連續或分岔會報錯），輪廓偵測 `find_profiles` 沒有改。掃出：路徑端點需在輪廓平面上（`orient_path` 會自動把路徑調頭）、結果用 `BOPAlgo_ArgumentAnalyzer` 檢查自我相交；轉角預設 `right`（尖角接合，L 形管體積精確）。
+- 編輯回溯：`DocumentController.display_shape`／`set_edit_context(feature_id)`／`display_changed`；`PropertyPanel` 在 `edit_feature` 設定、`clear`／`new_feature` 清除；`ViewportSync`、`ModelPicker`、屬性面板的選取框都改讀 `display_shape`。預覽在編輯中段特徵時只建構到該特徵。
+- GUI：新 `Pick` 種類 `feature`（特徵樹點選實體特徵）；`ReferenceBox` 的 `RefSpec.id_kind` 讓參數存 id 字串（`features`、`profile`、`path`、`profiles`）；`skip` 欄位是文字（`1,1; 2,0`）。新圖示 7 個（`pattern_linear`、`pattern_circular`、`mirror`、`sweep_boss/cut`、`loft_boss/cut`）。被掃出／疊層拉伸用掉的草圖和伸長一樣不再畫成線框。
+
 ### Wave C 實作備忘（旋轉、圓角、倒角、孔、薄殼、拔模）
 - 引擎：`kernel/solid_ops.py`（圓角／倒角／薄殼／拔模／旋轉／孔刀具／薄件輪廓／半空間修剪，失敗訊息為中文）；`core/solid_features.py` 註冊 `fillet`、`chamfer`、`hole`、`shell`、`draft`（`HOLE_SIZES` 是 M3～M12 尺寸表）；`sketch/features.py` 新增 `revolve`，`extrude` 新增 `end=up_to`、`up_to`、`direction_ref`、`thin`／`thin_thickness`／`thin_side`。所有邊／面用 Wave A 的持久參照（`{"kind": "face"|"edge", "selector": …}`），上游尺寸改變會跟著重建。
 - 圓角半徑過大時，核心失敗後會二分搜尋可行最大值，訊息才能寫「最大約 X mm」；`tangent_propagation=false` 只是不主動延伸（OCC 對相切邊一律延伸，沒有關閉的 API）。
 - GUI：`property_panel.py` 的 `RefSpec.multi`（可累積多個參照的選取框，`ReferenceBox.refs()`）、`CONDITIONAL_FIELDS`（依另一欄位值顯示／隱藏欄位）、`PointsEdit`（孔位置）、`LABEL_OVERRIDES`；新特徵表單會自動啟用第一個選取框（`AUTO_ACTIVATE_TYPES`），單一參照填好後跳到下一格（拔模：中立面→面）。`model_picker.point_placer` ＋ `PickScene.face_point` 做「在面上點選放置」。
 - 預覽：`DocumentController.preview_feature`（在零件複本上建構）→ `PropertyPanel.preview_changed` → `Scene.set_preview`（半透明綠，原模型淡化）。
 - 空文件視角：`Scene._frame_camera` 在沒有模型時改用基準面預設範圍（±`DEFAULT_HALF_EXTENT`），`ViewportWidget` 啟動時就設等角視角；`ViewportSync` 在模型消失或新建文件時回到預設視角。
-- 已知限制：薄件只支援封閉輪廓（沒有開放輪廓）；通過傾斜方向的「完全貫穿」不支援；孔只能在平面上；編輯中段特徵時選取框的參照仍用最終形狀產生；旋轉軸不能直接點選草圖內的線（用草圖中唯一的建構線，或選模型直線邊／基準軸）；沒有可變半徑圓角、面圓角、完全圓角。
+- 已知限制：薄件只支援封閉輪廓（沒有開放輪廓）；通過傾斜方向的「完全貫穿」不支援；孔只能在平面上；旋轉軸不能直接點選草圖內的線（用草圖中唯一的建構線，或選模型直線邊／基準軸）；沒有可變半徑圓角、面圓角、完全圓角。
 
 ### Wave B 實作備忘（圖示介面、智慧尺寸）
 - `gui/icons/`：`icon(name)`（快取，含灰階停用版）、`overlay_icon`、`faded_icon`、`render_image`；SVG 在同資料夾，打包用 `packaging/shincad.spec` 的 `datas`（`PySide6.QtSvg` 隱含匯入），凍結版從 `sys._MEIPASS/shincad/gui/icons` 讀。
@@ -98,7 +111,7 @@
 - 顯示／隱藏是 `Document.view`，指令 `datum_visibility_set`（`view_only`：不重建、不進復原、檔案內 `view` 欄位，舊檔預設全顯示）。
 - GUI：`selection.py`（`SelectionModel`）、`pick_scene.py`（numpy 射線／螢幕空間選取）、`model_picker.py`、`highlight.py`、
   `reference_display.py`、`selection_sync.py`（特徵樹同步）；屬性面板的 `ReferenceBox`＋`REFERENCE_FIELDS` 表供後續特徵共用。
-- 已知限制：基準面只能點邊框選取（填色區不可點，否則會吃掉空白處的點擊）；編輯中段特徵時，選取框的參照是用最終形狀產生的。
+- 已知限制：基準面只能點邊框選取（填色區不可點，否則會吃掉空白處的點擊）。
 
 ## 4. 接下來的建議順序
 
@@ -107,7 +120,7 @@
 3. M4-2 旋轉、M4-3 圓角／倒角、M4-4 孔／薄殼（最常用特徵）。
 4. M3-4 草圖修剪／偏移／圓角。
 5. M5-4 對話面板（AI 建模）與第一次真 API 測試。
-6. M4-5～4-7、M6、M7、M8。
+6. M6、M7、M8（M4-5～4-7 已完成）；掃出／放樣的引導線與相切、曲線導出的複製排列、草圖導出。
 
 ## 5. 尚未記入 TECH_DEBT 的重點
 

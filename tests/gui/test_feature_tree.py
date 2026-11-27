@@ -52,7 +52,7 @@ def test_empty_document_tree_shows_part_and_datums(qapp):
 def test_features_listed_with_type_labels(setup):
     _, tree, sketch_id, extrude_id = setup
     labels = tree.labels()
-    assert labels[5:] == ["底板草圖（草圖）", "拉伸1（伸長填料）"]  # GUI shows the SolidWorks term
+    assert labels[5:] == ["底板草圖（草圖）", "伸長填料1（伸長填料）"]  # the engine names features with SolidWorks terms
     assert tree.item_for_feature(sketch_id) is not None
 
 

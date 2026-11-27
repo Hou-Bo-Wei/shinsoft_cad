@@ -327,8 +327,9 @@ def test_face_pick_clears_the_tree_item_and_other_features_clear_the_selection(b
     assert window.selection.items() == [Pick("sketch", key=sketch_id)]
     mouse.click((20, 15, 10))
     assert window.feature_tree.selected_key() is None
-    window.feature_tree.select_feature(extrude_id)  # nothing to show in 3D for an extrude
-    assert len(window.selection) == 0
+    window.feature_tree.select_feature(extrude_id)  # nothing to show in 3D for an extrude: a feature pick only
+    assert window.selection.items() == [Pick("feature", key=extrude_id)]
+    assert not window.picker.scene.has(Pick("feature", key=extrude_id))
 
 
 def test_the_hover_highlight_is_not_drawn_on_something_already_selected(block, mouse):

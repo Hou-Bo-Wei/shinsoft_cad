@@ -100,6 +100,8 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
         # dress-up features and revolve/extrude end conditions resolve face and edge references too
         "feature_add__fillet", "feature_add__chamfer", "feature_add__hole", "feature_add__shell",
         "feature_add__draft", "feature_add__revolve", "feature_add__extrude",
+        # patterns and mirrors take direction, axis and plane references
+        "feature_add__linear_pattern", "feature_add__circular_pattern", "feature_add__mirror",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

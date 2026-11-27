@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import TYPE_CHECKING
 
 from shincad._plugins import load_failure_summary
@@ -25,7 +26,7 @@ from shincad.core.schema import SchemaError, apply_defaults, validate
 if TYPE_CHECKING:
     from shincad.core.document import Document, Part
 
-__all__ = ["register_builtin_commands"]
+__all__ = ["default_feature_name", "register_builtin_commands"]
 
 
 def _get_part(document: "Document", part_id: str) -> "Part":
@@ -177,6 +178,13 @@ def _feature_add_schema() -> dict:
     }
 
 
+def default_feature_name(part: "Part", stem: str) -> str:
+    """``stem`` plus the next free number among the part's features named ``stem<N>``."""
+    pattern = re.compile(rf"^{re.escape(stem)}(\d+)$")
+    used = [int(m.group(1)) for f in part.features if (m := pattern.match(f.name))]
+    return f"{stem}{max(used, default=0) + 1}"
+
+
 def _cmd_feature_add(document: "Document", params: dict) -> dict:
     part = _get_part(document, params["part_id"])
     type_name = params["type"]
@@ -191,11 +199,10 @@ def _cmd_feature_add(document: "Document", params: dict) -> dict:
     # copy the caller's dict so later mutation cannot reach into the document
     user_params = copy.deepcopy(user_params)
 
-    same_type = sum(1 for feature in part.features if feature.type == type_name)
     feature = Feature(
         id=document.new_id("f"),
         type=type_name,
-        name=provided_name or f"{feature_type.label}{same_type + 1}",
+        name=provided_name or default_feature_name(part, feature_type.display_label(user_params)),
         params=user_params,
     )
     try:

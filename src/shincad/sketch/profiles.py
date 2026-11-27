@@ -1208,3 +1208,49 @@ def sketch_to_faces(sketch: Sketch, tol: float = 1e-6) -> list[cq.Face]:
             f"輪廓片段未頭尾相接：實體 {'、'.join(ps.open_entities)}"
         )
     return [profile_to_face(profile, sketch, tol) for profile in ps.profiles]
+
+
+def sketch_to_wire(sketch: Sketch, tol: float = 1e-6) -> cq.Wire:
+    """The sketch's non-construction lines and arcs as one connected wire (open or closed).
+
+    Used for sweep paths, which unlike profiles need not be closed. Raises
+    ``SketchProfileError`` when there is nothing to chain, the pieces fall into
+    more than one chain, or three or more pieces meet at one end (a branch).
+    """
+    tol = _check_tol(sketch, tol)
+    ids = [
+        entity.id
+        for entity in sketch.entities.values()
+        if isinstance(entity, (Line, Arc, Circle)) and not entity.construction
+    ]
+    if not ids:
+        raise SketchProfileError("草圖裡沒有線、弧或圓可以組成路徑")
+    curves = {eid: _curve_of(sketch, sketch.get(eid)) for eid in ids}
+    clusterer = _Clusterer(tol)
+    ends: dict[tuple[float, float], int] = {}
+    for curve in curves.values():
+        if curve.is_full_circle and curve.kind == "arc" and curve.a == curve.b:
+            continue
+        for xy in (curve.a, curve.b):
+            node = clusterer.cluster(xy)
+            ends[node] = ends.get(node, 0) + 1
+    if any(count > 2 for count in ends.values()):
+        raise SketchProfileError("路徑在某個點分岔（三條以上的線交會），路徑必須是一條不分岔的連續曲線")
+    try:
+        edges = [_edge_for(sketch, eid) for eid in ids]
+        from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
+        from OCP.TopTools import TopTools_HSequenceOfShape
+
+        sequence = TopTools_HSequenceOfShape()
+        for edge in edges:
+            sequence.Append(edge.wrapped)
+        joined = TopTools_HSequenceOfShape()
+        ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(sequence, tol * 10.0, False, joined)
+    except SketchProfileError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise SketchProfileError(f"無法把草圖圖元接成路徑：{exc}") from None
+    wires = [cq.Wire(joined.Value(i)) for i in range(1, joined.Length() + 1)]
+    if len(wires) != 1:
+        raise SketchProfileError(f"草圖的圖元沒有連成一條路徑（分成 {len(wires)} 段），請讓線的端點相接")
+    return wires[0]

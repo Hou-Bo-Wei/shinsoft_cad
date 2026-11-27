@@ -1,8 +1,10 @@
 """Keeps the feature tree's current item and the ``SelectionModel`` in step.
 
 A datum plane, the origin, a reference plane/axis or a sketch selected in the
-3D view becomes the tree's current item, and the other way round. Faces, edges
-and vertices have no tree item: picking one clears the tree's current item.
+3D view becomes the tree's current item, and the other way round. A solid
+feature (extrude, hole, ...) selected in the tree is a ``feature`` pick, which
+the pattern forms take as their source. Faces, edges and vertices have no tree
+item: picking one clears the tree's current item.
 """
 
 from __future__ import annotations
@@ -30,8 +32,7 @@ def pick_for_key(key: Key | None, controller: DocumentController) -> Pick | None
             feature = controller.part.find(value)
         except KeyError:
             return None
-        pick_kind = _FEATURE_PICK_KINDS.get(feature.type)
-        return Pick(pick_kind, key=value) if pick_kind else None
+        return Pick(_FEATURE_PICK_KINDS.get(feature.type, "feature"), key=value)
     return None
 
 

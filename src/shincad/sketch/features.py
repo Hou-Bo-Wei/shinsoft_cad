@@ -830,6 +830,13 @@ _SKETCH = FeatureType(
     ),
 )
 
+def _boss_or_cut(boss: str, cut: str):
+    def label(params: dict) -> str:
+        return cut if params.get("mode") == "cut" else boss
+
+    return label
+
+
 _EXTRUDE = FeatureType(
     name="extrude",
     label="拉伸",
@@ -840,6 +847,7 @@ _EXTRUDE = FeatureType(
         "mode=cut 用來挖孔或切槽。end 可為指定深度、對稱、兩側不同深度、完全貫穿或成形至某一面（up_to）；"
         "direction_ref 可改用其他方向；thin=true 做薄件（只長出壁厚 thin_thickness 的牆）。"
     ),
+    label_for=_boss_or_cut("伸長填料", "伸長除料"),
 )
 
 
@@ -853,6 +861,7 @@ _REVOLVE = FeatureType(
         "軸預設是草圖中唯一的建構線（中心線），也可用 axis 指定草圖線、模型直線邊或基準軸；"
         "輪廓不可跨過旋轉軸。angle 預設 360，direction 可單向、中間面對稱或雙向。"
     ),
+    label_for=_boss_or_cut("旋轉填料", "旋轉除料"),
 )
 
 
@@ -861,3 +870,6 @@ def register_sketch_features() -> None:
     register_feature_type(_SKETCH, replace=True)
     register_feature_type(_EXTRUDE, replace=True)
     register_feature_type(_REVOLVE, replace=True)
+    from shincad.sketch.sweep_features import register_sweep_features
+
+    register_sweep_features()

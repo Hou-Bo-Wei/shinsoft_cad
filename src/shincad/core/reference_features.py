@@ -323,7 +323,7 @@ def describe_reference(ref: object, feature_name: Callable[[str], str] | None = 
         return DATUM_PLANE_LABELS.get(ref.get("name"), str(ref.get("name")))
     if kind == "datum_axis":
         return f"{str(ref.get('name')).upper()} 軸"
-    if kind in ("plane_feature", "axis_feature"):
+    if kind in ("plane_feature", "axis_feature", "sketch", "feature"):
         return name_of(str(ref.get("feature")))
     if kind in ("face", "edge"):
         label = "面" if kind == "face" else "邊"

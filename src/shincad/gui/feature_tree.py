@@ -54,7 +54,14 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
         return "extrude_cut" if cut else "extrude_boss"
     if type_name == "revolve":
         return "revolve_cut" if cut else "revolve_boss"
+    if type_name == "sweep":
+        return "sweep_cut" if cut else "sweep_boss"
+    if type_name == "loft":
+        return "loft_cut" if cut else "loft_boss"
     return {
+        "linear_pattern": "pattern_linear",
+        "circular_pattern": "pattern_circular",
+        "mirror": "mirror",
         "sketch": "sketch",
         "ref_plane": "ref_plane",
         "ref_axis": "ref_axis",
@@ -86,20 +93,10 @@ def _ask_name(parent: QWidget, current: str) -> str | None:
     return text if ok else None
 
 
-#: SolidWorks (Traditional Chinese) terms for the two kinds of extrude. The engine's
-#: own feature type label is the generic 拉伸; the GUI shows the mode-specific term.
-EXTRUDE_LABELS = {"add": "伸長填料", "cut": "伸長除料"}
-REVOLVE_LABELS = {"add": "旋轉填料", "cut": "旋轉除料"}
-
-
 def type_label(type_name: str, params: dict | None = None) -> str:
-    """Display label of a feature type (extrudes depend on their ``mode``)."""
-    if type_name == "extrude":
-        return EXTRUDE_LABELS.get((params or {}).get("mode", "add"), EXTRUDE_LABELS["add"])
-    if type_name == "revolve":
-        return REVOLVE_LABELS.get((params or {}).get("mode", "add"), REVOLVE_LABELS["add"])
+    """Display label of a feature type (extrudes, revolves, sweeps and lofts depend on their ``mode``)."""
     try:
-        return get_feature_type(type_name).label
+        return get_feature_type(type_name).display_label(params)
     except KeyError:
         return type_name
 

@@ -889,7 +889,7 @@ class TestSessionFlow:
         part = session.document.get_part(part_id)
         assert [feature.id for feature in part.features] == [sketch_id, extrude_id]
         assert part.features[0].name == "草圖1"
-        assert part.features[1].name == "拉伸1"
+        assert part.features[1].name == "伸長填料1"
         assert math.isclose(part.shape.Volume(), 1000.0, rel_tol=TOL)
         assert part.statuses[sketch_id].state == "ok"
         assert part.statuses[extrude_id].state == "ok"

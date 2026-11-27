@@ -41,6 +41,9 @@ DEFAULT_FILLET_RADIUS = 2
 DEFAULT_CHAMFER_DISTANCE = 2
 DEFAULT_SHELL_THICKNESS = 2
 DEFAULT_DRAFT_ANGLE = 3
+DEFAULT_PATTERN_SPACING = 20
+DEFAULT_PATTERN_COUNT = 3
+DEFAULT_CIRCULAR_COUNT = 6
 DEFAULT_HOLE_DEPTH = 10
 DEFAULT_HOLE_SIZE = "M6"
 DEFAULT_REFERENCE_OFFSET = 10
@@ -187,6 +190,28 @@ class MainWindow(QMainWindow):
         self.draft_action = self._add_enabled(
             insert_menu, "拔模…", self.insert_draft, "draft", "把選取的面相對中立面傾斜一個角度"
         )
+        self.sweep_boss_action = self._add_enabled(
+            insert_menu, "掃出填料", lambda: self.insert_sweep("add"), "sweep_boss", "把輪廓草圖沿路徑草圖掃出實體"
+        )
+        self.sweep_cut_action = self._add_enabled(
+            insert_menu, "掃出除料", lambda: self.insert_sweep("cut"), "sweep_cut", "把輪廓草圖沿路徑草圖掃出並切除"
+        )
+        self.loft_boss_action = self._add_enabled(
+            insert_menu, "疊層拉伸填料", lambda: self.insert_loft("add"), "loft_boss", "依序通過兩個以上的輪廓草圖放樣成實體"
+        )
+        self.loft_cut_action = self._add_enabled(
+            insert_menu, "疊層拉伸除料", lambda: self.insert_loft("cut"), "loft_cut", "依序通過兩個以上的輪廓草圖放樣並切除"
+        )
+        insert_menu.addSeparator()
+        self.linear_pattern_action = self._add_enabled(
+            insert_menu, "線性複製排列…", self.insert_linear_pattern, "pattern_linear", "沿一或兩個方向複製排列特徵或實體"
+        )
+        self.circular_pattern_action = self._add_enabled(
+            insert_menu, "環狀複製排列…", self.insert_circular_pattern, "pattern_circular", "繞一條軸複製排列特徵或實體"
+        )
+        self.mirror_action = self._add_enabled(
+            insert_menu, "鏡射…", self.insert_mirror, "mirror", "把特徵或實體對一個平面鏡射"
+        )
         insert_menu.addSeparator()
         reference_menu = insert_menu.addMenu("參考幾何")
         self.ref_plane_action = self._add_enabled(
@@ -223,6 +248,8 @@ class MainWindow(QMainWindow):
             [
                 self.sketch_action, None,
                 self.extrude_boss_action, self.extrude_cut_action, self.revolve_boss_action, self.revolve_cut_action, None,
+                self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action, None,
+                self.linear_pattern_action, self.circular_pattern_action, self.mirror_action, None,
                 self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action, None,
                 self.undo_action, self.redo_action,
             ],
@@ -335,6 +362,7 @@ class MainWindow(QMainWindow):
                 self.new_action, self.open_action, self.save_action, self.save_as_action,
                 self.export_action, self.undo_action, self.redo_action, self.delete_action,
                 self.extrude_boss_action, self.extrude_cut_action, self.sketch_action,
+                self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action,
                 self.ref_plane_action, self.ref_axis_action, *self._sketch_dependent_actions(), *self._solid_actions(),
             ):
                 action.setEnabled(False)
@@ -361,6 +389,9 @@ class MainWindow(QMainWindow):
         has_solid = controller.part is not None and controller.part.shape is not None
         for action in self._solid_actions():
             action.setEnabled(has_solid)
+        sketches = sum(1 for f in (controller.part.features if controller.part else []) if f.type == "sketch")
+        for action in (self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action):
+            action.setEnabled(sketches >= 2)  # a sweep or loft needs at least two sketches
         self.delete_action.setEnabled(selected is not None)
         self.export_action.setEnabled(controller.part is not None)
 
@@ -369,7 +400,10 @@ class MainWindow(QMainWindow):
 
     def _solid_actions(self) -> tuple[QAction, ...]:
         """Features that work on the solid built so far."""
-        return (self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action)
+        return (
+            self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action,
+            self.linear_pattern_action, self.circular_pattern_action, self.mirror_action,
+        )
 
     def _show_rebuild_errors(self) -> None:
         errors = self.controller.rebuild_errors()
@@ -436,6 +470,25 @@ class MainWindow(QMainWindow):
     def insert_draft(self) -> bool:
         return self._open_new_feature("draft", {"angle": DEFAULT_DRAFT_ANGLE})
 
+    def insert_sweep(self, mode: str) -> bool:
+        """掃出: the selected sketch is the profile; the path is picked next."""
+        return self._open_new_feature("sweep", {"mode": mode})
+
+    def insert_loft(self, mode: str) -> bool:
+        """疊層拉伸: pick the profile sketches in order."""
+        return self._open_new_feature("loft", {"mode": mode})
+
+    def insert_linear_pattern(self) -> bool:
+        return self._open_new_feature(
+            "linear_pattern", {"spacing": DEFAULT_PATTERN_SPACING, "count": DEFAULT_PATTERN_COUNT}
+        )
+
+    def insert_circular_pattern(self) -> bool:
+        return self._open_new_feature("circular_pattern", {"count": DEFAULT_CIRCULAR_COUNT, "angle": 360})
+
+    def insert_mirror(self) -> bool:
+        return self._open_new_feature("mirror", {})
+
     def _set_point_placement(self, on: bool) -> None:
         """Hole form: clicks on a face add hole positions instead of selecting."""
         self.picker.point_placer = self.property_panel.place_hole_point if on else None
@@ -463,11 +516,11 @@ class MainWindow(QMainWindow):
         return self._open_new_feature("ref_axis", {"mode": mode})
 
     def _is_round_face(self, index: int) -> bool:
-        part = self.controller.part
-        if part is None or part.shape is None:
+        shape = self.controller.display_shape
+        if shape is None:
             return False
         try:
-            return part.shape.Faces()[index].geomType() in ("CYLINDER", "CONE")
+            return shape.Faces()[index].geomType() in ("CYLINDER", "CONE")
         except Exception:  # noqa: BLE001
             return False
 

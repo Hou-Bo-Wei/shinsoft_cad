@@ -30,6 +30,8 @@ class DocumentController(QObject):
     changed = Signal()
     #: What is shown or hidden changed (``datum_visibility_set``); not an undoable edit.
     view_changed = Signal()
+    #: The shape shown (and picked) changed without a document change: a feature form opened or closed.
+    display_changed = Signal()
     #: A different Document object is now active (new/open).
     replaced = Signal()
     #: Title, dirty flag, path or undo/redo availability changed.
@@ -43,6 +45,8 @@ class DocumentController(QObject):
         self.document: Document
         self.session: Session
         self._saved_state: dict = {}
+        self._edit_context: str | None = None
+        self._context_shape = None
         self._install(self._blank_document(), None)
 
     # -- document lifecycle ----------------------------------------------------
@@ -57,6 +61,8 @@ class DocumentController(QObject):
         return document
 
     def _install(self, document: Document, path: Path | None) -> None:
+        self._edit_context = None
+        self._context_shape = None
         self.document = document
         self.session = Session(document)
         self.path = path
@@ -106,6 +112,42 @@ class DocumentController(QObject):
         return self.document.parts[0] if self.document.parts else None
 
     @property
+    def display_shape(self):  # type: ignore[no-untyped-def]
+        """The shape the viewport shows and the user picks on.
+
+        Normally the part's shape. While a feature form is open for feature N it is the
+        solid as it was just before N (SolidWorks rolls the model back while a feature is
+        edited), so faces and edges that later features changed or removed can still be
+        picked, and references made now resolve at that feature's position.
+        """
+        part = self.part
+        if part is None:
+            return None
+        return self._context_shape if self._edit_context is not None else part.shape
+
+    @property
+    def edit_context(self) -> str | None:
+        """Id of the feature whose form is open (the display is rolled back to before it), or None."""
+        return self._edit_context
+
+    def set_edit_context(self, feature_id: str | None) -> None:
+        """Show the solid as it was before ``feature_id`` (None: the final shape again)."""
+        before = self.display_shape
+        self._edit_context = feature_id
+        self._refresh_context()
+        if self.display_shape is not before:
+            self.display_changed.emit()
+
+    def _refresh_context(self) -> None:
+        part = self.part
+        feature_id = self._edit_context
+        if feature_id is not None and part is not None and any(f.id == feature_id for f in part.features):
+            self._context_shape = part.shape_before(feature_id)
+        else:
+            self._edit_context = None
+            self._context_shape = None
+
+    @property
     def part_id(self) -> str | None:
         part = self.part
         return part.id if part is not None else None
@@ -139,6 +181,10 @@ class DocumentController(QObject):
         else:
             trial.find(feature_id).params = dict(params)
             target = feature_id
+            position = trial.index_of(feature_id) + 1
+            if position < len(trial.features):
+                # like the form: show the model up to the edited feature, later ones do not matter here
+                trial.rollback = position
         trial.rebuild()
         status = trial.statuses.get(target)
         if status is None or status.state == "error":
@@ -210,5 +256,6 @@ class DocumentController(QObject):
         self.state_changed.emit()
 
     def _on_document_notify(self, _document: Document) -> None:
+        self._refresh_context()
         self.changed.emit()
         self.state_changed.emit()
