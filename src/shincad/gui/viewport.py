@@ -57,6 +57,16 @@ class ViewportWidget(QWidget):
         self._style.user_manipulated = False
         self.render()
 
+    def set_shape(self, shape, *, fit: bool) -> None:  # type: ignore[no-untyped-def]
+        """Replace the displayed shape (None clears); the camera moves only when ``fit``."""
+        self.scene.clear()
+        if shape is not None:
+            self.scene.show_shape(shape)
+            if fit:
+                self.scene.reset_camera_iso()
+                self._style.user_manipulated = False
+        self.render()
+
     def clear(self) -> None:
         self.scene.clear()
         self.render()

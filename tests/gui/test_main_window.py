@@ -18,9 +18,10 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDockWidget  # noqa: E402
 
 from shincad.gui.main_window import MainWindow  # noqa: E402
+from shincad.kernel.primitives import make_box  # noqa: E402
 
-DISABLED_ACTIONS = ("新建", "開啟…", "儲存", "復原", "重做")
-ENABLED_ACTIONS = ("適合視窗", "等角視圖", "離開", "關於")
+DISABLED_ACTIONS = ("復原", "重做", "草圖", "伸長填料", "伸長除料", "刪除特徵")
+ENABLED_ACTIONS = ("新建", "開啟…", "儲存", "另存新檔…", "匯出…", "適合視窗", "等角視圖", "離開", "關於")
 
 VIEW_SHORTCUTS = {
     "front": "Ctrl+1",
@@ -47,9 +48,11 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def _window_with_events(qapp):
+def _window_with_events(qapp, *, demo_shape: bool = False):
     window = MainWindow()
     window.show()
+    if demo_shape:
+        window.viewport.show_shape(make_box(100.0, 60.0, 40.0))
     for _ in range(5):
         qapp.processEvents()
     return window
@@ -58,7 +61,7 @@ def _window_with_events(qapp):
 def test_main_window_shell(qapp):
     window = _window_with_events(qapp)
     try:
-        assert window.windowTitle() == "ShinCAD"
+        assert window.windowTitle() == "ShinCAD - 未命名"
         assert window.statusBar().currentMessage() == "就緒"
 
         tree_dock, props_dock, chat_dock = (
@@ -78,9 +81,10 @@ def test_main_window_shell(qapp):
         tree = tree_dock.widget()
         assert tree.topLevelItemCount() == 1
         assert tree.topLevelItem(0).text(0) == "零件1"
+        assert tree.labels() == ["零件1", "原點", "上視基準面", "前視基準面", "右視基準面"]
 
         menubar = window.menuBar()
-        assert [action.text() for action in menubar.actions()] == ["檔案", "編輯", "檢視", "工具", "說明"]
+        assert [action.text() for action in menubar.actions()] == ["檔案", "編輯", "檢視", "插入", "工具", "說明"]
 
         state: dict[str, bool] = {}
         for menu_action in menubar.actions():
@@ -91,7 +95,7 @@ def test_main_window_shell(qapp):
         for text in ENABLED_ACTIONS:
             assert state[text] is True, text
 
-        assert window.viewport.scene.actor_count() >= 1
+        assert window.viewport.scene.actor_count() == 0  # a new document has no geometry
     finally:
         window.close()
         for _ in range(3):
@@ -99,7 +103,7 @@ def test_main_window_shell(qapp):
 
 
 def test_fit_all_and_iso_view_trigger_render(qapp):
-    window = _window_with_events(qapp)
+    window = _window_with_events(qapp, demo_shape=True)
     try:
         rw = window.viewport._vtk_widget.GetRenderWindow()
         rw.AddObserver("EndEvent", lambda obj, evt: calls.append(True))
@@ -154,7 +158,7 @@ def test_standard_view_menu_actions_exist_with_shortcuts(qapp):
 
 def test_standard_view_trigger_changes_camera(qapp):
     """Standard view shortcuts point the camera; F fits; axes toggles."""
-    window = _window_with_events(qapp)
+    window = _window_with_events(qapp, demo_shape=True)
     try:
         camera = window.viewport.scene.renderer.GetActiveCamera()
 

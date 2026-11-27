@@ -1,25 +1,34 @@
-"""Main window: menus, status bar, dock panels, 3D viewport."""
+"""Main window: menus, status bar, dock panels, 3D viewport.
+
+Mostly wiring: the document lives in ``DocumentController``, file dialogs in
+``FileUi``, and the docks are ``FeatureTree``, ``PropertyPanel`` and ``ParamTable``.
+"""
 
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QDialog,
     QDockWidget,
-    QLabel,
     QMainWindow,
+    QTabWidget,
     QTextEdit,
-    QTreeWidget,
-    QTreeWidgetItem,
-    QVBoxLayout,
+    QToolBar,
     QWidget,
 )
 
 import shincad
-from shincad.app import show_demo_box
 from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
+from shincad.gui.document_controller import DocumentController
+from shincad.gui.feature_tree import FeatureTree
+from shincad.gui.file_ui import FileUi
+from shincad.gui.param_table import ParamTable
+from shincad.gui.property_panel import PropertyPanel
 from shincad.gui.viewport import ViewportWidget
+from shincad.gui.viewport_sync import ViewportSync
+
+DEFAULT_EXTRUDE_DEPTH = 10
 
 # Ctrl+N shortcuts for the seven standard views, in table order.
 VIEW_SHORTCUTS = {
@@ -38,14 +47,19 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("ShinCAD")
         self.resize(1280, 800)
+        self.controller = DocumentController(self)
+        self.file_ui = FileUi(self, self.controller)
+        self.file_ui.notify = lambda text: self.statusBar().showMessage(text, 5000)
+        self._rebuild_error_shown = False
         self._build_central()
-        self._build_menus()
         self._build_docks()
+        self._build_menus()
+        self._build_toolbar()
+        self.viewport_sync = ViewportSync(self.controller, self.viewport)
+        self._connect_signals()
         self.statusBar().showMessage("就緒")
-        show_demo_box(self.viewport.scene)
-        self.viewport.render()
+        self._refresh_state()
 
     def _build_central(self) -> None:
         self.viewport = ViewportWidget(self)
@@ -53,14 +67,26 @@ class MainWindow(QMainWindow):
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("檔案")
-        self._add_disabled(file_menu, "新建")
-        self._add_disabled(file_menu, "開啟…")
-        self._add_disabled(file_menu, "儲存")
+        self.new_action = self._add_enabled(file_menu, "新建", self.file_ui.new)
+        self.new_action.setShortcut(QKeySequence.StandardKey.New)
+        self.open_action = self._add_enabled(file_menu, "開啟…", self.file_ui.open)
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.save_action = self._add_enabled(file_menu, "儲存", self.file_ui.save)
+        self.save_action.setShortcut(QKeySequence.StandardKey.Save)
+        self.save_as_action = self._add_enabled(file_menu, "另存新檔…", self.file_ui.save_as)
+        self.save_as_action.setShortcut("Ctrl+Shift+S")
+        file_menu.addSeparator()
+        self.export_action = self._add_enabled(file_menu, "匯出…", self.file_ui.export)
+        file_menu.addSeparator()
         self._add_enabled(file_menu, "離開", self.close)
 
         edit_menu = self.menuBar().addMenu("編輯")
-        self._add_disabled(edit_menu, "復原")
-        self._add_disabled(edit_menu, "重做")
+        self.undo_action = self._add_enabled(edit_menu, "復原", self.controller.undo)
+        self.undo_action.setShortcut("Ctrl+Z")
+        self.redo_action = self._add_enabled(edit_menu, "重做", self.controller.redo)
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        edit_menu.addSeparator()
+        self.delete_action = self._add_enabled(edit_menu, "刪除特徵", self._delete_selected)
 
         view_menu = self.menuBar().addMenu("檢視")
         fit_action = self._add_enabled(view_menu, "適合視窗", self.viewport.fit_all)
@@ -91,6 +117,16 @@ class MainWindow(QMainWindow):
             action.setChecked(True)
             self.datum_actions[kind] = action
 
+        insert_menu = self.menuBar().addMenu("插入")
+        self.sketch_action = self._add_enabled(insert_menu, "草圖", lambda: None)
+        self.sketch_action.setEnabled(False)  # wave 3: sketch editor
+        self.extrude_boss_action = self._add_enabled(
+            insert_menu, "伸長填料", lambda: self.insert_extrude("add")
+        )
+        self.extrude_cut_action = self._add_enabled(
+            insert_menu, "伸長除料", lambda: self.insert_extrude("cut")
+        )
+
         tools_menu = self.menuBar().addMenu("工具")
         self.ai_settings_action = self._add_enabled(
             tools_menu, "AI 助手設定…", self.open_ai_settings
@@ -105,22 +141,23 @@ class MainWindow(QMainWindow):
         menu.addAction(action)
         return action
 
-    def _add_disabled(self, menu, text: str) -> None:
-        action = QAction(text, self)
-        action.setEnabled(False)
-        menu.addAction(action)
+    def _build_toolbar(self) -> None:
+        self.insert_toolbar = QToolBar("插入", self)
+        self.insert_toolbar.setObjectName("插入")
+        for action in (self.sketch_action, self.extrude_boss_action, self.extrude_cut_action):
+            self.insert_toolbar.addAction(action)
+        self.addToolBar(self.insert_toolbar)
 
     def _build_docks(self) -> None:
-        tree = QTreeWidget()
-        tree.setHeaderHidden(True)
-        QTreeWidgetItem(tree, ["零件1"])
-        self.tree_dock = self._add_dock("特徵樹", tree, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.feature_tree = FeatureTree(self.controller)
+        self.tree_dock = self._add_dock("特徵樹", self.feature_tree, Qt.DockWidgetArea.LeftDockWidgetArea)
 
-        props = QWidget()
-        layout = QVBoxLayout(props)
-        layout.addWidget(QLabel("屬性將在後續版本提供"))
-        layout.addStretch(1)
-        self.props_dock = self._add_dock("屬性", props, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.property_panel = PropertyPanel(self.controller)
+        self.param_table = ParamTable(self.controller)
+        self.props_tabs = QTabWidget()
+        self.props_tabs.addTab(self.property_panel, "屬性")
+        self.props_tabs.addTab(self.param_table, "參數")
+        self.props_dock = self._add_dock("屬性", self.props_tabs, Qt.DockWidgetArea.RightDockWidgetArea)
 
         chat = QTextEdit()
         chat.setReadOnly(True)
@@ -135,7 +172,72 @@ class MainWindow(QMainWindow):
         self.addDockWidget(area, dock)
         return dock
 
+    def _connect_signals(self) -> None:
+        self.controller.state_changed.connect(self._refresh_state)
+        self.controller.changed.connect(self._show_rebuild_errors)
+        self.controller.error.connect(lambda text: self.statusBar().showMessage(text, 8000))
+        self.feature_tree.selection_changed.connect(self._refresh_state)
+        self.feature_tree.edit_requested.connect(self.edit_feature)
+        self.property_panel.feature_created.connect(self.feature_tree.select_feature)
+
+    # -- document-driven UI state --------------------------------------------------------
+
+    def _refresh_state(self) -> None:
+        controller = self.controller
+        self.setWindowTitle(controller.window_title())
+        self.undo_action.setText(controller.undo_text())
+        self.undo_action.setEnabled(controller.session.can_undo)
+        self.redo_action.setText(controller.redo_text())
+        self.redo_action.setEnabled(controller.session.can_redo)
+        selected = self.feature_tree.selected_feature()
+        sketch_selected = selected is not None and selected.type == "sketch"
+        self.extrude_boss_action.setEnabled(sketch_selected)
+        self.extrude_cut_action.setEnabled(sketch_selected)
+        self.delete_action.setEnabled(selected is not None)
+        self.export_action.setEnabled(controller.part is not None)
+
+    def _show_rebuild_errors(self) -> None:
+        errors = self.controller.rebuild_errors()
+        if errors:
+            _, name, message = errors[0]
+            extra = f"（另有 {len(errors) - 1} 個）" if len(errors) > 1 else ""
+            self.statusBar().showMessage(f"重建錯誤：{name}：{message}{extra}")
+            self._rebuild_error_shown = True
+        elif self._rebuild_error_shown:
+            self.statusBar().showMessage("就緒")
+            self._rebuild_error_shown = False
+
+    # -- actions ---------------------------------------------------------------------------
+
+    def edit_feature(self, feature_id: str) -> None:
+        """Show the feature in the property panel."""
+        if self.property_panel.edit_feature(feature_id):
+            self.props_tabs.setCurrentWidget(self.property_panel)
+            self.props_dock.raise_()
+
+    def insert_extrude(self, mode: str) -> bool:
+        """Open the new-feature form for an extrude of the selected sketch."""
+        selected = self.feature_tree.selected_feature()
+        if selected is None or selected.type != "sketch":
+            return False
+        opened = self.property_panel.new_feature(
+            "extrude",
+            {"sketch": selected.id, "mode": mode, "end": "blind", "depth": DEFAULT_EXTRUDE_DEPTH},
+        )
+        if opened:
+            self.props_tabs.setCurrentWidget(self.property_panel)
+            self.props_dock.raise_()
+        return opened
+
+    def _delete_selected(self) -> None:
+        feature_id = self.feature_tree.selected_feature_id()
+        if feature_id is not None:
+            self.feature_tree.act_delete(feature_id)
+
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if not self.file_ui.confirm_discard():
+            event.ignore()
+            return
         self.viewport.finalize()
         super().closeEvent(event)
 

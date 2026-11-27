@@ -1,0 +1,263 @@
+"""Feature tree dock widget: part, datum items, features and the rollback bar."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QKeyEvent
+from PySide6.QtWidgets import QInputDialog, QMenu, QStyle, QTreeWidget, QTreeWidgetItem, QWidget
+
+from shincad.core.features import get_feature_type
+from shincad.gui.document_controller import DocumentController
+
+KIND_ROLE = int(Qt.ItemDataRole.UserRole)
+VALUE_ROLE = KIND_ROLE + 1
+
+KIND_PART = "part"
+KIND_ORIGIN = "origin"
+KIND_PLANE = "plane"
+KIND_FEATURE = "feature"
+KIND_ROLLBACK = "rollback"
+
+#: Fixed datum items; the plane names are the ones the sketch plane API uses.
+DATUM_ITEMS = (
+    (KIND_ORIGIN, "", "原點"),
+    (KIND_PLANE, "top", "上視基準面"),
+    (KIND_PLANE, "front", "前視基準面"),
+    (KIND_PLANE, "right", "右視基準面"),
+)
+ROLLBACK_TEXT = "— 回溯控制棒 —"
+
+_GREY = QBrush(QColor(140, 140, 140))
+_RED = QBrush(QColor(200, 30, 30))
+
+Key = tuple[str, str]
+
+
+def _ask_name(parent: QWidget, current: str) -> str | None:
+    text, ok = QInputDialog.getText(parent, "重新命名", "特徵名稱：", text=current)
+    return text if ok else None
+
+
+def type_label(type_name: str) -> str:
+    try:
+        return get_feature_type(type_name).label
+    except KeyError:
+        return type_name
+
+
+def _key_of(item: QTreeWidgetItem | None) -> Key | None:
+    if item is None:
+        return None
+    return (item.data(0, KIND_ROLE), item.data(0, VALUE_ROLE) or "")
+
+
+class FeatureTree(QTreeWidget):
+    """Shows the controller's part; every edit goes through controller commands."""
+
+    #: Current item changed (use the ``selected_*`` accessors).
+    selection_changed = Signal()
+    #: User asked to edit a feature (menu or double-click); argument is the feature id.
+    edit_requested = Signal(str)
+
+    def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self.setHeaderHidden(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_context_menu_requested)
+        self.currentItemChanged.connect(lambda *_: self.selection_changed.emit())
+        self.itemDoubleClicked.connect(self._on_double_clicked)
+        controller.changed.connect(self.refresh)
+        self.refresh()
+
+    # -- content -------------------------------------------------------------------
+
+    def refresh(self) -> None:
+        """Rebuild the items from the document, keeping the selection if it still exists."""
+        before = _key_of(self.currentItem())
+        self.blockSignals(True)
+        self.clear()
+        part = self.controller.part
+        if part is not None:
+            self._fill(part)
+        target = next((item for item in self._items() if _key_of(item) == before), None)
+        self.setCurrentItem(target)
+        self.blockSignals(False)
+        if _key_of(self.currentItem()) != before:
+            self.selection_changed.emit()
+
+    def _fill(self, part) -> None:  # type: ignore[no-untyped-def]
+        root = QTreeWidgetItem(self, [part.name])
+        root.setData(0, KIND_ROLE, KIND_PART)
+        for kind, value, text in DATUM_ITEMS:
+            item = QTreeWidgetItem(root, [text])
+            item.setData(0, KIND_ROLE, kind)
+            item.setData(0, VALUE_ROLE, value)
+        for index, feature in enumerate(part.features):
+            if part.rollback is not None and index == part.rollback:
+                self._add_rollback_marker(root)
+            self._add_feature(root, part, feature)
+        root.setExpanded(True)
+
+    def _add_rollback_marker(self, root: QTreeWidgetItem) -> None:
+        marker = QTreeWidgetItem(root, [ROLLBACK_TEXT])
+        marker.setData(0, KIND_ROLE, KIND_ROLLBACK)
+        marker.setForeground(0, _GREY)
+
+    def _add_feature(self, root: QTreeWidgetItem, part, feature) -> None:  # type: ignore[no-untyped-def]
+        label = type_label(feature.type)
+        text = f"{feature.name}（{label}）"
+        status = part.statuses.get(feature.id)
+        state = status.state if status is not None else "ok"
+        tooltip = f"{label}：{feature.name}"
+        if state == "suppressed":
+            text += " （已抑制）"
+        item = QTreeWidgetItem(root, [text])
+        item.setData(0, KIND_ROLE, KIND_FEATURE)
+        item.setData(0, VALUE_ROLE, feature.id)
+        if state in ("suppressed", "rolled_back"):
+            item.setForeground(0, _GREY)
+        elif state == "error":
+            item.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxCritical))
+            item.setForeground(0, _RED)
+            tooltip = f"重建失敗：{status.message}"
+        item.setToolTip(0, tooltip)
+
+    def _items(self) -> list[QTreeWidgetItem]:
+        root = self.topLevelItem(0)
+        if root is None:
+            return []
+        return [root] + [root.child(i) for i in range(root.childCount())]
+
+    def labels(self) -> list[str]:
+        """Texts of the part item followed by its children, for tests and tooling."""
+        return [item.text(0) for item in self._items()]
+
+    def item_for_feature(self, feature_id: str) -> QTreeWidgetItem | None:
+        return next((i for i in self._items() if _key_of(i) == (KIND_FEATURE, feature_id)), None)
+
+    # -- selection -------------------------------------------------------------------
+
+    def selected_feature_id(self) -> str | None:
+        key = _key_of(self.currentItem())
+        return key[1] if key is not None and key[0] == KIND_FEATURE else None
+
+    def selected_plane(self) -> str | None:
+        """Name of the selected datum plane ("top" / "front" / "right"), else None."""
+        key = _key_of(self.currentItem())
+        return key[1] if key is not None and key[0] == KIND_PLANE else None
+
+    def selected_feature(self):  # type: ignore[no-untyped-def]
+        part = self.controller.part
+        feature_id = self.selected_feature_id()
+        if part is None or feature_id is None:
+            return None
+        try:
+            return part.find(feature_id)
+        except KeyError:
+            return None
+
+    def select_feature(self, feature_id: str) -> bool:
+        item = self.item_for_feature(feature_id)
+        if item is None:
+            return False
+        self.setCurrentItem(item)
+        return True
+
+    # -- commands ----------------------------------------------------------------------
+
+    def _run(self, command: str, **params) -> bool:  # type: ignore[no-untyped-def]
+        part_id = self.controller.part_id
+        if part_id is None:
+            return False
+        return self.controller.execute(command, {"part_id": part_id, **params}).ok
+
+    def act_delete(self, feature_id: str) -> bool:
+        return self._run("feature_delete", feature_id=feature_id)
+
+    def act_set_suppressed(self, feature_id: str, suppressed: bool) -> bool:
+        return self._run("feature_suppress", feature_id=feature_id, suppressed=suppressed)
+
+    def act_move(self, feature_id: str, delta: int) -> bool:
+        part = self.controller.part
+        if part is None:
+            return False
+        index = part.index_of(feature_id) + delta
+        if not 0 <= index < len(part.features):
+            return False
+        return self._run("feature_move", feature_id=feature_id, index=index)
+
+    def act_rollback_to(self, feature_id: str) -> bool:
+        """Roll back so that ``feature_id`` is the last active feature."""
+        part = self.controller.part
+        if part is None:
+            return False
+        return self._run("rollback_set", index=part.index_of(feature_id) + 1)
+
+    def act_rollback_end(self) -> bool:
+        return self._run("rollback_set", index=None)
+
+    def act_rename(self, feature_id: str, name: str) -> bool:
+        return self._run("feature_edit", feature_id=feature_id, name=name)
+
+    def _rename_interactively(self, feature_id: str) -> None:
+        part = self.controller.part
+        if part is None:
+            return
+        new_name = _ask_name(self, part.find(feature_id).name)
+        if new_name is not None and new_name.strip():
+            self.act_rename(feature_id, new_name)
+
+    # -- interaction ----------------------------------------------------------------------
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Delete:
+            feature_id = self.selected_feature_id()
+            if feature_id is not None:
+                self.act_delete(feature_id)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _on_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        if item.data(0, KIND_ROLE) == KIND_FEATURE:
+            self.edit_requested.emit(item.data(0, VALUE_ROLE))
+
+    def _on_context_menu_requested(self, pos: QPoint) -> None:
+        item = self.itemAt(pos)
+        if item is None:
+            return
+        self.setCurrentItem(item)
+        menu = self.build_context_menu(item)
+        if menu.actions():
+            menu.exec(self.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def build_context_menu(self, item: QTreeWidgetItem) -> QMenu:
+        """Context menu for ``item`` (empty for items without actions)."""
+        menu = QMenu(self)
+        kind = item.data(0, KIND_ROLE)
+        if kind == KIND_ROLLBACK:
+            menu.addAction("回溯到最後", self.act_rollback_end)
+            return menu
+        part = self.controller.part
+        if kind != KIND_FEATURE or part is None:
+            return menu
+        feature_id = item.data(0, VALUE_ROLE)
+        index = part.index_of(feature_id)
+        feature = part.features[index]
+        menu.addAction("編輯", lambda: self.edit_requested.emit(feature_id))
+        menu.addAction("重新命名", lambda: self._rename_interactively(feature_id))
+        menu.addAction("刪除", lambda: self.act_delete(feature_id))
+        suppress_text = "解除抑制" if feature.suppressed else "抑制"
+        menu.addAction(suppress_text, lambda: self.act_set_suppressed(feature_id, not feature.suppressed))
+        menu.addSeparator()
+        up = menu.addAction("上移", lambda: self.act_move(feature_id, -1))
+        up.setEnabled(index > 0)
+        down = menu.addAction("下移", lambda: self.act_move(feature_id, +1))
+        down.setEnabled(index < len(part.features) - 1)
+        menu.addSeparator()
+        menu.addAction("回溯到此", lambda: self.act_rollback_to(feature_id))
+        to_end = menu.addAction("回溯到最後", self.act_rollback_end)
+        to_end.setEnabled(part.rollback is not None)
+        return menu

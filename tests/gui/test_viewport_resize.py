@@ -29,6 +29,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from shincad.gui.main_window import MainWindow  # noqa: E402
+from shincad.kernel.primitives import make_box  # noqa: E402
 from shincad.gui.scene import FRAMING_FILL  # noqa: E402
 from shincad.kernel.primitives import make_box  # noqa: E402
 
@@ -42,6 +43,7 @@ def qapp():
 
 def _window_with_events(qapp):
     window = MainWindow()
+    window.viewport.show_shape(make_box(100.0, 60.0, 40.0))
     window.show()
     for _ in range(5):
         qapp.processEvents()

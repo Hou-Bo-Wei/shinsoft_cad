@@ -1,0 +1,181 @@
+"""Document + Session glue for the main window (no widgets, no viewport).
+
+Owns the active ``Document`` and its ``Session``, the file path and the dirty
+flag. Everything that changes the document goes through ``execute`` so that the
+undo history stays complete.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+
+from shincad.core.commands import CommandResult
+from shincad.core.document import Document, Part
+from shincad.core.exporting import ExportResult, export_part
+from shincad.core.fileio import FILE_EXTENSION, load_document, save_document
+from shincad.core.session import Session
+
+DEFAULT_PART_NAME = "零件1"
+UNTITLED = "未命名"
+
+
+class DocumentController(QObject):
+    """Active document, its session, file path and dirty state."""
+
+    #: The document content changed (command, undo/redo, new/open).
+    changed = Signal()
+    #: A different Document object is now active (new/open).
+    replaced = Signal()
+    #: Title, dirty flag, path or undo/redo availability changed.
+    state_changed = Signal()
+    #: A user-facing error message (zh-TW) from a command run with report=True.
+    error = Signal(str)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.path: Path | None = None
+        self.document: Document
+        self.session: Session
+        self._saved_state: dict = {}
+        self._install(self._blank_document(), None)
+
+    # -- document lifecycle ----------------------------------------------------
+
+    @staticmethod
+    def _blank_document() -> Document:
+        document = Document(name=UNTITLED)
+        session = Session(document)
+        result = session.execute("part_create", {"name": DEFAULT_PART_NAME})
+        if not result.ok:  # pragma: no cover - would be a programming error
+            raise RuntimeError(result.message)
+        return document
+
+    def _install(self, document: Document, path: Path | None) -> None:
+        self.document = document
+        self.session = Session(document)
+        self.path = path
+        document.add_listener(self._on_document_notify)
+        self._saved_state = document.to_dict()
+
+    def _announce_replacement(self) -> None:
+        self.replaced.emit()
+        self.changed.emit()
+        self.state_changed.emit()
+
+    def new(self) -> None:
+        """Start a fresh document with one empty part; history is cleared."""
+        self._install(self._blank_document(), None)
+        self._announce_replacement()
+
+    def open(self, path: str | os.PathLike) -> None:
+        """Load a ``.shcad`` file; raises ``FileFormatError`` and keeps the current document."""
+        document = load_document(path)
+        self._install(document, Path(path))
+        self._announce_replacement()
+
+    def save(self, path: str | os.PathLike | None = None) -> Path:
+        """Write the document (to ``path`` or the current path); returns the final path."""
+        target = Path(path) if path is not None else self.path
+        if target is None:
+            raise ValueError("尚未指定儲存路徑")
+        if not target.suffix:
+            target = target.with_suffix(FILE_EXTENSION)
+        save_document(self.document, target)
+        self.path = target
+        self._saved_state = self.document.to_dict()
+        self.state_changed.emit()
+        return target
+
+    def export(self, path: str | os.PathLike, **options) -> ExportResult:
+        """Export the active part; raises ``ExportError`` with a zh-TW message."""
+        return export_part(self.part, path, **options)
+
+    # -- state -------------------------------------------------------------------
+
+    @property
+    def part(self) -> Part | None:
+        """The (single) part of this document, or None for a part-less file."""
+        return self.document.parts[0] if self.document.parts else None
+
+    @property
+    def part_id(self) -> str | None:
+        part = self.part
+        return part.id if part is not None else None
+
+    @property
+    def is_dirty(self) -> bool:
+        return self.document.to_dict() != self._saved_state
+
+    @property
+    def display_name(self) -> str:
+        return self.path.stem if self.path is not None else self.document.name
+
+    def window_title(self) -> str:
+        return f"ShinCAD - {self.display_name}{'*' if self.is_dirty else ''}"
+
+    def rebuild_errors(self) -> list[tuple[str, str, str]]:
+        """(feature_id, feature_name, message) for every feature that failed to build."""
+        part = self.part
+        if part is None:
+            return []
+        errors = []
+        for feature in part.features:
+            status = part.statuses.get(feature.id)
+            if status is not None and status.state == "error":
+                errors.append((feature.id, feature.name, status.message))
+        return errors
+
+    # -- commands ------------------------------------------------------------------
+
+    def execute(self, name: str, params: dict | None = None, *, report: bool = True) -> CommandResult:
+        """Run a command through the session; failures are reported via ``error``."""
+        result = self.session.execute(name, params)
+        self.state_changed.emit()
+        if report and not result.ok:
+            self.error.emit(result.message)
+        return result
+
+    def execute_checked(self, name: str, params: dict | None = None) -> CommandResult:
+        """Like ``execute``, but a feature that fails to build counts as a failure.
+
+        The edit is taken back (no undo entry) so an invalid form never leaves a
+        broken feature behind. ``result.message`` then holds the build error.
+        """
+        label = self.session.registry.get(name).label
+        before = self.document.to_dict()
+        self.session.begin_group(label)
+        try:
+            result = self.session.execute(name, params)
+            if result.ok and result.data.get("state") == "error":
+                message = result.data.get("message") or "特徵重建失敗"
+                self.session.revert_in_group(before)
+                result = CommandResult(ok=False, message=message)
+        finally:
+            self.session.end_group()
+        self.state_changed.emit()
+        return result
+
+    def undo(self) -> bool:
+        done = self.session.undo()
+        self.state_changed.emit()
+        return done
+
+    def redo(self) -> bool:
+        done = self.session.redo()
+        self.state_changed.emit()
+        return done
+
+    def undo_text(self) -> str:
+        label = self.session.undo_label
+        return f"復原 {label}" if label else "復原"
+
+    def redo_text(self) -> str:
+        label = self.session.redo_label
+        return f"重做 {label}" if label else "重做"
+
+    def _on_document_notify(self, _document: Document) -> None:
+        self.changed.emit()
+        self.state_changed.emit()
