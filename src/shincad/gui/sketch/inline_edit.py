@@ -25,7 +25,7 @@ class InlineValueBox(QDialog):
     evaluate keeps the box open and shows why.
     """
 
-    def __init__(self, spec: dimensioning.DimensionSpec, existing: bool, evaluate: Evaluate, parent: QWidget | None = None) -> None:
+    def __init__(self, spec: dimensioning.DimensionSpec, existing: bool, evaluate: Evaluate, parent: QWidget | None = None, unit: str | None = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
         self._evaluate = evaluate
         self.value: float | None = None
@@ -44,7 +44,7 @@ class InlineValueBox(QDialog):
         self.edit.setToolTip("輸入數值，或全域參數的運算式（例如 width/2）")
         self.edit.returnPressed.connect(self.apply)
         row.addWidget(self.edit)
-        self.unit_label = QLabel(dimensioning.UNITS[spec.type])
+        self.unit_label = QLabel(dimensioning.UNITS[spec.type] if unit is None else unit)
         row.addWidget(self.unit_label)
         self.ok_button = self._button("confirm", "確認（Enter）", self.apply)
         self.cancel_button = self._button("cancel", "取消（Esc）", self.reject)

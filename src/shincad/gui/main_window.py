@@ -1,38 +1,50 @@
-"""Main window: menus, status bar, dock panels, 3D viewport.
+"""Main window, laid out like SolidWorks.
 
-Mostly wiring: the document lives in ``DocumentController``, file dialogs in
-``FileUi``, and the docks are ``FeatureTree``, ``PropertyPanel`` and ``ParamTable``.
+Top: menus with the quick-access icons, then the CommandManager (大型按鈕＋文字, tabs below).
+Below: the left pane (FeatureManager / PropertyManager / 參數 tabs), the graphics area with the
+Heads-up View toolbar, the fly-out tree and the confirmation corner, and the Task Pane's tab
+strip at the right edge. Bottom: the status bar (prompt, sketch state, 正在編輯, MMGS).
+
+Mostly wiring: the document lives in ``DocumentController``, file dialogs in ``FileUi``.
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, QSize, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDialog,
-    QDockWidget,
+    QLabel,
     QMainWindow,
-    QTabWidget,
+    QSplitter,
     QTextEdit,
+    QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
 import shincad
-from shincad.gui.actions import make_action
 from shincad.core.solid_features import HOLE_SIZES
-from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
-from shincad.gui.command_manager import CommandGroup, CommandManager
+from shincad.gui.actions import make_action
+from shincad.gui.command_manager import CommandGroup, CommandManager, CommandMenu, CommandStack
 from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.document_controller import DocumentController
+from shincad.gui.evaluate import EvaluateTools
 from shincad.gui.feature_tree import FeatureTree
 from shincad.gui.file_ui import FileUi
+from shincad.gui.flyout_tree import FlyoutTree
+from shincad.gui.graphics_context import GraphicsContext
+from shincad.gui.icons import icon
+from shincad.gui.left_pane import LeftPane
 from shincad.gui.model_picker import ModelPicker
 from shincad.gui.param_table import ParamTable
 from shincad.gui.property_panel import PropertyPanel
 from shincad.gui.selection import SelectionModel
 from shincad.gui.selection_sync import SelectionTreeSync
 from shincad.gui.sketch.editor import SketchEditor
+from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
+from shincad.gui.view_actions import VIEW_SHORTCUTS, VISIBILITY_ITEMS, ViewActions  # noqa: F401  (re-exported)
+from shincad.gui.view_hud import ViewHud
 from shincad.gui.viewport import ViewportWidget
 from shincad.gui.viewport_sync import ViewportSync
 
@@ -49,39 +61,15 @@ DEFAULT_HOLE_SIZE = "M6"
 DEFAULT_REFERENCE_OFFSET = 10
 DEFAULT_REFERENCE_ANGLE = 45
 
-#: View > 顯示/隱藏 items: (datum token of ``datum_visibility_set``, menu text).
-VISIBILITY_ITEMS = (
-    ("top", "上視基準面"),
-    ("front", "前視基準面"),
-    ("right", "右視基準面"),
-    ("origin", "原點"),
-    ("axes", "座標軸（模型空間）"),
-    ("reference", "所有參考幾何"),
-)
-
-# Ctrl+N shortcuts for the seven standard views, in table order.
-VIEW_SHORTCUTS = {
-    "front": "Ctrl+1",
-    "back": "Ctrl+2",
-    "left": "Ctrl+3",
-    "right": "Ctrl+4",
-    "top": "Ctrl+5",
-    "bottom": "Ctrl+6",
-    "iso": "Ctrl+7",
-}
-
-
-#: Bumped when the docks change so an old saved layout is not restored onto new ones.
-LAYOUT_VERSION = 2
-#: Default / minimum widths (px) of the feature tree and the property column.
-TREE_DOCK_WIDTH = 260
-PROPS_DOCK_WIDTH = 340
-TREE_MIN_WIDTH = 200
-PROPS_MIN_WIDTH = 280
+#: Default / minimum widths (px) of the left pane.
+LEFT_PANE_WIDTH = 320
+LEFT_PANE_MIN_WIDTH = 280
+UNITS_TEXT = "MMGS"
+PLACEHOLDER_CHAT = "對話助手將在後續版本提供"
 
 
 class MainWindow(QMainWindow):
-    """Top-level window with menus, docks and the 3D viewport."""
+    """Top-level window: menus and quick access, CommandManager, left pane, graphics area, task pane."""
 
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
@@ -93,7 +81,8 @@ class MainWindow(QMainWindow):
         self._rebuild_error_shown = False
         self.selection = SelectionModel(self)
         self._build_central()
-        self._build_docks()
+        self.view_actions = ViewActions(self)
+        self.evaluate = EvaluateTools(self)
         self._build_menus()
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
         self.picker = ModelPicker(self.viewport, self.selection, self.viewport_sync)
@@ -101,24 +90,108 @@ class MainWindow(QMainWindow):
         self.picker.refresh()
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         self.sketch_editor = SketchEditor(self)
+        self.graphics_context = GraphicsContext(self)
+        self.dimension_overlay = self.graphics_context.overlay
+        self.left_pane.add_property_page(self.property_panel)
+        self.left_pane.add_property_page(self.sketch_editor.panel)
+        self.view_actions.add_relations_action(self.sketch_editor.relations_action, self.sketch_editor.toggle_relations)
+        self._build_status_bar()
+        self._build_quick_access()
         self._build_command_manager()
+        self._build_hud()
         self._connect_signals()
         self.statusBar().showMessage("就緒")
         self._refresh_state()
+        self._update_property_manager()
         self._restore_layout()
+
+    # -- layout --------------------------------------------------------------------------------
 
     def _build_central(self) -> None:
         self.viewport = ViewportWidget(self)
-        # The command manager sits above the 3D view; the confirmation corner floats over it.
+        self.feature_tree = FeatureTree(self.controller)
+        self.property_panel = PropertyPanel(self.controller)
+        self.property_panel.set_selection_model(self.selection)
+        self.param_table = ParamTable(self.controller)
+        self.left_pane = LeftPane(self.feature_tree, self.param_table)
+        self.left_pane.setMinimumWidth(LEFT_PANE_MIN_WIDTH)
+        self.chat_panel = QTextEdit()
+        self.chat_panel.setReadOnly(True)
+        self.chat_panel.setPlainText(PLACEHOLDER_CHAT)
+        self.task_pane = TaskPane()
+        self.task_pane.add_tab("AI 助手", self.chat_panel)
+        # The CommandManager spans the whole width above the panes, as in SolidWorks.
         self.command_manager = CommandManager(self._settings)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.left_pane)
+        self.splitter.addWidget(self.viewport)
+        self.splitter.addWidget(self.task_pane)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setSizes([LEFT_PANE_WIDTH, 1280 - LEFT_PANE_WIDTH, self.task_pane.collapsed_width()])
         central = QWidget()
         column = QVBoxLayout(central)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
         column.addWidget(self.command_manager)
-        column.addWidget(self.viewport, 1)
+        column.addWidget(self.splitter, 1)
         self.setCentralWidget(central)
         self.confirmation_corner = ConfirmationCorner(self.viewport)
+        self.flyout = FlyoutTree(self.viewport)
+        self.hud = ViewHud(self.viewport)
+        self.task_pane.expanded_changed.connect(self._on_task_pane_toggled)
+
+    def _on_task_pane_toggled(self, expanded: bool) -> None:
+        """Opening the task pane takes its width from the graphics area, closing gives it back."""
+        sizes = self.splitter.sizes()
+        collapsed = self.task_pane.collapsed_width()
+        target = TASK_PANE_WIDTH + collapsed if expanded else collapsed
+        sizes[1] = max(200, sizes[1] + sizes[2] - target)
+        sizes[2] = target
+        self.splitter.setSizes(sizes)
+
+    def _build_hud(self) -> None:
+        """Heads-up View toolbar (the buttons share their actions with the 檢視 menu)."""
+        va = self.view_actions
+        hud = self.hud
+        hud.add_action(va.fit_action)
+        hud.add_action(va.box_zoom_action)
+        hud.add_action(va.previous_view_action)
+        hud.add_separator()
+        hud.add_menu("view_orientation", "視角方位", va.orientation_menu)
+        hud.add_menu("display_style", "顯示樣式", va.style_menu)
+        hud.add_menu("hide_show", "隱藏/顯示項目", va.visibility_menu)
+        hud.present()
+
+    def _build_status_bar(self) -> None:
+        """Right side of the status bar: 正在編輯 and the unit system (the sketch editor adds its own)."""
+        status = self.statusBar()
+        self.editing_label = QLabel("")
+        self.units_label = QLabel(UNITS_TEXT)
+        self.units_label.setToolTip("單位系統：毫米、公克、秒")
+        status.addPermanentWidget(self.editing_label)
+        status.addPermanentWidget(self.units_label)
+
+    def _build_quick_access(self) -> None:
+        """New / open / save / undo / redo / rebuild / options, left of the menus like SolidWorks' title bar."""
+        bar = QToolBar("快速存取")
+        bar.setObjectName("快速存取")
+        bar.setMovable(False)
+        bar.setIconSize(QSize(20, 20))
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        for action in (
+            self.new_action, self.open_action, self.save_action, None,
+            self.undo_action, self.redo_action, self.rebuild_action, None, self.options_action,
+        ):
+            if action is None:
+                bar.addSeparator()
+            else:
+                bar.addAction(action)
+        self.quick_access = bar
+        self.menuBar().setCornerWidget(bar, Qt.Corner.TopLeftCorner)
+        bar.show()
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("檔案")
@@ -139,101 +212,106 @@ class MainWindow(QMainWindow):
             edit_menu, "重做", self.controller.redo, "redo", "重做被復原的動作", ["Ctrl+Y", "Ctrl+Shift+Z"]
         )
         edit_menu.addSeparator()
+        self.rebuild_action = self._add_enabled(
+            edit_menu, "重新計算", self.rebuild, "rebuild", "從頭重建所有特徵", ["Ctrl+B"]
+        )
         self.delete_action = self._add_enabled(edit_menu, "刪除特徵", self._delete_selected, "delete", "刪除特徵樹中選取的特徵")
 
+        va = self.view_actions
+        self.standard_view_actions = va.standard_view_actions
+        self.visibility_actions = va.visibility_actions
+        self.visibility_menu = va.visibility_menu
         view_menu = self.menuBar().addMenu("檢視")
-        self._add_enabled(view_menu, "適合視窗", self._fit_all, "fit_all", "讓模型填滿視窗", ["F"])
-        standard_menu = view_menu.addMenu("標準視角")
-        self.standard_view_actions: dict[str, QAction] = {}
-        for name in STANDARD_VIEWS:
-            action = self._add_enabled(
-                standard_menu, VIEW_LABELS[name], lambda checked=False, n=name: self.viewport.set_view(n),
-                "iso_view" if name == "iso" else None, f"切換到{VIEW_LABELS[name]}", [VIEW_SHORTCUTS[name]],
-            )
-            self.standard_view_actions[name] = action
-        self._add_enabled(view_menu, "等角視圖", self.viewport.iso_view, "iso_view", "切換到等角視圖")
-
-        # What is shown is document state (saved with the file, not undoable): the
-        # actions run ``datum_visibility_set`` and follow ``controller.view_changed``.
-        self.visibility_menu = view_menu.addMenu("顯示/隱藏")
-        self.visibility_actions: dict[str, QAction] = {}
-        for token, label in VISIBILITY_ITEMS:
-            action = self._add_enabled(
-                self.visibility_menu,
-                label,
-                lambda checked=False, t=token: self.set_item_visible(t, checked),
-            )
-            action.setCheckable(True)
-            action.setChecked(True)
-            self.visibility_actions[token] = action
+        view_menu.addAction(va.fit_action)
+        view_menu.addAction(va.box_zoom_action)
+        view_menu.addAction(va.previous_view_action)
+        view_menu.addSeparator()
+        view_menu.addMenu(va.orientation_menu)
+        view_menu.addMenu(va.style_menu)
+        view_menu.addMenu(va.visibility_menu)
+        view_menu.addSeparator()
+        self.task_pane_action = self._add_enabled(
+            view_menu, "任務窗格", self.toggle_task_pane, "task_pane", "顯示或收合右側的任務窗格（AI 助手）"
+        )
 
         insert_menu = self.menuBar().addMenu("插入")
         self.sketch_action = self._add_enabled(
-            insert_menu, "草圖", lambda: self.sketch_editor.insert_sketch(), "sketch",
-            "在選取的平面或面上開始畫草圖",
+            insert_menu, "草圖", self._sketch_clicked, "sketch", "在選取的平面或面上開始畫草圖；編輯草圖時按一下結束草圖"
         )
         self.extrude_boss_action = self._add_enabled(
-            insert_menu, "伸長填料", lambda: self.insert_extrude("add"), "extrude_boss", "把選取的草圖伸長成實體"
+            insert_menu, "伸長填料/基材", lambda: self.insert_extrude("add"), "extrude_boss", "把選取的草圖伸長成實體"
         )
         self.extrude_cut_action = self._add_enabled(
             insert_menu, "伸長除料", lambda: self.insert_extrude("cut"), "extrude_cut", "用選取的草圖在實體上切出凹槽"
         )
         self.revolve_boss_action = self._add_enabled(
-            insert_menu, "旋轉填料", lambda: self.insert_revolve("add"), "revolve_boss", "把選取的草圖繞中心線旋轉成實體"
+            insert_menu, "旋轉填料/基材", lambda: self.insert_revolve("add"), "revolve_boss", "把選取的草圖繞中心線旋轉成實體"
         )
         self.revolve_cut_action = self._add_enabled(
             insert_menu, "旋轉除料", lambda: self.insert_revolve("cut"), "revolve_cut", "用選取的草圖繞中心線旋轉切除"
         )
         insert_menu.addSeparator()
         self.fillet_action = self._add_enabled(
-            insert_menu, "圓角…", self.insert_fillet, "fillet", "對選取的邊或面做固定半徑圓角"
+            insert_menu, "圓角", self.insert_fillet, "fillet", "對選取的邊或面做固定半徑圓角"
         )
         self.chamfer_action = self._add_enabled(
-            insert_menu, "倒角…", self.insert_chamfer, "chamfer", "對選取的邊或面倒角"
+            insert_menu, "倒角", self.insert_chamfer, "chamfer", "對選取的邊或面倒角"
         )
         self.hole_action = self._add_enabled(
-            insert_menu, "孔…", self.insert_hole, "hole", "在平面上打直孔、柱孔或錐孔"
+            insert_menu, "異型孔精靈", self.insert_hole, "hole", "在平面上打直孔、柱孔或錐孔"
         )
         self.shell_action = self._add_enabled(
-            insert_menu, "薄殼…", self.insert_shell, "shell", "移除選取的面並把實體挖空成薄殼"
+            insert_menu, "薄殼", self.insert_shell, "shell", "移除選取的面並把實體挖空成薄殼"
         )
         self.draft_action = self._add_enabled(
-            insert_menu, "拔模…", self.insert_draft, "draft", "把選取的面相對中立面傾斜一個角度"
+            insert_menu, "拔模", self.insert_draft, "draft", "把選取的面相對中立面傾斜一個角度"
         )
         self.sweep_boss_action = self._add_enabled(
-            insert_menu, "掃出填料", lambda: self.insert_sweep("add"), "sweep_boss", "把輪廓草圖沿路徑草圖掃出實體"
+            insert_menu, "掃出填料/基材", lambda: self.insert_sweep("add"), "sweep_boss", "把輪廓草圖沿路徑草圖掃出實體"
         )
         self.sweep_cut_action = self._add_enabled(
             insert_menu, "掃出除料", lambda: self.insert_sweep("cut"), "sweep_cut", "把輪廓草圖沿路徑草圖掃出並切除"
         )
         self.loft_boss_action = self._add_enabled(
-            insert_menu, "疊層拉伸填料", lambda: self.insert_loft("add"), "loft_boss", "依序通過兩個以上的輪廓草圖放樣成實體"
+            insert_menu, "疊層拉伸填料/基材", lambda: self.insert_loft("add"), "loft_boss", "依序通過兩個以上的輪廓草圖放樣成實體"
         )
         self.loft_cut_action = self._add_enabled(
             insert_menu, "疊層拉伸除料", lambda: self.insert_loft("cut"), "loft_cut", "依序通過兩個以上的輪廓草圖放樣並切除"
         )
         insert_menu.addSeparator()
         self.linear_pattern_action = self._add_enabled(
-            insert_menu, "線性複製排列…", self.insert_linear_pattern, "pattern_linear", "沿一或兩個方向複製排列特徵或實體"
+            insert_menu, "直線複製排列", self.insert_linear_pattern, "pattern_linear", "沿一或兩個方向複製排列特徵或實體"
         )
         self.circular_pattern_action = self._add_enabled(
-            insert_menu, "環狀複製排列…", self.insert_circular_pattern, "pattern_circular", "繞一條軸複製排列特徵或實體"
+            insert_menu, "環狀複製排列", self.insert_circular_pattern, "pattern_circular", "繞一條軸複製排列特徵或實體"
         )
         self.mirror_action = self._add_enabled(
-            insert_menu, "鏡射…", self.insert_mirror, "mirror", "把特徵或實體對一個平面鏡射"
+            insert_menu, "鏡射", self.insert_mirror, "mirror", "把特徵或實體對一個平面鏡射"
         )
         insert_menu.addSeparator()
         reference_menu = insert_menu.addMenu("參考幾何")
         self.ref_plane_action = self._add_enabled(
-            reference_menu, "基準面…", self.insert_reference_plane, "ref_plane", "建立偏移或旋轉角度的基準面"
+            reference_menu, "基準面", self.insert_reference_plane, "ref_plane", "建立偏移或旋轉角度的基準面"
         )
         self.ref_axis_action = self._add_enabled(
-            reference_menu, "基準軸…", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
+            reference_menu, "基準軸", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
         )
 
         tools_menu = self.menuBar().addMenu("工具")
+        evaluate_menu = tools_menu.addMenu("評估")
+        evaluate_menu.addAction(self.evaluate.measure_action)
+        evaluate_menu.addAction(self.evaluate.mass_properties_action)
+        dimension_menu = tools_menu.addMenu("尺寸")
+        self.dimension_menu_action = self._add_enabled(
+            dimension_menu, "智慧型尺寸", self._smart_dimension, "dimension",
+            "標註尺寸；選取草圖或平面後也能直接開始（草圖內快速鍵 D）",
+        )
+        tools_menu.addSeparator()
         self.ai_settings_action = self._add_enabled(
             tools_menu, "AI 助手設定…", self.open_ai_settings, "ai", "設定 Claude 金鑰與模型"
+        )
+        self.options_action = make_action(
+            self, "選項", "options", "開啟選項（目前有 AI 助手設定）", self.open_ai_settings
         )
 
         help_menu = self.menuBar().addMenu("說明")
@@ -243,89 +321,85 @@ class MainWindow(QMainWindow):
         self, menu, text: str, slot, icon_name: str | None = None, description: str = "",
         shortcuts: list[str] | None = None,
     ) -> QAction:
-        if icon_name:
-            action = make_action(self, text, icon_name, description, slot, shortcuts)
-        else:
-            action = make_action(self, text, "", description, slot, shortcuts)
+        action = make_action(self, text, icon_name or "", description, slot, shortcuts)
         menu.addAction(action)
         return action
 
     def _build_command_manager(self) -> None:
-        """The tabbed icon bar: 特徵, 草圖 (the sketch editor's actions) and 參考幾何."""
+        """SolidWorks' tab order: 特徵 (boss, cut, dress-up, reference), 草圖, 評估."""
         manager = self.command_manager
         manager.add_tab(
             "特徵",
             [
-                self.sketch_action, None,
-                CommandGroup(self.extrude_boss_action, self.extrude_cut_action),
-                CommandGroup(self.revolve_boss_action, self.revolve_cut_action),
-                CommandGroup(self.sweep_boss_action, self.sweep_cut_action),
-                CommandGroup(self.loft_boss_action, self.loft_cut_action), None,
-                CommandGroup(self.linear_pattern_action, self.circular_pattern_action, self.mirror_action), None,
+                self.extrude_boss_action,
+                self.revolve_boss_action,
+                CommandStack(self.sweep_boss_action, self.loft_boss_action),
+                None,
+                self.extrude_cut_action,
+                self.hole_action,
+                CommandStack(self.revolve_cut_action, self.sweep_cut_action, self.loft_cut_action),
+                None,
                 CommandGroup(self.fillet_action, self.chamfer_action),
-                self.hole_action, self.shell_action, self.draft_action, None,
-                self.undo_action, self.redo_action,
+                CommandGroup(self.linear_pattern_action, self.circular_pattern_action, self.mirror_action),
+                CommandStack(self.draft_action, self.shell_action),
+                None,
+                CommandMenu(
+                    "參考幾何", "ref_plane", self.ref_plane_action, self.ref_axis_action,
+                    tooltip="參考幾何\n建立基準面或基準軸",
+                ),
             ],
         )
-        manager.add_tab("草圖", [self.sketch_action, None, *self.sketch_editor.command_items])
-        manager.add_tab("參考幾何", [self.ref_plane_action, self.ref_axis_action])
+        manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items])
+        manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action])
         manager.set_current_tab("特徵")
 
-    def _build_docks(self) -> None:
-        self.feature_tree = FeatureTree(self.controller)
-        self.feature_tree.setMinimumWidth(TREE_MIN_WIDTH)
-        self.tree_dock = self._add_dock("特徵樹", self.feature_tree, Qt.DockWidgetArea.LeftDockWidgetArea)
-
-        self.property_panel = PropertyPanel(self.controller)
-        self.property_panel.set_selection_model(self.selection)
-        self.param_table = ParamTable(self.controller)
-        self.props_tabs = QTabWidget()
-        self.props_tabs.addTab(self.property_panel, "屬性")
-        self.props_tabs.addTab(self.param_table, "參數")
-        self.props_tabs.setMinimumWidth(PROPS_MIN_WIDTH)
-        self.props_dock = self._add_dock("屬性", self.props_tabs, Qt.DockWidgetArea.RightDockWidgetArea)
-
-        chat = QTextEdit()
-        chat.setReadOnly(True)
-        chat.setPlainText("對話助手將在後續版本提供")
-        self.chat_dock = self._add_dock("對話助手", chat, Qt.DockWidgetArea.RightDockWidgetArea)
-        self.splitDockWidget(self.props_dock, self.chat_dock, Qt.Orientation.Vertical)
-
-    # -- dock layout --------------------------------------------------------------------------
+    # -- window layout ------------------------------------------------------------------------
 
     def _restore_layout(self) -> None:
-        """Default dock widths, then the layout the user left behind (only with explicit settings)."""
-        self.resizeDocks([self.tree_dock, self.props_dock], [TREE_DOCK_WIDTH, PROPS_DOCK_WIDTH], Qt.Orientation.Horizontal)
+        """Default pane widths, then the layout the user left behind (only with explicit settings)."""
+        total = max(self.splitter.width(), 1280)
+        collapsed = self.task_pane.collapsed_width()
+        self.splitter.setSizes([LEFT_PANE_WIDTH, total - LEFT_PANE_WIDTH - collapsed, collapsed])
         if self._settings is None:
             return
         try:
-            state = self._settings.value("window/state")
             geometry = self._settings.value("window/geometry")
+            splitter = self._settings.value("window/splitter")
             if geometry is not None:
                 self.restoreGeometry(geometry)
-            if state is not None:
-                self.restoreState(state, LAYOUT_VERSION)
+            if splitter is not None:
+                self.splitter.restoreState(splitter)
+            self._fix_task_pane_width()
         except Exception:  # noqa: BLE001  (a damaged setting must not stop the app from starting)
             pass
 
+    def _fix_task_pane_width(self) -> None:
+        """The task pane starts collapsed whatever width was saved for it."""
+        sizes = self.splitter.sizes()
+        collapsed = self.task_pane.collapsed_width()
+        if sizes[2] != collapsed:
+            sizes[1] += sizes[2] - collapsed
+            sizes[2] = collapsed
+            self.splitter.setSizes(sizes)
+
     def save_layout(self) -> None:
-        """Remember window geometry and dock layout (called when the window closes)."""
+        """Remember window geometry and the pane widths (called when the window closes)."""
         if self._settings is None:
             return
         self._settings.setValue("window/geometry", self.saveGeometry())
-        self._settings.setValue("window/state", self.saveState(LAYOUT_VERSION))
+        self._settings.setValue("window/splitter", self.splitter.saveState())
         self._settings.sync()
 
-    def _add_dock(self, title: str, widget: QWidget, area: Qt.DockWidgetArea) -> QDockWidget:
-        dock = QDockWidget(title, self)
-        dock.setObjectName(title)
-        dock.setWidget(widget)
-        self.addDockWidget(area, dock)
-        return dock
+    def toggle_task_pane(self) -> None:
+        if self.task_pane.expanded:
+            self.task_pane.collapse()
+        else:
+            self.task_pane.expand()
 
     def _connect_signals(self) -> None:
         self.controller.state_changed.connect(self._refresh_state)
         self.controller.changed.connect(self._show_rebuild_errors)
+        self.controller.changed.connect(self._update_titles)
         self.controller.error.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.feature_tree.selection_changed.connect(self._refresh_state)
         self.feature_tree.edit_requested.connect(self.edit_feature)
@@ -338,23 +412,64 @@ class MainWindow(QMainWindow):
         self.sketch_editor.mode_changed.connect(self._on_sketch_mode_changed)
         self.confirmation_corner.confirmed.connect(self._corner_confirmed)
         self.confirmation_corner.cancelled.connect(self._corner_cancelled)
-        self.property_panel.mode_changed.connect(self._update_confirmation_corner)
+        self.property_panel.mode_changed.connect(self._update_property_manager)
         self.property_panel.placement_changed.connect(self._set_point_placement)
         self.property_panel.preview_changed.connect(self.viewport.set_preview)
         self.sketch_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
-        self.controller.view_changed.connect(self._sync_visibility_actions)
-        self._sync_visibility_actions()
+        self.controller.view_changed.connect(self.view_actions.sync_visibility)
+        self.view_actions.sync_visibility()
 
-    # -- command manager and confirmation corner --------------------------------------------
+    # -- PropertyManager, command manager and confirmation corner ------------------------------------
+
+    def _sketch_clicked(self) -> None:
+        """The 草圖 button: start a sketch, or (in one) 結束草圖."""
+        if self.sketch_editor.active:
+            self.sketch_editor.confirm()
+        else:
+            self.sketch_editor.insert_sketch()
+
+    def _smart_dimension(self) -> None:
+        self.sketch_editor.start_smart_dimension()
 
     def _on_sketch_mode_changed(self, active: bool) -> None:
-        """Entering a sketch shows the 草圖 tab; leaving it returns to 特徵."""
+        """Entering a sketch shows the 草圖 tab and turns the 草圖 button into 結束草圖; leaving undoes both."""
         self.command_manager.set_current_tab("草圖" if active else "特徵")
+        self.sketch_action.setText("結束草圖" if active else "草圖")
+        self.sketch_action.setIcon(icon("sketch_exit" if active else "sketch"))
+        self.sketch_action.setToolTip("結束草圖\n儲存草圖並回到零件" if active else "草圖\n在選取的平面或面上開始畫草圖")
+        self._update_property_manager()
+        self._update_titles()
+
+    def _update_property_manager(self) -> None:
+        """The PropertyManager replaces the tree while a sketch or a feature form is open."""
+        pane = self.left_pane
+        if self.sketch_editor.active:
+            self.flyout.detach()
+            pane.take_back_tree()
+            pane.show_property_manager(self.sketch_editor.panel)
+        elif self.property_panel.mode != "idle":
+            tree = pane.release_tree()
+            self.flyout.attach(tree)
+            pane.show_property_manager(self.property_panel)
+        else:
+            self.flyout.detach()
+            pane.take_back_tree()
+            pane.show_feature_manager()
         self._update_confirmation_corner()
+        self._update_titles()
 
     def _update_confirmation_corner(self) -> None:
         """✓ / ✗ at the viewport's top-right while a sketch or a feature form is open."""
         self.confirmation_corner.set_open(self.sketch_editor.active or self.property_panel.mode != "idle")
+
+    def _update_titles(self) -> None:
+        part = self.controller.part
+        if self.sketch_editor.active:
+            name = self.sketch_editor.editing_name()
+        else:
+            name = part.name if part is not None else ""
+        self.editing_label.setText(f"正在編輯：{name}" if name else "")
+        self.flyout.set_title(part.name if part is not None else "")
 
     def _corner_confirmed(self) -> None:
         if self.sketch_editor.active:
@@ -376,17 +491,17 @@ class MainWindow(QMainWindow):
         else:
             self.viewport.fit_all()
 
+    def rebuild(self) -> None:
+        """重新計算 (Ctrl+B)."""
+        self.controller.rebuild()
+        self.statusBar().showMessage("已重新計算", 3000)
+
     def set_item_visible(self, token: str, visible: bool) -> bool:
         """Show or hide a datum item through the ``datum_visibility_set`` command."""
         result = self.controller.execute("datum_visibility_set", {"item": token, "visible": visible})
         if not result.ok:
-            self._sync_visibility_actions()
+            self.view_actions.sync_visibility()
         return result.ok
-
-    def _sync_visibility_actions(self) -> None:
-        document = self.controller.document
-        for token, action in self.visibility_actions.items():
-            action.setChecked(not document.is_hidden(token))
 
     def _sync_selected_sketch(self) -> None:
         selected = self.feature_tree.selected_feature()
@@ -396,26 +511,30 @@ class MainWindow(QMainWindow):
     def _refresh_state(self) -> None:
         controller = self.controller
         self.setWindowTitle(controller.window_title())
+        evaluate = self.evaluate
         if self.sketch_editor.active:
             # The document is frozen while a sketch is open: only the sketch tools work.
             for action in (
                 self.new_action, self.open_action, self.save_action, self.save_as_action,
-                self.export_action, self.undo_action, self.redo_action, self.delete_action,
-                self.extrude_boss_action, self.extrude_cut_action, self.sketch_action,
+                self.export_action, self.undo_action, self.redo_action, self.delete_action, self.rebuild_action,
+                self.extrude_boss_action, self.extrude_cut_action,
                 self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action,
                 self.ref_plane_action, self.ref_axis_action, *self._sketch_dependent_actions(), *self._solid_actions(),
+                evaluate.measure_action, evaluate.mass_properties_action,
             ):
                 action.setEnabled(False)
-            self.tree_dock.setEnabled(False)
-            self.props_dock.setEnabled(False)
+            self.sketch_action.setEnabled(True)  # it reads 結束草圖 now
+            self.feature_tree.setEnabled(False)
+            self.param_table.setEnabled(False)
             return
         for action in (
             self.new_action, self.open_action, self.save_action, self.save_as_action,
-            self.sketch_action, self.ref_plane_action, self.ref_axis_action,
+            self.sketch_action, self.ref_plane_action, self.ref_axis_action, self.rebuild_action,
+            evaluate.measure_action,
         ):
             action.setEnabled(True)
-        self.tree_dock.setEnabled(True)
-        self.props_dock.setEnabled(True)
+        self.feature_tree.setEnabled(True)
+        self.param_table.setEnabled(True)
         self.undo_action.setText(controller.undo_text())
         self.undo_action.setEnabled(controller.session.can_undo)
         self.redo_action.setText(controller.redo_text())
@@ -429,6 +548,7 @@ class MainWindow(QMainWindow):
         has_solid = controller.part is not None and controller.part.shape is not None
         for action in self._solid_actions():
             action.setEnabled(has_solid)
+        evaluate.mass_properties_action.setEnabled(has_solid)
         sketches = sum(1 for f in (controller.part.features if controller.part else []) if f.type == "sketch")
         for action in (self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action):
             action.setEnabled(sketches >= 2)  # a sweep or loft needs at least two sketches
@@ -459,10 +579,8 @@ class MainWindow(QMainWindow):
     # -- actions ---------------------------------------------------------------------------
 
     def edit_feature(self, feature_id: str) -> None:
-        """Show the feature in the property panel."""
-        if self.property_panel.edit_feature(feature_id):
-            self.props_tabs.setCurrentWidget(self.property_panel)
-            self.props_dock.raise_()
+        """Show the feature in the PropertyManager."""
+        self.property_panel.edit_feature(feature_id)
 
     def insert_extrude(self, mode: str) -> bool:
         """Open the new-feature form for an extrude of the selected sketch."""
@@ -473,11 +591,7 @@ class MainWindow(QMainWindow):
         if mode == "cut" and "face_ref" in selected.params:
             # a sketch on a face has its normal pointing out of the solid: cut into it
             initial["reverse"] = True
-        opened = self.property_panel.new_feature("extrude", initial)
-        if opened:
-            self.props_tabs.setCurrentWidget(self.property_panel)
-            self.props_dock.raise_()
-        return opened
+        return self.property_panel.new_feature("extrude", initial)
 
     def insert_revolve(self, mode: str) -> bool:
         """Open the new-feature form for a revolve of the selected sketch."""
@@ -565,11 +679,7 @@ class MainWindow(QMainWindow):
             return False
 
     def _open_new_feature(self, type_name: str, initial: dict) -> bool:
-        opened = self.property_panel.new_feature(type_name, initial)
-        if opened:
-            self.props_tabs.setCurrentWidget(self.property_panel)
-            self.props_dock.raise_()
-        return opened
+        return self.property_panel.new_feature(type_name, initial)
 
     def _delete_selected(self) -> None:
         feature_id = self.feature_tree.selected_feature_id()

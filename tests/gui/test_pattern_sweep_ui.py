@@ -117,7 +117,7 @@ def test_new_feature_icons_exist_and_map(window):
 
 def test_command_manager_has_the_wave_d_buttons(window):
     names = [a.text() for a in window.command_manager.actions_in("特徵")]
-    for text in ("掃出填料", "掃出除料", "疊層拉伸填料", "疊層拉伸除料", "線性複製排列…", "環狀複製排列…", "鏡射…"):
+    for text in ("掃出填料/基材", "掃出除料", "疊層拉伸填料/基材", "疊層拉伸除料", "直線複製排列", "環狀複製排列", "鏡射"):
         assert text in names
 
 

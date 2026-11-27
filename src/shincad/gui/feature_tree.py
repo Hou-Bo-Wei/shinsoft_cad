@@ -112,10 +112,12 @@ class FeatureTree(QTreeWidget):
 
     #: Current item changed (use the ``selected_*`` accessors).
     selection_changed = Signal()
-    #: User asked to edit a feature (menu or double-click); argument is the feature id.
+    #: User asked to edit a feature (menu 編輯特徵); argument is the feature id.
     edit_requested = Signal(str)
-    #: User asked to edit a sketch feature's geometry (double-click or menu); the feature id.
+    #: User asked to edit a sketch feature's geometry (menu 編輯草圖); the feature id.
     edit_sketch_requested = Signal(str)
+    #: User double-clicked a feature: show its dimensions in the graphics area (as SolidWorks does).
+    dimensions_requested = Signal(str)
 
     def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -312,14 +314,9 @@ class FeatureTree(QTreeWidget):
         super().keyPressEvent(event)
 
     def _on_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
-        if item.data(0, KIND_ROLE) != KIND_FEATURE:
-            return
-        feature_id = item.data(0, VALUE_ROLE)
-        part = self.controller.part
-        if part is not None and part.find(feature_id).type == "sketch":
-            self.edit_sketch_requested.emit(feature_id)
-        else:
-            self.edit_requested.emit(feature_id)
+        """Double-click shows the feature's dimensions; editing is in the right-click menu."""
+        if item.data(0, KIND_ROLE) == KIND_FEATURE:
+            self.dimensions_requested.emit(item.data(0, VALUE_ROLE))
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
         item = self.itemAt(pos)
@@ -350,8 +347,9 @@ class FeatureTree(QTreeWidget):
         index = part.index_of(feature_id)
         feature = part.features[index]
         if feature.type == "sketch":
-            menu.addAction("編輯草圖", lambda: self.edit_sketch_requested.emit(feature_id))
-        menu.addAction("編輯", lambda: self.edit_requested.emit(feature_id))
+            menu.addAction(icon("edit_sketch"), "編輯草圖", lambda: self.edit_sketch_requested.emit(feature_id))
+        else:
+            menu.addAction(icon("edit_feature"), "編輯特徵", lambda: self.edit_requested.emit(feature_id))
         if feature.type in REFERENCE_TYPES:
             hidden = self.controller.document.is_hidden(feature_id)
             menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_visible(feature_id, hidden))

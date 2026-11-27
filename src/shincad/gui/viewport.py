@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import numpy as np
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 import vtk
 
-from shincad.gui.camera import CadInteractorStyle
+from shincad.gui.camera import CadInteractorStyle, pan, zoom_at
 from shincad.gui.scene import Scene
+
+#: Earlier camera states kept for 上一個視角.
+VIEW_HISTORY_LIMIT = 40
+#: Milliseconds the camera must rest before its state counts as a view of its own.
+VIEW_SETTLE_MS = 300
+#: A box-zoom rectangle smaller than this (pixels) is taken for a click.
+BOX_ZOOM_MIN_PX = 6
 
 
 class ViewportWidget(QWidget):
@@ -33,6 +41,8 @@ class ViewportWidget(QWidget):
         self._pending_refit.setSingleShot(True)
         self._pending_refit.timeout.connect(self._complete_refit)
         self._finalized = False
+        self._init_view_history()
+        self._init_box_zoom()
 
         self._axes_marker = vtk.vtkOrientationMarkerWidget()
         axes = vtk.vtkAxesActor()
@@ -79,6 +89,183 @@ class ViewportWidget(QWidget):
         self.scene.refresh_clipping_range()
         self._style.user_manipulated = False
         self.render()
+
+    # -- view history (上一個視角) -----------------------------------------------------------
+
+    def _init_view_history(self) -> None:
+        self._view_stack: list[tuple] = []
+        self._view_restoring = False
+        self._view_timer = QTimer(self)
+        self._view_timer.setSingleShot(True)
+        self._view_timer.setInterval(VIEW_SETTLE_MS)
+        self._view_timer.timeout.connect(self._commit_view)
+        self.scene.renderer.GetActiveCamera().AddObserver("ModifiedEvent", self._camera_changed)
+        self._view_now: tuple | None = self._camera_state()
+
+    def _camera_state(self) -> tuple:
+        camera = self.scene.renderer.GetActiveCamera()
+        return (
+            tuple(camera.GetPosition()), tuple(camera.GetFocalPoint()), tuple(camera.GetViewUp()),
+            camera.GetParallelScale(), bool(camera.GetParallelProjection()),
+        )
+
+    @staticmethod
+    def _same_state(a: tuple, b: tuple) -> bool:
+        flat = lambda s: np.hstack([s[0], s[1], s[2], s[3]])  # noqa: E731
+        return a[4] == b[4] and bool(np.allclose(flat(a), flat(b), rtol=1e-6, atol=1e-6))
+
+    def _camera_changed(self, *_args) -> None:  # type: ignore[no-untyped-def]
+        if not self._view_restoring and not self._finalized:
+            self._view_timer.start()
+
+    def _commit_view(self) -> None:
+        """The camera rested: the state before it becomes a view to go back to."""
+        if self._finalized:
+            return
+        state = self._camera_state()
+        if self._view_now is None:
+            self._view_now = state
+        elif not self._same_state(state, self._view_now):
+            self._view_stack.append(self._view_now)
+            del self._view_stack[:-VIEW_HISTORY_LIMIT]
+            self._view_now = state
+
+    def can_go_back(self) -> bool:
+        self._view_timer.stop()
+        self._commit_view()
+        return bool(self._view_stack)
+
+    def previous_view(self) -> bool:
+        """上一個視角: restore the camera state before the last view change."""
+        if not self.can_go_back():
+            return False
+        position, focal, up, scale, parallel = self._view_stack.pop()
+        camera = self.scene.renderer.GetActiveCamera()
+        self._view_restoring = True
+        try:
+            camera.SetPosition(*position)
+            camera.SetFocalPoint(*focal)
+            camera.SetViewUp(*up)
+            camera.SetParallelProjection(parallel)
+            camera.SetParallelScale(scale)
+            self.scene.refresh_clipping_range()
+        finally:
+            self._view_restoring = False
+        self._view_now = self._camera_state()
+        self._style.user_manipulated = True
+        self.render()
+        return True
+
+    # -- view commands ---------------------------------------------------------------------------
+
+    def set_display_style(self, style: str) -> None:
+        """顯示樣式 (see ``scene.DISPLAY_STYLES``)."""
+        self.scene.set_display_style(style)
+        self.render()
+
+    def view_normal_to(self, normal: tuple[float, float, float], up: tuple[float, float, float] | None = None) -> None:
+        """正視於: look at a plane from its ``normal`` side."""
+        self.scene.set_view_normal(normal, up)
+        self._style.user_manipulated = False
+        self.render()
+
+    # -- box zoom (局部放大) ---------------------------------------------------------------------
+
+    def _init_box_zoom(self) -> None:
+        self._box_active = False
+        self._box_start: tuple[float, float] | None = None
+        self._box_actor: vtk.vtkActor2D | None = None
+
+    @property
+    def box_zoom_active(self) -> bool:
+        return self._box_active
+
+    def begin_box_zoom(self) -> None:
+        """局部放大: the next left-button drag draws a rectangle that is zoomed to."""
+        if self._box_active:
+            return
+        self._box_active = True
+        self._box_start = None
+        self._vtk_widget.installEventFilter(self)
+        self._vtk_widget.setCursor(Qt.CursorShape.CrossCursor)
+
+    def cancel_box_zoom(self) -> None:
+        if not self._box_active:
+            return
+        self._box_active = False
+        self._box_start = None
+        self._vtk_widget.removeEventFilter(self)
+        self._vtk_widget.unsetCursor()
+        self._show_box(None)
+
+    def zoom_to_rect(self, x0: float, y0: float, x1: float, y1: float) -> bool:
+        """Zoom so the rectangle (device pixels, y from the bottom) fills the view."""
+        renderer = self.scene.renderer
+        width, height = renderer.GetRenderWindow().GetSize()
+        rw, rh = abs(x1 - x0), abs(y1 - y0)
+        if width <= 0 or height <= 0 or rw < 1 or rh < 1:
+            return False
+        camera = renderer.GetActiveCamera()
+        pan(camera, renderer, width / 2.0 - (x0 + x1) / 2.0, height / 2.0 - (y0 + y1) / 2.0)
+        zoom_at(camera, renderer, width / 2.0, height / 2.0, min(width / rw, height / rh))
+        self.scene.refresh_clipping_range()
+        self._style.user_manipulated = True
+        self.render()
+        return True
+
+    def _show_box(self, rect: tuple[float, float, float, float] | None) -> None:
+        renderer = self.scene.renderer
+        if self._box_actor is not None:
+            renderer.RemoveActor2D(self._box_actor)
+            self._box_actor = None
+        if rect is not None:
+            x0, y0, x1, y1 = rect
+            points = vtk.vtkPoints()
+            for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+                points.InsertNextPoint(x, y, 0.0)
+            lines = vtk.vtkCellArray()
+            lines.InsertNextCell(5)
+            for i in (0, 1, 2, 3, 0):
+                lines.InsertCellPoint(i)
+            poly = vtk.vtkPolyData()
+            poly.SetPoints(points)
+            poly.SetLines(lines)
+            mapper = vtk.vtkPolyDataMapper2D()
+            mapper.SetInputData(poly)
+            self._box_actor = vtk.vtkActor2D()
+            self._box_actor.SetMapper(mapper)
+            self._box_actor.GetProperty().SetColor(1.0, 0.55, 0.0)
+            self._box_actor.GetProperty().SetLineWidth(2.0)
+            renderer.AddActor2D(self._box_actor)
+        self.render()
+
+    def _device_point(self, event) -> tuple[float, float]:  # type: ignore[no-untyped-def]
+        widget = self._vtk_widget
+        ratio = widget.devicePixelRatioF()
+        position = event.position()
+        return position.x() * ratio, (widget.height() - position.y() - 1) * ratio
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        if not self._box_active or obj is not self._vtk_widget:
+            return False
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self._box_start = self._device_point(event)
+            return True
+        if kind == QEvent.Type.MouseMove and self._box_start is not None:
+            x, y = self._device_point(event)
+            self._show_box((self._box_start[0], self._box_start[1], x, y))
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            start, self._box_start = self._box_start, None
+            if start is None:
+                return True
+            x, y = self._device_point(event)
+            self.cancel_box_zoom()
+            if abs(x - start[0]) >= BOX_ZOOM_MIN_PX and abs(y - start[1]) >= BOX_ZOOM_MIN_PX:
+                self.zoom_to_rect(start[0], start[1], x, y)
+            return True
+        return False
 
     def show_shape(self, shape) -> None:  # type: ignore[no-untyped-def]
         self.scene.show_shape(shape)
@@ -189,6 +376,7 @@ class ViewportWidget(QWidget):
             return
         self._finalized = True
         self._pending_refit.stop()  # type: ignore[union-attr]
+        self._view_timer.stop()
         # Qt still delivers input and paint events to the embedded VTK widget
         # (e.g. when the window is shown again) without going through this
         # class; acting on them after Finalize() is an access violation.

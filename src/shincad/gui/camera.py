@@ -177,6 +177,26 @@ def apply_standard_view(camera: vtk.vtkCamera, name: str) -> None:
     camera.OrthogonalizeViewUp()
 
 
+def apply_normal_view(
+    camera: vtk.vtkCamera,
+    normal: tuple[float, float, float],
+    up: tuple[float, float, float] | None = None,
+) -> None:
+    """Look straight at a plane (正視於): the camera sits on the ``normal`` side of the focal point.
+
+    ``up`` is the preferred view-up (the plane's own y axis); without it Z is up, or Y when the
+    plane is horizontal. Focal point and distance are kept.
+    """
+    direction = _norm(normal)
+    if up is None or abs(_dot(_norm(up), direction)) > 0.999:
+        up = (0.0, 1.0, 0.0) if abs(direction[2]) > 0.999 else (0.0, 0.0, 1.0)
+    focal = tuple(camera.GetFocalPoint())
+    distance = math.dist(tuple(camera.GetPosition()), focal)
+    camera.SetPosition(*(focal[i] + direction[i] * distance for i in range(3)))
+    camera.SetViewUp(*up)
+    camera.OrthogonalizeViewUp()
+
+
 def orbit(
     camera: vtk.vtkCamera,
     dx_pixels: float,
@@ -626,6 +646,8 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         super().__init__()
         self.on_left_click: Callable[[float, float], None] | None = None
         self.on_right_click: Callable[[float, float], None] | None = None
+        #: ``f(x, y)`` (y from the top) on the second press of a double click with the left button.
+        self.on_double_click: Callable[[float, float], None] | None = None
         #: ``f(x, y)`` (y from the top) while the mouse moves with no camera drag.
         self.on_hover: Callable[[float, float], None] | None = None
         self._drag_mode: str | None = None
@@ -743,6 +765,9 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
 
     def _on_left_press(self, obj: vtk.vtkObject, event: str) -> None:
         self._press_pos["left"] = tuple(self._interactor.GetEventPosition())  # type: ignore[union-attr]
+        if self.on_double_click is not None and self._interactor.GetRepeatCount() > 0:  # type: ignore[union-attr]
+            x, _ = self._interactor.GetEventPosition()  # type: ignore[union-attr]
+            self.on_double_click(x, _event_y_top(self._interactor))  # type: ignore[arg-type]
 
     def _dispatch_release(self, callback_attr: str, button: str) -> None:
         press_pos = self._press_pos.pop(button, None)

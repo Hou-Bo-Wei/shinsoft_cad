@@ -148,7 +148,8 @@ def test_double_click_opens_property_panel(window):
     window.feature_tree.edit_requested.emit(extrude_id)
     assert window.property_panel.mode == "edit"
     assert window.property_panel.feature_id == extrude_id
-    assert window.props_tabs.currentWidget() is window.property_panel
+    assert window.left_pane.current_page() is window.property_panel and window.left_pane.property_manager_open
+    assert window.flyout.isVisible() and window.flyout.tree is window.feature_tree  # the tree moved to the fly-out
 
 
 def test_rebuild_error_shown_in_status_bar_then_cleared(window):

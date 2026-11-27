@@ -20,8 +20,8 @@ from PySide6.QtWidgets import QApplication, QDockWidget  # noqa: E402
 from shincad.gui.main_window import MainWindow  # noqa: E402
 from shincad.kernel.primitives import make_box  # noqa: E402
 
-DISABLED_ACTIONS = ("復原", "重做", "伸長填料", "伸長除料", "刪除特徵")
-ENABLED_ACTIONS = ("新建", "開啟…", "儲存", "另存新檔…", "匯出…", "草圖", "適合視窗", "等角視圖", "離開", "關於")
+DISABLED_ACTIONS = ("復原", "重做", "伸長填料/基材", "伸長除料", "刪除特徵")
+ENABLED_ACTIONS = ("新建", "開啟…", "儲存", "另存新檔…", "匯出…", "草圖", "放大至適當大小", "任務窗格", "離開", "關於")
 
 VIEW_SHORTCUTS = {
     "front": "Ctrl+1",
@@ -64,23 +64,15 @@ def test_main_window_shell(qapp):
         assert window.windowTitle() == "ShinCAD - 未命名"
         assert window.statusBar().currentMessage() == "就緒"
 
-        tree_dock, props_dock, chat_dock = (
-            window.tree_dock,
-            window.props_dock,
-            window.chat_dock,
-        )
-        assert {dock.windowTitle() for dock in window.findChildren(QDockWidget)} == {
-            "特徵樹",
-            "屬性",
-            "對話助手",
-            "草圖",  # sketch mode panel, hidden until a sketch is opened
-        }
-        assert window.sketch_editor.dock.isHidden() and window.command_manager.current_tab() == "特徵"
-        assert window.dockWidgetArea(tree_dock) == Qt.DockWidgetArea.LeftDockWidgetArea
-        assert window.dockWidgetArea(props_dock) == Qt.DockWidgetArea.RightDockWidgetArea
-        assert window.dockWidgetArea(chat_dock) == Qt.DockWidgetArea.RightDockWidgetArea
+        # SolidWorks layout: left pane tabs, the graphics area, a collapsed task pane at the right edge
+        assert [window.left_pane.tabs.tabText(i) for i in range(3)] == ["特徵管理員", "屬性管理員", "參數"]
+        assert window.left_pane.current_tab() == "特徵管理員" and not window.left_pane.property_manager_open
+        assert window.task_pane.tab_names() == ["AI 助手"] and not window.task_pane.expanded
+        assert not window.findChildren(QDockWidget)  # no dock widgets any more
+        assert window.sketch_editor.panel.isHidden() and window.command_manager.current_tab() == "特徵"
+        assert window.units_label.text() == "MMGS" and window.editing_label.text() == "正在編輯：零件1"
 
-        tree = tree_dock.widget()
+        tree = window.feature_tree
         assert tree.topLevelItemCount() == 1
         assert tree.topLevelItem(0).text(0) == "零件1"
         assert tree.labels() == ["零件1", "原點", "上視基準面", "前視基準面", "右視基準面"]

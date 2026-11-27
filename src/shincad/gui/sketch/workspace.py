@@ -126,6 +126,19 @@ class SketchWorkspace:
             return f"有不支援的限制條件：{'、'.join(result.unsupported)}"
         return "求解沒有收斂，請調整尺寸或限制條件"
 
+    def definition_text(self) -> str:
+        """SolidWorks' status bar word: 完全定義 / 未完全定義 / 過度定義."""
+        result = self.result
+        if result is None:
+            return "求解失敗"
+        if result.status == "ok":
+            return "完全定義" if result.dof == 0 else "未完全定義"
+        if result.status in ("inconsistent", "over_constrained"):
+            return "過度定義"
+        if result.status == "empty":
+            return "未完全定義"
+        return "求解失敗"
+
     # -- solving --------------------------------------------------------------------------
 
     def solve(self, drag: dict[str, Vec2] | None = None, *, apply: bool = True) -> SolveResult | None:

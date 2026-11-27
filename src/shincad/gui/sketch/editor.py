@@ -10,9 +10,8 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QDockWidget,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -21,6 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from shincad.core.params import ParameterError
+from shincad.core.builtin_commands import default_feature_name
+from shincad.core.features import get_feature_type
 from shincad.gui.actions import make_action
 from shincad.gui.command_manager import CommandGroup
 from shincad.gui.sketch import dimensioning
@@ -29,7 +30,7 @@ from shincad.gui.icons import icon
 from shincad.gui.sketch.geometry2d import nice_grid_spacing, pick
 from shincad.gui.sketch.picking import PlaneProjector
 from shincad.gui.sketch.render import SketchRenderer
-from shincad.gui.sketch.panel import SketchPanel
+from shincad.gui.sketch.panel import FORM_TITLES, SketchPanel
 from shincad.gui.sketch.tools import LineTool, Pointer, SelectTool, Tool, edit_dimension, make_tool
 from shincad.gui.sketch.tools_edit import ConvertContext, ConvertItem
 from shincad.gui.sketch.workspace import SketchWorkspace
@@ -67,7 +68,7 @@ TOOL_INFO = {
     "slot": ("直槽口", "點選槽口兩端的圓心，再移動滑鼠決定寬度"),
     "polygon": ("多邊形", "點選中心，再決定大小與方向；邊數與圓的種類在左側「工具」設定"),
     "point": ("點", "在要放置點的位置點一下"),
-    "trim": ("剪力修剪", "點選或拖曳劃過要刪除的線段，修剪到最近的交點；另有「邊角」方式"),
+    "trim": ("修剪圖元", "點選或拖曳劃過要刪除的線段，修剪到最近的交點；另有「邊角」方式"),
     "extend": ("延伸", "把直線或圓弧的一端延伸到下一個碰到的圖元"),
     "offset": ("偏移圖元", "把選取的圖元（可整條鏈）偏移指定距離，並做出平行與距離限制"),
     "mirror_sketch": ("鏡射圖元", "先選圖元，再選一條直線或中心線作為鏡射軸，鏡射的點以對稱限制連結"),
@@ -80,18 +81,21 @@ TOOL_INFO = {
     "rotate_entities": ("旋轉圖元", "繞指定中心旋轉選取的圖元"),
     "scale_entities": ("縮放圖元", "以指定基準點縮放選取的圖元"),
     "convert_entities": ("轉換圖元", "把模型的邊線（或 3D 選取的面、其他草圖）投影成這張草圖的固定圖元"),
-    "dimension": ("智慧尺寸", "點選圖元後移動滑鼠預覽，再點一下放置並輸入數值"),
+    "dimension": ("智慧型尺寸", "點選圖元後移動滑鼠預覽，再點一下放置並輸入數值；在草圖外選了草圖或平面也可直接開始標註"),
 }
-#: Layout of the command manager's 草圖 tab: tool names (a tuple = one drop-down group), None = separator.
+#: Layout of the command manager's 草圖 tab after the 草圖 button: tool names (a tuple = one drop-down
+#: group), None = separator. SolidWorks' order; 選取 is reached with Esc or the right-click menu.
 TOOL_LAYOUT = (
-    ("select",), None,
-    ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
-    ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("slot",), ("polygon",), ("point",), None,
-    ("trim", "extend"), ("offset",), ("mirror_sketch",), ("fillet_sketch", "chamfer_sketch"),
+    ("dimension",),
+    ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"), ("slot",),
+    ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("polygon",), ("fillet_sketch", "chamfer_sketch"),
+    ("point",), None,
+    ("trim", "extend"), ("convert_entities",), ("offset",), ("mirror_sketch",),
     ("pattern_linear_sketch", "pattern_circular_sketch"),
-    ("move_entities", "copy_entities", "rotate_entities", "scale_entities"), ("convert_entities",), None,
-    ("dimension",), None,
+    ("move_entities", "copy_entities", "rotate_entities", "scale_entities"), None,
 )
+#: Key of the smart dimension (打 D in a sketch).
+DIMENSION_SHORTCUT = "D"
 TOOL_ICON_TEXT = {name: info[0] for name, info in TOOL_INFO.items()}
 
 
@@ -153,15 +157,16 @@ class SketchEditor(QObject):
     def _build_ui(self) -> None:
         window = self.window
         self.tool_actions: dict[str, QAction] = {}
-        group = QActionGroup(window)
-        group.setExclusive(True)
         for name, (text, description) in TOOL_INFO.items():
             icon_name = "dimension" if name == "dimension" else name
+            shortcuts = [DIMENSION_SHORTCUT] if name == "dimension" else None
             action = make_action(
                 window, text, icon_name, description,
-                lambda checked=False, n=name: self.set_tool(n), checkable=True,
+                lambda checked=False, n=name: self._tool_clicked(n), shortcuts, checkable=True,
             )
-            group.addAction(action)
+            if name == "dimension":
+                # The shortcut only works inside a sketch (SolidWorks has none; it is ours); the tooltip names it always.
+                action.setShortcuts([])
             self.tool_actions[name] = action
         self.construction_action = make_action(
             window, "建構線", "construction", "把選取的圖元切換成建構線（虛線，不參與輪廓）", self.toggle_construction
@@ -173,10 +178,15 @@ class SketchEditor(QObject):
             window, "格線鎖點", "grid", "游標自動吸附到格線交點", self.toggle_grid_snap, checkable=True
         )
         self.relations_action = make_action(
-            window, "顯示/隱藏限制條件", "show_relations", "顯示或隱藏圖面上的限制條件圖示（尺寸仍會顯示）",
+            window, "顯示/刪除限制條件", "show_relations",
+            "顯示或隱藏圖面上的限制條件圖示（尺寸仍會顯示）；選取圖元後可在左側屬性管理員查看與刪除限制條件",
             self.toggle_relations, checkable=True,
         )
         self.relations_action.setChecked(True)
+        self.add_constraint_action = make_action(
+            window, "加入限制條件", "add_constraint", "選取圖元後，在左側屬性管理員的清單點選要加入的限制條件",
+            self.focus_constraints,
+        )
         self.delete_action = make_action(window, "刪除", "delete", "刪除選取的圖元、尺寸或限制條件", self.delete_selected, ["Delete"])
         self.undo_action = make_action(window, "復原", "undo", "復原草圖內的上一個動作", self.undo, ["Ctrl+Z"])
         self.redo_action = make_action(window, "重做", "redo", "重做草圖內被復原的動作", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
@@ -185,7 +195,8 @@ class SketchEditor(QObject):
         )
         self.cancel_action = make_action(window, "取消", "cancel", "放棄這次草圖的變更", self.cancel_clicked)
         self.escape_action = make_action(window, "取消工具", "cancel", "取消目前的操作", self.on_escape, ["Esc"])
-        # What the command manager's 草圖 tab shows, in order (None: separator, CommandGroup: drop-down).
+        # What the command manager's 草圖 tab shows after the 草圖 button, in order
+        # (None: separator, CommandGroup: drop-down).
         self.command_items: list[QAction | CommandGroup | None] = []
         for entry in TOOL_LAYOUT:
             if entry is None:
@@ -195,21 +206,13 @@ class SketchEditor(QObject):
             else:
                 self.command_items.append(CommandGroup(*(self.tool_actions[n] for n in entry)))
         self.command_items += [
-            self.construction_action,
-            self.delete_action,
-            None,
+            CommandGroup(self.relations_action, self.add_constraint_action),
             CommandGroup(self.grid_action, self.grid_snap_action),
-            self.relations_action,
-            None,
-            self.undo_action,
-            self.redo_action,
-            None,
-            self.confirm_action,
-            self.cancel_action,
         ]
         window.addAction(self.escape_action)
         for action in (self.delete_action, self.undo_action, self.redo_action, self.confirm_action):
             window.addAction(action)
+        window.addAction(self.tool_actions["dimension"])
 
         self.panel = SketchPanel()
         self.panel.constraint_chosen.connect(self._add_constraint)
@@ -217,27 +220,32 @@ class SketchEditor(QObject):
         self.panel.set_evaluator(self._evaluate_number)
         self.panel.option_changed.connect(self._on_tool_option)
         self.panel.action_invoked.connect(self._on_tool_action)
-        self.dock = QDockWidget("草圖", window)
-        self.dock.setObjectName("草圖")
-        self.dock.setWidget(self.panel)
-        window.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.dock)
+        self.panel.confirm_requested.connect(self.confirm)
+        self.panel.cancel_requested.connect(self.cancel_clicked)
 
         status = window.statusBar()
         self.coord_label = QLabel("")
         self.dof_label = QLabel("")
-        status.addPermanentWidget(self.dof_label)
         status.addPermanentWidget(self.coord_label)
+        status.addPermanentWidget(self.dof_label)
 
     def _set_ui_active(self, active: bool) -> None:
-        self.dock.setVisible(active)
+        self.panel.setVisible(active)
         self.coord_label.setVisible(active)
         self.dof_label.setVisible(active)
+        dimension = self.tool_actions["dimension"]
         for action in (
             self.escape_action, self.delete_action, self.undo_action, self.redo_action,
             self.confirm_action, self.cancel_action, self.construction_action, *self.tool_actions.values(),
-            self.grid_action, self.grid_snap_action, self.relations_action,
+            self.grid_action, self.grid_snap_action, self.relations_action, self.add_constraint_action,
         ):
             action.setEnabled(active)
+        # 智慧型尺寸 also works outside a sketch: it opens the selected sketch or plane first.
+        dimension.setEnabled(True)
+        dimension.setShortcuts([QKeySequence(DIMENSION_SHORTCUT)] if active else [])
+        if not active:
+            for action in self.tool_actions.values():
+                action.setChecked(False)
 
     # -- state -------------------------------------------------------------------------------
 
@@ -253,8 +261,8 @@ class SketchEditor(QObject):
 
     # -- entering and leaving ----------------------------------------------------------------
 
-    def insert_sketch(self) -> bool:
-        """插入 → 草圖: on the selected planar face, reference plane or datum plane, else ask."""
+    def insert_sketch(self, ask: bool = True) -> bool:
+        """插入 → 草圖: on the selected planar face, reference plane or datum plane, else ask (``ask``)."""
         if self.active:
             return False
         if self.controller.part is None:
@@ -269,11 +277,58 @@ class SketchEditor(QObject):
             return self.begin_on_reference_plane(ref_plane.key)
         datum = selection.first("datum_plane")
         plane = datum.key if datum is not None else self.window.feature_tree.selected_plane()  # type: ignore[attr-defined]
-        if plane is None:
+        if plane is None and ask:
             plane = self.ask_plane()
         if plane is None:
             return False
         return self.begin_new(plane)
+
+    def start_smart_dimension(self) -> bool:
+        """智慧型尺寸 from anywhere: in a sketch it selects the tool; outside one it opens the selected
+        sketch, or starts a sketch on the selected plane or face, with the tool already active."""
+        if self.active:
+            self.set_tool("dimension")
+            return True
+        window = self.window
+        selection = window.selection  # type: ignore[attr-defined]
+        tree = window.feature_tree  # type: ignore[attr-defined]
+        opened = False
+        selected = tree.selected_feature()
+        sketch_pick = selection.first("sketch")
+        if selected is not None and selected.type == "sketch":
+            opened = self.begin_edit(selected.id)
+        elif sketch_pick is not None:
+            opened = self.begin_edit(sketch_pick.key)
+        elif (
+            selection.first("face", "ref_plane", "datum_plane") is not None
+            or tree.selected_plane() is not None
+            or (selected is not None and selected.type == "ref_plane")
+        ):
+            opened = self.insert_sketch(ask=False)
+        if not opened:
+            self.tool_actions["dimension"].setChecked(False)
+            self._message("請選擇一個草圖或平面")
+            return False
+        self.set_tool("dimension")
+        return True
+
+    def _tool_clicked(self, name: str) -> None:
+        if name == "dimension":
+            self.start_smart_dimension()
+        else:
+            self.set_tool(name)
+
+    def editing_name(self) -> str:
+        """Name of the sketch being edited (a new one gets the name it will be stored under)."""
+        part = self.controller.part
+        if self.ws is None or part is None:
+            return ""
+        if self.feature_id is not None:
+            try:
+                return part.find(self.feature_id).name
+            except KeyError:
+                return ""
+        return default_feature_name(part, get_feature_type("sketch").display_label({}))
 
     def begin_new(self, plane_name: str) -> bool:
         if self.active:
@@ -498,8 +553,8 @@ class SketchEditor(QObject):
             except (KeyError, ValueError):
                 pass
         self.tool.begin()
-        if not self.tool_actions[name].isChecked():
-            self.tool_actions[name].setChecked(True)
+        for tool_name, action in self.tool_actions.items():
+            action.setChecked(tool_name == name)
         self.panel.set_tool(self.tool)
         if getattr(self.tool, "finished", False):
             self._after_tool_event()
@@ -659,7 +714,8 @@ class SketchEditor(QObject):
             self.renderer.update(ws, self.tool, mm, self._view_box())
             if self.tool is not None:
                 self.panel.refresh_tool(self.tool)
-            self.dof_label.setText(ws.status_text())
+            self.dof_label.setText(ws.definition_text())
+            self.dof_label.setToolTip(ws.status_text())
             self.dof_label.setStyleSheet("" if ws.solve_ok else "color: #c0392b;")
             self.panel.set_status(ws.status_text(), problem=not ws.solve_ok)
             if self.last_pos is not None:
@@ -672,6 +728,7 @@ class SketchEditor(QObject):
                 self._panel_key = key
                 self.panel.set_constraints(ws.applicable_constraints(entities), len(entities))
             self._refresh_properties(entities)
+            self._refresh_title(entities)
             self.undo_action.setEnabled(ws.can_undo)
             self.redo_action.setEnabled(ws.can_redo)
             self.viewport.render()
@@ -957,6 +1014,29 @@ class SketchEditor(QObject):
             self.panel.set_properties("point", entity.id, {"x": entity.x, "y": entity.y})
         else:
             self.panel.set_properties(None, None, {})
+
+    def _refresh_title(self, entities: list[str]) -> None:
+        """PropertyManager title: the tool being used, else the selected entity, else 草圖."""
+        tool = self.tool
+        if tool is not None and tool.name != "select":
+            self.panel.set_title(
+                TOOL_INFO[tool.name][0] if tool.name in TOOL_INFO else tool.label, tool.name if tool.name in self.tool_actions else "sketch"
+            )
+        elif self.panel.form_mode in ("line", "circle", "arc", "point"):
+            mode = self.panel.form_mode
+            self.panel.set_title(FORM_TITLES[mode], {"line": "line", "circle": "circle", "arc": "arc", "point": "point"}[mode])
+        elif len(entities) >= 2:
+            self.panel.set_title("加入限制條件", "add_constraint")
+        else:
+            self.panel.set_title("草圖", "sketch")
+
+    def focus_constraints(self) -> None:
+        """加入限制條件: bring the constraint list of the property manager into focus."""
+        if self.ws is None:
+            return
+        self.panel.focus_constraints()
+        if not [i for i in self.ws.selection if i in self.ws.sketch.entities]:
+            self._message("請先選取要加入限制條件的圖元")
 
     def _on_property_entered(self, mode: str, values: dict, key: str) -> None:
         ws = self.ws

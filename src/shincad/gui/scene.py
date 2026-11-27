@@ -13,6 +13,7 @@ from shincad.gui.camera import (
     MIN_CAMERA_DISTANCE,
     MIN_PARALLEL_SCALE,
     _camera_frame,
+    apply_normal_view,
     apply_standard_view,
     reset_clipping_range,
 )
@@ -27,6 +28,15 @@ FRAMING_FILL = 0.80
 # is kept at least this multiple of the model's half depth so that no part of
 # the model ends up behind the camera.
 FRAMING_OUTSIDE_FACTOR = 1.05
+
+#: Display styles of the model (顯示樣式): name -> menu text.
+DISPLAY_STYLES = {
+    "shaded_edges": "帶邊線塗彩",
+    "shaded": "塗彩",
+    "hidden_removed": "移除隱藏線",
+    "hidden_visible": "顯示隱藏線",
+    "wireframe": "線架構",
+}
 
 
 def _dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
@@ -64,6 +74,11 @@ class Scene:
         self.renderer.SetBackground2(top)
         self.renderer.GradientBackgroundOn()
         self._actors: list = []
+        #: The surface and edge actors among ``_actors`` (the display style treats them differently).
+        self._surface_actors: list = []
+        self._edge_actors: list = []
+        self._base_looks: dict[int, tuple[tuple[float, float, float], float]] = {}
+        self.display_style = "shaded_edges"
         self.datum = DatumDisplay(self.renderer)
         self.reference = ReferenceDisplay(self.renderer)
         self._dimmed = False
@@ -143,6 +158,8 @@ class Scene:
         props.SetSpecularColor(1.0, 1.0, 1.0)
         self.renderer.AddActor(actor)
         self._actors.append(actor)
+        self._surface_actors.append(actor)
+        self._base_looks[id(actor)] = (tuple(color), specular)
 
         edges = vtk.vtkFeatureEdges()
         edges.SetInputConnection(normals.GetOutputPort())
@@ -161,14 +178,17 @@ class Scene:
         edge_actor.GetProperty().SetLineWidth(edge_line_width)
         self.renderer.AddActor(edge_actor)
         self._actors.append(edge_actor)
-        if self._dimmed:
-            self.set_dimmed(True, self._dim_opacity)
+        self._edge_actors.append(edge_actor)
+        self._apply_appearance()
         self.update_datum_size()
 
     def clear(self) -> None:
         for actor in list(self._actors):
             self.renderer.RemoveActor(actor)
         self._actors.clear()
+        self._surface_actors.clear()
+        self._edge_actors.clear()
+        self._base_looks.clear()
         self.update_datum_size()
 
     def set_preview(self, shape) -> None:  # type: ignore[no-untyped-def]
@@ -213,9 +233,37 @@ class Scene:
         """Fade the model (sketch mode keeps it visible but out of the way)."""
         self._dimmed = dimmed
         self._dim_opacity = opacity
-        for actor in self._actors:
-            actor.GetProperty().SetOpacity(opacity if dimmed else 1.0)
-            actor.SetPickable(not dimmed)
+        self._apply_appearance()
+
+    def set_display_style(self, style: str) -> None:
+        """顯示樣式: one of ``DISPLAY_STYLES``."""
+        if style not in DISPLAY_STYLES:
+            raise KeyError(f"unknown display style: {style!r}")
+        self.display_style = style
+        self._apply_appearance()
+
+    def _apply_appearance(self) -> None:
+        """Opacity, colour and visibility of the model actors from the dim flag and the display style."""
+        dim = self._dim_opacity if self._dimmed else 1.0
+        style = self.display_style
+        flat = style in ("hidden_removed", "hidden_visible")
+        for actor in self._surface_actors:
+            props = actor.GetProperty()
+            color, specular = self._base_looks.get(id(actor), ((0.75, 0.80, 0.86), 0.4))
+            props.SetOpacity(dim * (0.12 if style == "hidden_visible" else 1.0))
+            props.SetColor(*((1.0, 1.0, 1.0) if flat else color))
+            props.SetAmbient(1.0 if flat else 0.0)
+            props.SetDiffuse(0.0 if flat else 1.0)
+            props.SetSpecular(0.0 if flat else specular)
+            actor.SetVisibility(style != "wireframe")
+            actor.SetPickable(not self._dimmed and style != "wireframe")
+        for actor in self._edge_actors:
+            props = actor.GetProperty()
+            props.SetOpacity(dim)
+            actor.SetVisibility(style != "shaded")
+            # hidden lines are drawn through the faint faces, so thin and grey
+            props.SetColor(*((0.35, 0.35, 0.40) if style == "hidden_visible" else (0.0, 0.0, 0.0)))
+            actor.SetPickable(not self._dimmed)
 
     def actor_count(self) -> int:
         return len(self._actors)
@@ -223,6 +271,12 @@ class Scene:
     def set_view(self, name: str) -> None:
         """Apply a standard view direction and fit the model to the window."""
         apply_standard_view(self.renderer.GetActiveCamera(), name)
+        self._frame_camera()
+        self.refresh_clipping_range()
+
+    def set_view_normal(self, normal: tuple[float, float, float], up: tuple[float, float, float] | None = None) -> None:
+        """正視於: look at a plane from its ``normal`` side and fit the model."""
+        apply_normal_view(self.renderer.GetActiveCamera(), normal, up)
         self._frame_camera()
         self.refresh_clipping_range()
 

@@ -78,7 +78,7 @@ def _last(window):
 def test_command_manager_has_the_new_buttons_with_icons(window):
     tab_actions = window.command_manager.actions_in("特徵")
     names = [a.text() for a in tab_actions]
-    for text in ("旋轉填料", "旋轉除料", "圓角…", "倒角…", "孔…", "薄殼…", "拔模…"):
+    for text in ("旋轉填料/基材", "旋轉除料", "圓角", "倒角", "異型孔精靈", "薄殼", "拔模"):
         assert text in names
     available = icons.available_icons()
     for name in ("revolve_boss", "revolve_cut", "fillet", "chamfer", "hole", "shell", "draft"):

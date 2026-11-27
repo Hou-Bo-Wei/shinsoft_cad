@@ -191,6 +191,16 @@ class DocumentController(QObject):
             return None, status.message if status is not None else "預覽失敗"
         return trial.shape, ""
 
+    def rebuild(self) -> None:
+        """重新計算: rebuild every feature from scratch (no document change, no undo step)."""
+        part = self.part
+        if part is None:
+            return
+        part.rebuild()
+        self._refresh_context()
+        self.changed.emit()
+        self.state_changed.emit()
+
     def rebuild_errors(self) -> list[tuple[str, str, str]]:
         """(feature_id, feature_name, message) for every feature that failed to build."""
         part = self.part

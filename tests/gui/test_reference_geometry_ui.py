@@ -61,7 +61,7 @@ def _menu(window, *path: str):
 
 def test_insert_menu_has_the_reference_geometry_submenu(window):
     sub = _menu(window, "插入", "參考幾何")
-    assert [a.text() for a in sub.actions()] == ["基準面…", "基準軸…"]
+    assert [a.text() for a in sub.actions()] == ["基準面", "基準軸"]
 
 
 def test_create_a_plane_offset_30_from_the_front_plane_and_sketch_on_it(window, qapp):

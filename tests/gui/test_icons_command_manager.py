@@ -61,6 +61,9 @@ REQUIRED = (
         "extrude_boss", "extrude_cut", "ref_plane", "ref_axis", "plane_top", "plane_front", "plane_right",
         "origin", "part", "status_error", "status_suppressed", "concentric",
         "new", "open", "save", "save_as", "export", "fit_all", "iso_view",
+        "rebuild", "options", "zoom_box", "previous_view", "view_orientation", "normal_to", "display_style",
+        "style_shaded_edges", "style_shaded", "style_hidden_removed", "style_hidden_visible", "style_wireframe",
+        "hide_show", "measure", "mass_props", "edit_sketch", "edit_feature", "add_constraint", "task_pane",
     }
 )
 
@@ -109,19 +112,29 @@ def test_the_pyinstaller_spec_ships_the_icons_and_qtsvg():
 # -- command manager ----------------------------------------------------------------------------------
 
 
-def test_tabs_hold_icon_only_buttons_with_descriptive_tooltips(window):
+def test_tabs_hold_big_buttons_with_the_name_under_the_icon_and_descriptive_tooltips(window):
     manager = window.command_manager
-    assert manager.tab_names() == ["特徵", "草圖", "參考幾何"]
+    assert manager.tab_names() == ["特徵", "草圖", "評估"]
     assert manager.current_tab() == "特徵"
+    assert manager.tabs.tabPosition() == manager.tabs.TabPosition.South  # tabs below the button row
+    window.resize(1920, 900)
+    _pump(QApplication.instance(), 6)
     for tab in manager.tab_names():
+        text, size = manager.mode_of(tab)
+        assert text and size == 32  # SolidWorks' default: large buttons with text
         buttons = manager.buttons(tab)
         assert buttons
         for button in buttons:
-            assert button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
-            assert not button.icon().isNull() and button.iconSize().width() == 32
+            assert not button.icon().isNull() and button.text()
+            assert button.toolButtonStyle() in (
+                Qt.ToolButtonStyle.ToolButtonTextUnderIcon, Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            )
+            assert "\n" in button.toolTip()  # name + description
             action = button.defaultAction()
-            assert action.text() in button.toolTip() and "\n" in button.toolTip()  # name + description
-    assert "Ctrl+Z" in window.command_manager.button_for(window.undo_action).toolTip()
+            if action is not None:
+                assert action.text() in button.toolTip()
+    assert window.command_manager.button_for(window.undo_action) is None  # 復原 lives in the quick-access bar
+    assert "Ctrl+Z" in window.quick_access.widgetForAction(window.undo_action).toolTip()
 
 
 def test_entering_a_sketch_switches_to_the_sketch_tab_and_back(window):
@@ -143,20 +156,22 @@ def test_disabled_buttons_use_the_grey_icon(window):
 
 def test_show_text_is_a_context_menu_option_that_is_remembered(window, settings, qapp):
     manager = window.command_manager
+    assert manager.show_text  # the default is large buttons with text
+    manager.show_text_action.trigger()  # turn the text off
     assert not manager.show_text
-    manager.show_text_action.trigger()
-    assert manager.show_text
-    for button in manager.buttons("特徵"):
-        assert button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+    for tab in manager.tab_names():
+        assert not manager.mode_of(tab)[0]
+        for button in manager.buttons(tab):
+            assert button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
     settings.sync()
     second = MainWindow(settings)
     try:
-        assert second.command_manager.show_text
-        assert second.command_manager.buttons("特徵")[0].toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+        assert not second.command_manager.show_text
+        assert second.command_manager.buttons("特徵")[0].toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
     finally:
         second.close()
     manager.show_text_action.trigger()
-    assert not manager.show_text and manager.buttons("特徵")[0].toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+    assert manager.show_text and manager.mode_of("特徵")[0]
 
 
 def test_menus_carry_icons(window):

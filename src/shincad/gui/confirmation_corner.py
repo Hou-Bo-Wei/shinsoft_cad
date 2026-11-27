@@ -24,7 +24,7 @@ class ConfirmationCorner(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.setObjectName("confirmationCorner")
         self.setStyleSheet(
-            "#confirmationCorner { background: rgba(255,255,255,235); border: 1px solid #9aa6b4; border-radius: 6px; }"
+            "#confirmationCorner { background: rgba(255,255,255,235); border: 1px solid #9aa6b4; }"
         )
         row = QHBoxLayout(self)
         row.setContentsMargins(4, 4, 4, 4)
@@ -60,7 +60,7 @@ class ConfirmationCorner(QFrame):
         self.move(max(0, self._viewport.width() - self.width() - MARGIN_PX), MARGIN_PX)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
-        if obj is self._viewport and event.type() == QEvent.Type.Resize and self.isVisible():
+        if obj is self._viewport and event.type() == QEvent.Type.Resize and not self.isHidden():
             self._reposition()
             self.raise_()
         return False

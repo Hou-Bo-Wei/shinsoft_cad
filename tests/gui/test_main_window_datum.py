@@ -1,4 +1,4 @@
-"""Tests for the datum display menu (檢視 → 顯示/隱藏) in the main window.
+"""Tests for the datum display menu (檢視 → 隱藏/顯示項目, also the Heads-up toolbar) in the main window.
 
 Uses the default (real) Qt platform because the offscreen platform cannot
 create the OpenGL render window required by QVTKRenderWindowInteractor.
@@ -17,12 +17,13 @@ from shincad.gui import file_ui  # noqa: E402
 from shincad.gui.main_window import MainWindow  # noqa: E402
 
 ITEM_LABELS = {
-    "top": "上視基準面",
-    "front": "前視基準面",
-    "right": "右視基準面",
-    "origin": "原點",
-    "axes": "座標軸（模型空間）",
-    "reference": "所有參考幾何",
+    "top": "　上視基準面",
+    "front": "　前視基準面",
+    "right": "　右視基準面",
+    "origin": "檢視原點",
+    "axes": "檢視基準軸",
+    "reference": "檢視參考幾何",
+    "sketches": "檢視草圖",
 }
 
 
@@ -48,14 +49,16 @@ def _submenu(window):
     for menu_action in window.menuBar().actions():
         if menu_action.text() == "檢視":
             for action in menu_action.menu().actions():
-                if action.text() == "顯示/隱藏":
+                if action.text() == "隱藏/顯示項目":
                     return action.menu()
-    raise AssertionError("檢視 → 顯示/隱藏 submenu missing")
+    raise AssertionError("檢視 → 隱藏/顯示項目 submenu missing")
 
 
-def test_visibility_submenu_has_the_six_checkable_items(window):
+def test_visibility_submenu_has_the_checkable_items(window):
     menu = _submenu(window)
-    assert [a.text() for a in menu.actions()] == list(ITEM_LABELS.values())
+    texts = [a.text() for a in menu.actions() if a.text()]
+    assert texts == ["檢視基準面", *list(ITEM_LABELS.values()), "檢視草圖限制條件"]
+    assert menu is window.hud.buttons[-1].menu()  # the Heads-up toolbar opens the very same menu
     assert set(window.visibility_actions) == set(ITEM_LABELS)
     for token, action in window.visibility_actions.items():
         assert action.text() == ITEM_LABELS[token]

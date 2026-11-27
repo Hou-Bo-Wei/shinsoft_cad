@@ -132,7 +132,7 @@ def test_sketch_action_uses_the_selected_plane_and_turns_the_camera(window):
     assert camera.GetPosition()[1] < camera.GetFocalPoint()[1]
     assert tuple(round(c, 6) for c in camera.GetViewUp()) == (0.0, 0.0, 1.0)
     assert camera.GetParallelScale() == pytest.approx(50.0)  # default 100 mm area
-    assert window.command_manager.current_tab() == "草圖" and editor.dock.isVisible()
+    assert window.command_manager.current_tab() == "草圖" and editor.panel.isVisible() and window.left_pane.current_page() is editor.panel
     assert editor.tool_name == "select"
 
 
@@ -151,11 +151,13 @@ def test_sketch_action_without_a_selected_plane_asks_which_plane(window):
 def test_the_document_is_frozen_while_sketching_and_restored_afterwards(window):
     _start(window, "top")
     assert not window.new_action.isEnabled() and not window.open_action.isEnabled()
-    assert not window.undo_action.isEnabled() and not window.tree_dock.isEnabled()
-    assert not window.sketch_action.isEnabled()
+    assert not window.undo_action.isEnabled() and not window.feature_tree.isEnabled()
+    # the 草圖 button turns into 結束草圖 and stays usable
+    assert window.sketch_action.isEnabled() and window.sketch_action.text() == "結束草圖"
     assert window.sketch_editor.begin_new("front") is False  # no nested session
     window.sketch_editor.cancel()
-    assert window.new_action.isEnabled() and window.tree_dock.isEnabled() and window.sketch_action.isEnabled()
+    assert window.new_action.isEnabled() and window.feature_tree.isEnabled() and window.sketch_action.isEnabled()
+    assert window.sketch_action.text() == "草圖"
     assert window.command_manager.current_tab() == "特徵"
 
 
@@ -182,7 +184,7 @@ def test_leaving_restores_camera_dimming_and_datum_planes(window):
 def test_status_bar_shows_cursor_coordinates_and_degrees_of_freedom(window, mouse):
     _start(window)
     editor = window.sketch_editor
-    assert editor.dof_label.text() == "尚無圖元"
+    assert editor.dof_label.text() == "未完全定義" and "尚無圖元" in editor.dof_label.toolTip()
     mouse.move(12.5, -7.25)
     # positions are quantised to whole pixels (0.14 mm each at this zoom)
     text = editor.coord_label.text()
@@ -203,7 +205,7 @@ def test_draw_a_rectangle_with_two_clicks(window, mouse):
     assert len(sketch.lines) == 4
     xs = sorted(p.x for p in sketch.points)
     assert (xs[0], xs[-1]) == pytest.approx((10, 50), abs=0.15)  # whole-pixel clicks
-    assert editor.dof_label.text() == "尚有 4 個自由度"
+    assert editor.dof_label.text() == "未完全定義" and "尚有 4 個自由度" in editor.dof_label.toolTip()
     assert editor.panel.status_label.text() == "尚有 4 個自由度"
 
 
@@ -316,7 +318,7 @@ def test_a_conflicting_sketch_shows_a_message_and_stays_editable(window, mouse):
     ws.set_dimension("distance", (right.p1, right.p2), 40)
     editor.refresh()
     assert not ws.solve_ok
-    assert "衝突" in editor.dof_label.text()
+    assert editor.dof_label.text() == "過度定義" and "衝突" in editor.dof_label.toolTip()
     assert "color" in editor.dof_label.styleSheet()
     assert any(label.conflicting for label in ws.labels(0.1))
     editor.undo_action.trigger()
@@ -341,7 +343,7 @@ def test_rectangle_dimension_confirm_and_extrude_gives_the_expected_volume(windo
     mouse.click(20, -12)  # empty space: place the length
     assert asked[0][0] == "distance" and asked[0][1] == pytest.approx(40.0, abs=0.2)
     assert any(label.text == "50" for label in editor.ws.labels(0.1))
-    assert editor.dof_label.text() == "尚有 1 個自由度"
+    assert editor.dof_label.text() == "未完全定義" and "尚有 1 個自由度" in editor.dof_label.toolTip()
     mouse.click(50, 10)  # the right edge (the width is now 50) ...
     mouse.click(70, 10)  # ... and empty space: its length becomes 20
     assert editor.dof_label.text() == "完全定義"
@@ -451,15 +453,14 @@ def test_unchanged_edit_adds_no_undo_entry(window):
     assert not window.sketch_editor.active
 
 
-def test_double_click_and_context_menu_start_sketch_editing(window):
+def test_context_menu_starts_sketch_editing_and_double_click_shows_dimensions(window):
     sketch_id = add_sketch(window.controller)
     tree = window.feature_tree
     tree.itemDoubleClicked.emit(tree.item_for_feature(sketch_id), 0)
-    assert window.sketch_editor.active and window.sketch_editor.feature_id == sketch_id
-    window.sketch_editor.cancel()
+    assert not window.sketch_editor.active and window.dimension_overlay.feature_id == sketch_id
     menu = tree.build_context_menu(tree.item_for_feature(sketch_id))
     actions = {a.text(): a for a in menu.actions() if a.text()}
-    assert "編輯草圖" in actions and "編輯" in actions
+    assert "編輯草圖" in actions and "編輯特徵" not in actions
     actions["編輯草圖"].trigger()
     assert window.sketch_editor.active
 
@@ -557,6 +558,7 @@ def test_zooming_redraws_the_labels_once_and_does_not_loop(window, mouse, qapp):
     editor.refresh = lambda: (calls.append(1), original())[1]  # type: ignore[method-assign]
     # the constraint glyphs are screen-sized quads: their corners move when the scale changes
     label_before = editor.renderer._sprites[0].poly.GetPoints().GetPoint(2)
+    scale_before = editor.projector.mm_per_pixel()
     interactor = window.viewport.input_widget.GetRenderWindow().GetInteractor()
     width, height = window.viewport.input_widget.GetRenderWindow().GetSize()
     interactor.SetEventInformationFlipY(width // 2, height // 2)
@@ -564,7 +566,7 @@ def test_zooming_redraws_the_labels_once_and_does_not_loop(window, mouse, qapp):
     _pump(qapp, 10)
     assert 1 <= len(calls) <= 3
     scale_after = editor.projector.mm_per_pixel()
-    assert scale_after < 0.138  # zoomed in
+    assert scale_after < scale_before * 0.95  # zoomed in
     label_after = editor.renderer._sprites[0].poly.GetPoints().GetPoint(2)
     assert label_after != label_before  # the pixel offset was re-applied at the new scale
 
@@ -576,7 +578,8 @@ def test_fit_view_while_sketching_frames_the_sketch(window, mouse):
     mouse.click(100, 100)
     mouse.click(300, 250)
     window.viewport.scene.renderer.GetActiveCamera().SetParallelScale(5)
-    fit = next(a for a in window.menuBar().actions()[2].menu().actions() if a.text() == "適合視窗")
+    fit = next(a for a in window.menuBar().actions()[2].menu().actions() if a.text() == "放大至適當大小")
+    assert fit is window.view_actions.fit_action
     fit.trigger()
     camera = window.viewport.scene.renderer.GetActiveCamera()
     assert camera.GetParallelScale() > 75  # the 150 mm tall sketch fits at 70 %

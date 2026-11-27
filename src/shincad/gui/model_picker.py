@@ -44,6 +44,13 @@ class ModelPicker(QObject):
         style = viewport.interaction_style
         style.on_left_click = self._on_click
         style.on_hover = self._on_hover
+        style.on_double_click = self._on_double_click
+        style.on_right_click = self._on_right_click
+        #: Called with the pick under a double click / right click (None over empty space).
+        self.on_double_pick = None
+        self.on_context_pick = None
+        #: Called when the selection is cleared by a click on empty space or Esc.
+        self.on_clear: list = []
         self._style = style
         self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), viewport)
         self._escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -140,6 +147,21 @@ class ModelPicker(QObject):
             return
         self.click(pick, ctrl=self._style.control_down())
 
+    def _pick_or_none(self, x: float, y_top: float) -> Pick | None:
+        try:
+            return self.pick_at(x, y_top)
+        except Exception:  # noqa: BLE001
+            _logger.exception("picking failed")
+            return None
+
+    def _on_double_click(self, x: float, y_top: float) -> None:
+        if self.enabled and self.point_placer is None and self.on_double_pick is not None:
+            self.on_double_pick(self._pick_or_none(x, y_top))
+
+    def _on_right_click(self, x: float, y_top: float) -> None:
+        if self.enabled and self.point_placer is None and self.on_context_pick is not None:
+            self.on_context_pick(self._pick_or_none(x, y_top))
+
     def place_point_at(self, x: float, y_top: float) -> bool:
         """Hand the face point under pixel (x, y) to ``point_placer``; False when there is none."""
         if self.point_placer is None:
@@ -159,6 +181,7 @@ class ModelPicker(QObject):
         if pick is None:
             if not ctrl:
                 self.selection.clear()
+                self._announce_clear()
         elif ctrl:
             self.selection.toggle(pick)
         else:
@@ -167,6 +190,11 @@ class ModelPicker(QObject):
     def _on_escape(self) -> None:
         if self.enabled:
             self.selection.clear()
+            self._announce_clear()
+
+    def _announce_clear(self) -> None:
+        for callback in list(self.on_clear):
+            callback()
 
     # -- highlights ----------------------------------------------------------------------
 

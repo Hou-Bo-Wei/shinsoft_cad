@@ -8,6 +8,9 @@ from collections.abc import Callable
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QHBoxLayout,
+    QSizePolicy,
+    QToolButton,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -60,10 +63,28 @@ class SketchPanel(QWidget):
     option_changed = Signal(str, object)
     #: A tool button was pressed: its key.
     action_invoked = Signal(str)
+    #: The ✓ / ✗ at the top of the property manager.
+    confirm_requested = Signal()
+    cancel_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
+        # PropertyManager header: icon, title and the ✓ / ✗ buttons.
+        header = QHBoxLayout()
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(28, 28)
+        self.icon_label.setScaledContents(True)
+        header.addWidget(self.icon_label)
+        self.title_label_main = QLabel("草圖")
+        self.title_label_main.setStyleSheet("font-weight: bold;")
+        self.title_label_main.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.title_label_main, 1)
+        self.confirm_button = self._header_button("confirm", "確認（Ctrl+Enter）", self.confirm_requested)
+        self.cancel_button = self._header_button("cancel", "取消", self.cancel_requested)
+        header.addWidget(self.confirm_button)
+        header.addWidget(self.cancel_button)
+        layout.addLayout(header)
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
@@ -84,7 +105,7 @@ class SketchPanel(QWidget):
         self._tool_key: object = None
         self._actions_key: object = None
 
-        self.form_box = QGroupBox("屬性")
+        self.form_box = QGroupBox("參數")
         self.form_layout = QFormLayout(self.form_box)
         self.form_box.setVisible(False)
         layout.addWidget(self.form_box)
@@ -102,6 +123,27 @@ class SketchPanel(QWidget):
         self.list.setIconSize(QSize(24, 24))
         self.list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list, 1)
+
+    def _header_button(self, icon_name: str, tip: str, signal: Signal) -> QToolButton:
+        button = QToolButton(self)
+        button.setIcon(icon(icon_name))
+        button.setIconSize(QSize(24, 24))
+        button.setAutoRaise(True)
+        button.setToolTip(tip)
+        button.clicked.connect(lambda: signal.emit())
+        return button
+
+    def set_title(self, text: str, icon_name: str = "sketch") -> None:
+        """Header of the property manager (SolidWorks shows 「直線」, 「加入限制條件」…)."""
+        if text != self.title_label_main.text():
+            self.title_label_main.setText(text)
+        self.icon_label.setPixmap(icon(icon_name).pixmap(28, 28))
+
+    def focus_constraints(self) -> None:
+        """Put the keyboard focus on the constraint list."""
+        self.list.setFocus()
+        if self.list.count() and self.list.currentRow() < 0:
+            self.list.setCurrentRow(0)
 
     def set_status(self, text: str, *, problem: bool) -> None:
         self.status_label.setText(text)
@@ -222,7 +264,7 @@ class SketchPanel(QWidget):
         if mode != self._form_mode or key != self._form_key:
             self._clear_form()
             self._form_mode, self._form_key = mode, key
-            self.form_box.setTitle(FORM_TITLES[mode])
+            self.form_box.setTitle("參數（輸入後按 Enter 完成這一段）" if mode == "drawing_line" else "參數")
             for name, label, unit in FORM_FIELDS[mode]:
                 edit = QLineEdit(_number_text(values.get(name, 0.0)))
                 edit.setToolTip("輸入數值後按 Enter 套用（可用全域參數的運算式）")

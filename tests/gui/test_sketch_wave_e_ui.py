@@ -20,13 +20,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QToolButton  # noqa: E402
 from gui_doc_helpers import add_extrude, add_sketch  # noqa: E402
 from shincad.gui import file_ui  # noqa: E402
 from shincad.gui.command_manager import CommandGroup  # noqa: E402
-from shincad.gui.main_window import (  # noqa: E402
-    PROPS_DOCK_WIDTH,
-    PROPS_MIN_WIDTH,
-    TREE_DOCK_WIDTH,
-    TREE_MIN_WIDTH,
-    MainWindow,
-)
+from shincad.gui.main_window import LEFT_PANE_MIN_WIDTH, LEFT_PANE_WIDTH, MainWindow  # noqa: E402
 from shincad.gui.property_panel import REFERENCE_FIELDS, ReferenceBox  # noqa: E402
 from shincad.gui.selection import Pick  # noqa: E402
 from shincad.kernel.topology import list_faces  # noqa: E402
@@ -73,38 +67,39 @@ def _type_count(editor, name: str) -> int:
     return sum(1 for c in editor.ws.sketch.constraints if c.type == name)
 
 
-# -- layout: docks ----------------------------------------------------------------------------------
+# -- layout: panes -----------------------------------------------------------------------------------
 
 
-def test_docks_have_sensible_default_and_minimum_widths(window):
-    assert window.feature_tree.minimumWidth() == TREE_MIN_WIDTH
-    assert window.props_tabs.minimumWidth() == PROPS_MIN_WIDTH
-    assert window.tree_dock.width() >= TREE_MIN_WIDTH
-    assert window.props_dock.width() >= PROPS_MIN_WIDTH
-    # the defaults were applied (the layout may give or take a few pixels)
-    assert window.tree_dock.width() == pytest.approx(TREE_DOCK_WIDTH, abs=40)
-    assert window.props_dock.width() == pytest.approx(PROPS_DOCK_WIDTH, abs=40)
+def test_left_pane_has_a_sensible_default_and_minimum_width(window):
+    assert window.left_pane.minimumWidth() == LEFT_PANE_MIN_WIDTH
+    assert window.left_pane.width() >= LEFT_PANE_MIN_WIDTH
+    assert window.left_pane.width() == pytest.approx(LEFT_PANE_WIDTH, abs=40)
+    # the task pane starts collapsed: only its thin tab strip takes room
+    assert not window.task_pane.expanded
+    assert window.task_pane.width() == window.task_pane.collapsed_width()
 
 
-def test_dock_layout_is_remembered_between_runs(qapp, monkeypatch, settings_path):
+def test_pane_layout_is_remembered_between_runs(qapp, monkeypatch, settings_path):
     monkeypatch.setattr(file_ui, "_ask_save", lambda parent, name: file_ui.DISCARD)
     first = MainWindow(_settings(settings_path))
     first.show()
     _pump(qapp, 5)
-    first.resizeDocks([first.props_dock], [PROPS_DOCK_WIDTH + 120], Qt.Orientation.Horizontal)
+    sizes = first.splitter.sizes()
+    first.splitter.setSizes([LEFT_PANE_WIDTH + 120, sizes[1] - 120, sizes[2]])
     _pump(qapp, 5)
-    width = first.props_dock.width()
-    assert width > PROPS_DOCK_WIDTH + 60
+    width = first.left_pane.width()
+    assert width > LEFT_PANE_WIDTH + 60
     first.sketch_editor.shutdown()
     first.close()
     _pump(qapp)
-    assert _settings(settings_path).value("window/state") is not None
+    assert _settings(settings_path).value("window/splitter") is not None
 
     second = MainWindow(_settings(settings_path))
     second.show()
     _pump(qapp, 8)
     try:
-        assert second.props_dock.width() == pytest.approx(width, abs=30)
+        assert second.left_pane.width() == pytest.approx(width, abs=30)
+        assert not second.task_pane.expanded and second.task_pane.width() == second.task_pane.collapsed_width()
     finally:
         second.sketch_editor.shutdown()
         second.close()
@@ -114,14 +109,14 @@ def test_dock_layout_is_remembered_between_runs(qapp, monkeypatch, settings_path
 def test_a_damaged_layout_setting_does_not_stop_the_window(qapp, monkeypatch, settings_path):
     monkeypatch.setattr(file_ui, "_ask_save", lambda parent, name: file_ui.DISCARD)
     settings = _settings(settings_path)
-    settings.setValue("window/state", "not a layout")
+    settings.setValue("window/splitter", "not a layout")
     settings.setValue("window/geometry", "nor this")
     settings.sync()
     win = MainWindow(_settings(settings_path))
     win.show()
     _pump(qapp, 4)
     try:
-        assert win.tree_dock.isVisible() and win.props_dock.isVisible()
+        assert win.left_pane.isVisible() and win.viewport.isVisible()
     finally:
         win.sketch_editor.shutdown()
         win.close()
@@ -148,49 +143,60 @@ def test_reference_box_shows_a_long_text_wrapped_with_a_tooltip(window, qapp):
 # -- command manager drop-downs -----------------------------------------------------------------------
 
 
-def test_feature_tab_groups_boss_and_cut_and_the_patterns(window):
+def test_feature_tab_follows_the_solidworks_order_with_drop_downs(window):
     manager = window.command_manager
-    for first, second in (
-        (window.extrude_boss_action, window.extrude_cut_action),
-        (window.revolve_boss_action, window.revolve_cut_action),
-        (window.sweep_boss_action, window.sweep_cut_action),
-        (window.loft_boss_action, window.loft_cut_action),
-        (window.fillet_action, window.chamfer_action),
-    ):
-        group = manager.group_of(first)
-        assert group is not None and group.actions == (first, second)
-        assert manager.button_for(second) is manager.button_for(first)
+    fillet = manager.group_of(window.fillet_action)
+    assert fillet is not None and fillet.actions == (window.fillet_action, window.chamfer_action)
+    assert manager.button_for(window.chamfer_action) is manager.button_for(window.fillet_action)
     pattern = manager.group_of(window.linear_pattern_action)
     assert pattern.actions == (window.linear_pattern_action, window.circular_pattern_action, window.mirror_action)
-    # a command that is alone has a plain button
-    assert manager.group_of(window.hole_action) is None
-    assert manager.button_for(window.hole_action).defaultAction() is window.hole_action
+    # 參考幾何 is a button of its own with a drop-down of 基準面 and 基準軸
+    reference = manager.button_for(window.ref_plane_action)
+    assert reference.text() == "參考幾何" and reference.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup
+    assert manager.button_for(window.ref_axis_action) is reference
+    assert [a.text() for a in reference.menu().actions()] == ["基準面", "基準軸"]
+    # boss and cut commands each have their own button (large or stacked small ones)
+    for action in (
+        window.extrude_boss_action, window.revolve_boss_action, window.sweep_boss_action, window.loft_boss_action,
+        window.extrude_cut_action, window.hole_action, window.revolve_cut_action, window.sweep_cut_action,
+        window.loft_cut_action, window.draft_action, window.shell_action,
+    ):
+        assert manager.group_of(action) is None
+        assert manager.button_for(action).defaultAction() is action
     texts = [a.text() for a in manager.actions_in("特徵")]
-    assert len(texts) == len(set(texts)) and "伸長除料" in texts and "鏡射…" in texts
+    assert len(texts) == len(set(texts))
+    expected = [
+        "伸長填料/基材", "旋轉填料/基材", "掃出填料/基材", "疊層拉伸填料/基材", "伸長除料", "異型孔精靈",
+        "旋轉除料", "掃出除料", "疊層拉伸除料", "圓角", "倒角", "直線複製排列", "環狀複製排列", "鏡射", "拔模", "薄殼",
+        "基準面", "基準軸",
+    ]
+    assert texts == expected
 
 
 def test_group_button_has_a_menu_and_remembers_the_last_choice(window, qapp):
     manager = window.command_manager
-    button = manager.button_for(window.extrude_boss_action)
+    button = manager.button_for(window.fillet_action)
     assert button.popupMode() == QToolButton.ToolButtonPopupMode.MenuButtonPopup
-    assert button.defaultAction() is window.extrude_boss_action
+    assert button.defaultAction() is window.fillet_action
     menu = button.menu()
-    assert [a for a in menu.actions()] == [window.extrude_boss_action, window.extrude_cut_action]
-    menu.triggered.emit(window.extrude_cut_action)
-    assert button.defaultAction() is window.extrude_cut_action
+    assert [a for a in menu.actions()] == [window.fillet_action, window.chamfer_action]
+    menu.triggered.emit(window.chamfer_action)
+    assert button.defaultAction() is window.chamfer_action
     assert button.toolTip()  # the member's tooltip, not empty
 
 
-def test_sketch_tab_has_drop_downs_for_the_tool_families(window, mouse):
+def test_sketch_tab_has_the_solidworks_buttons_and_drop_downs(window, mouse):
     _start(window)
     editor = window.sketch_editor
     manager = window.command_manager
     families = (
         ("line", "centerline"),
         ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
+        ("circle", "circle_3pt"),
         ("arc", "arc_3pt", "arc_tangent"),
         ("trim", "extend"),
         ("fillet_sketch", "chamfer_sketch"),
+        ("pattern_linear_sketch", "pattern_circular_sketch"),
         ("move_entities", "copy_entities", "rotate_entities", "scale_entities"),
     )
     for names in families:
@@ -200,20 +206,26 @@ def test_sketch_tab_has_drop_downs_for_the_tool_families(window, mouse):
         assert manager.button_for(editor.tool_actions[names[-1]]) is manager.button_for(editor.tool_actions[names[0]])
     in_tab = manager.actions_in("草圖")
     for name, action in editor.tool_actions.items():
-        assert action in in_tab, name
-    for single in ("slot", "polygon", "point", "offset", "mirror_sketch", "convert_entities"):
+        if name != "select":  # 選取 is Esc or the right-click menu, as in SolidWorks
+            assert action in in_tab, name
+    for single in ("dimension", "slot", "polygon", "point", "offset", "mirror_sketch", "convert_entities"):
         assert manager.group_of(editor.tool_actions[single]) is None
-    # grid and snap share a drop-down, relations has its own button
+    # SolidWorks' order: 草圖, 智慧型尺寸, 直線, 矩形, 直槽口, 圓, 弧, 多邊形, 草圖圓角, 點 | 修剪圖元, 轉換圖元, ...
+    texts = [a.text() for a in in_tab]
+    assert texts[:3] == ["結束草圖", "智慧型尺寸", "直線"]
+    assert texts.index("矩形") < texts.index("直槽口") < texts.index("圓") < texts.index("圓弧") < texts.index("多邊形")
+    assert texts.index("點") < texts.index("修剪圖元") < texts.index("轉換圖元") < texts.index("移動圖元")
+    # grid and snap share a drop-down, 顯示/刪除限制條件 has 加入限制條件 beside it
     assert manager.group_of(editor.grid_action).actions == (editor.grid_action, editor.grid_snap_action)
-    assert manager.button_for(editor.relations_action).defaultAction() is editor.relations_action
+    assert manager.group_of(editor.relations_action).actions == (editor.relations_action, editor.add_constraint_action)
 
 
-def test_every_group_button_shows_name_and_description(window):
+def test_every_button_shows_name_and_description(window):
     manager = window.command_manager
-    for tab in ("特徵",):
+    for tab in manager.tab_names():
         for button in manager.buttons(tab):
-            tip = button.defaultAction().toolTip()
-            assert tip and not button.defaultAction().icon().isNull()
+            tip = button.toolTip()
+            assert tip and "\n" in tip and not button.icon().isNull()
 
 
 # -- the tool panel -------------------------------------------------------------------------------------
@@ -521,22 +533,29 @@ def _volume(window) -> float:
     return measure_volume(window.controller.part.shape).value
 
 
-def test_a_wide_command_page_scrolls_instead_of_widening_the_window(window, qapp):
-    from PySide6.QtGui import QWheelEvent
+def test_a_narrow_window_drops_the_text_and_shrinks_icons_instead_of_scrolling(window, qapp):
+    from PySide6.QtWidgets import QScrollArea
 
-    window.resize(1000, 700)
+    manager = window.command_manager
+    assert not manager.findChildren(QScrollArea)  # never a horizontal scroll bar
+    window.resize(1920, 900)
     _pump(qapp, 6)
-    assert window.width() == 1000
-    _start(window)
-    _pump(qapp, 4)
-    assert window.width() == 1000
-    page = window.command_manager.tabs.currentWidget()
-    bar = page.horizontalScrollBar()
-    assert bar.maximum() > 0 and bar.value() == 0
-    local = QPointF(20, 20)
-    event = QWheelEvent(
-        local, page.viewport().mapToGlobal(local.toPoint()), QPoint(0, 0), QPoint(0, -120),
-        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
-    )
-    QApplication.sendEvent(page.viewport(), event)  # what a wheel over the page delivers
-    assert bar.value() > 0
+    assert all(manager.mode_of(tab) == (True, 32) for tab in manager.tab_names())  # text under big icons
+    for width in (1280, 1000, 800):
+        window.resize(width, 700)
+        _pump(qapp, 6)
+        assert window.width() == width
+        for tab in manager.tab_names():
+            manager.set_current_tab(tab)
+            _pump(qapp, 2)
+            buttons = manager.buttons(tab)
+            assert buttons
+            right = max(b.mapTo(manager, b.rect().bottomRight()).x() for b in buttons if b.isVisible())
+            assert right <= manager.width(), (width, tab, right)
+    window.resize(1280, 800)
+    _pump(qapp, 6)
+    text, size = manager.mode_of("草圖")
+    assert size >= 26 or not text  # all 草圖 buttons fit at 1280: the text went first
+    window.resize(800, 700)
+    _pump(qapp, 6)
+    assert manager.mode_of("草圖")[1] < 32  # then the icons get smaller

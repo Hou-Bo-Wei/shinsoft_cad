@@ -67,7 +67,7 @@ class ViewportSync:
 
     def _wire_entries(self) -> list[tuple[str, dict, bool]]:
         part = self.controller.part
-        if part is None:
+        if part is None or self.controller.document.is_hidden("sketches"):
             return []
         consumed = {f.params.get("sketch") for f in part.features if f.type == "extrude" and not f.suppressed}
         for f in part.features:
@@ -135,6 +135,8 @@ class ViewportSync:
             scene.datum.set_plane_visible(name, not document.is_hidden(name))
         scene.datum.set_visible("origin", not document.is_hidden("origin"))
         scene.datum.set_visible("axes", not document.is_hidden("axes"))
+        if render:  # update() has just redrawn the wires itself
+            self.refresh_wires()  # 隱藏/顯示項目 → 檢視草圖
         planes: list[RefPlaneItem] = []
         axes: list[RefAxisItem] = []
         part = controller.part

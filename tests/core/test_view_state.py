@@ -115,3 +115,15 @@ def test_every_standard_item_can_be_hidden(item):
     session, _, _ = _session_with_plane()
     assert session.execute("datum_visibility_set", {"item": item, "visible": False}).ok
     assert session.document.is_hidden(item)
+
+
+def test_sketches_item_hides_every_sketch_and_survives_save_and_open(tmp_path):
+    session, _, _ = _session_with_plane()
+    document = session.document
+    assert not document.is_hidden("sketches")
+    assert session.execute("datum_visibility_set", {"item": "sketches", "visible": False}).ok
+    assert document.is_hidden("sketches")
+    save_document(document, tmp_path / "s.shcad")
+    assert load_document(tmp_path / "s.shcad").is_hidden("sketches")
+    assert session.execute("datum_visibility_set", {"item": "sketches", "visible": True}).ok
+    assert not document.is_hidden("sketches")

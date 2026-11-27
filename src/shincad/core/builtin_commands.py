@@ -270,10 +270,10 @@ def _cmd_rollback_set(document: "Document", params: dict) -> dict:
 
 
 #: Fixed items of the datum display; reference planes/axes are addressed by feature id.
-DATUM_ITEMS = ("origin", "top", "front", "right", "axes", "reference")
+DATUM_ITEMS = ("origin", "top", "front", "right", "axes", "reference", "sketches")
 _DATUM_ITEM_TEXT = (
     "origin＝原點；top／front／right＝上視／前視／右視基準面；axes＝座標軸標記；"
-    "reference＝所有參考幾何（基準面與基準軸）；或單一基準面／基準軸特徵的 id"
+    "reference＝所有參考幾何（基準面與基準軸）；sketches＝特徵樹中所有草圖的線條；或單一基準面／基準軸特徵的 id"
 )
 
 

@@ -132,21 +132,26 @@ def test_rename_via_dialog(setup, monkeypatch):
     assert controller.part.find(extrude_id).name == "我的拉伸"
 
 
-def test_edit_action_and_double_click_request_editing(setup):
+def test_edit_actions_request_editing_and_double_click_shows_the_dimensions(setup):
     controller, tree, sketch_id, extrude_id = setup
-    requested, sketch_requested = [], []
+    requested, sketch_requested, dimensions = [], [], []
     tree.edit_requested.connect(requested.append)
     tree.edit_sketch_requested.connect(sketch_requested.append)
-    _menu_actions(tree, extrude_id)["編輯"].trigger()
+    tree.dimensions_requested.connect(dimensions.append)
+    _menu_actions(tree, extrude_id)["編輯特徵"].trigger()
+    assert requested == [extrude_id]
+    # SolidWorks: double-click shows the dimensions of a feature or sketch, it does not open the editor
     tree.itemDoubleClicked.emit(tree.item_for_feature(extrude_id), 0)
     tree.itemDoubleClicked.emit(tree.topLevelItem(0).child(0), 0)  # datum: ignored
-    assert requested == [extrude_id, extrude_id]
-    assert sketch_requested == []
-    # a sketch opens the sketch editor instead (double-click and the 編輯草圖 menu entry)
     tree.itemDoubleClicked.emit(tree.item_for_feature(sketch_id), 0)
+    assert dimensions == [extrude_id, sketch_id]
+    assert requested == [extrude_id] and sketch_requested == []
+    # a sketch is edited with 編輯草圖 (right-click), a feature with 編輯特徵
     _menu_actions(tree, sketch_id)["編輯草圖"].trigger()
-    assert sketch_requested == [sketch_id, sketch_id]
-    assert "編輯草圖" not in _menu_actions(tree, extrude_id)
+    assert sketch_requested == [sketch_id]
+    assert "編輯草圖" not in _menu_actions(tree, extrude_id) and "編輯特徵" not in _menu_actions(tree, sketch_id)
+    assert not _menu_actions(tree, sketch_id)["編輯草圖"].icon().isNull()
+    assert not _menu_actions(tree, extrude_id)["編輯特徵"].icon().isNull()
 
 
 def test_extrude_type_label_follows_the_mode(setup):
