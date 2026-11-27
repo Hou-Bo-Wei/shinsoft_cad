@@ -26,6 +26,7 @@ class ViewportSync:
         self.controller = controller
         self.viewport = viewport
         self._had_shape = False
+        self._fit_next = False
         self.wires = SketchWireDisplay(viewport.scene.renderer)
         self._selected_sketch: str | None = None
         self._hidden_sketch: str | None = None
@@ -89,17 +90,21 @@ class ViewportSync:
 
     def _reset(self) -> None:
         self._had_shape = False
+        self._fit_next = True
 
     def update(self) -> None:
         part = self.controller.part
         shape = part.shape if part is not None else None
         try:
-            self.viewport.set_shape(shape, fit=shape is not None and not self._had_shape)
+            # first shape after an empty view fits; losing the last shape goes back to the default view
+            fit = self._fit_next or (shape is not None) != self._had_shape
+            self.viewport.set_shape(shape, fit=fit)
         except Exception:  # noqa: BLE001  (a display failure must not break editing)
             _logger.exception("could not display the part shape")
             self.viewport.set_shape(None, fit=False)
             shape = None
         self._had_shape = shape is not None
+        self._fit_next = False
         self.refresh_wires()
         self.apply_view(render=False)
         self.viewport.render()

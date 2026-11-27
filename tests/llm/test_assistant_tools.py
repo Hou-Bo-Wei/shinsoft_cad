@@ -79,7 +79,9 @@ def test_schemas_describe_units_planes_and_sketch_and_extrude_formats() -> None:
     for needle in ("mm", "top", "front", "right", "法向 +Z", "through_all_both", "construction", "counters"):
         assert needle in text, needle
     extrude = _tool(toolset, "feature_add__extrude")["function"]["parameters"]["properties"]["params"]
-    assert extrude["properties"]["end"]["enum"] == ["blind", "symmetric", "two_sided", "through_all", "through_all_both"]
+    assert extrude["properties"]["end"]["enum"] == [
+        "blind", "symmetric", "two_sided", "through_all", "through_all_both", "up_to",
+    ]
     assert extrude["properties"]["mode"]["enum"] == ["add", "cut"]
     for key in ("depth", "depth2", "sketch", "end", "mode", "reverse"):
         assert extrude["properties"][key]["description"]
@@ -93,7 +95,12 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
     # Only features that resolve face/edge references (reference geometry and
     # sketches on faces) may mention selectors; no other tool pretends to.
     toolset = build_toolset()
-    consumers = {"feature_add__ref_plane", "feature_add__ref_axis", "feature_add__sketch", "feature_edit"}
+    consumers = {
+        "feature_add__ref_plane", "feature_add__ref_axis", "feature_add__sketch", "feature_edit",
+        # dress-up features and revolve/extrude end conditions resolve face and edge references too
+        "feature_add__fillet", "feature_add__chamfer", "feature_add__hole", "feature_add__shell",
+        "feature_add__draft", "feature_add__revolve", "feature_add__extrude",
+    }
     for tool in toolset.tools:
         name = tool["function"]["name"]
         text = json.dumps(tool, ensure_ascii=False).lower()

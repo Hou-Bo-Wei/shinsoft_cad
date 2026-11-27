@@ -68,6 +68,8 @@ class Scene:
         self.reference = ReferenceDisplay(self.renderer)
         self._dimmed = False
         self._dim_opacity = 0.22
+        self._preview_actors: list = []
+        self._preview_dimmed = False
 
     def model_bounds(self) -> tuple[float, float, float, float, float, float] | None:
         """Bounds of the currently shown model actors (None when empty)."""
@@ -169,6 +171,44 @@ class Scene:
         self._actors.clear()
         self.update_datum_size()
 
+    def set_preview(self, shape) -> None:  # type: ignore[no-untyped-def]
+        """Show ``shape`` (the result of a feature being edited) as a translucent overlay.
+
+        The model itself is faded while a preview is shown; ``None`` removes it again.
+        """
+        for actor in self._preview_actors:
+            self.renderer.RemoveActor(actor)
+        self._preview_actors.clear()
+        if shape is None:
+            if self._preview_dimmed:
+                self._preview_dimmed = False
+                self.set_dimmed(False)
+            return
+        vertices, triangles = tessellate(shape, 0.1, 0.1)
+        normals = vtk.vtkPolyDataNormals()
+        normals.SetInputData(to_polydata(vertices, triangles))
+        normals.SetFeatureAngle(30.0)
+        normals.SplittingOn()
+        normals.ConsistencyOn()
+        normals.AutoOrientNormalsOn()
+        normals.Update()
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(normals.GetOutputPort())
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(0.35, 0.78, 0.50)
+        actor.GetProperty().SetOpacity(0.7)
+        actor.SetPickable(False)
+        self.renderer.AddActor(actor)
+        self._preview_actors.append(actor)
+        if not self._dimmed:
+            self._preview_dimmed = True
+            self.set_dimmed(True, 0.2)
+
+    def has_preview(self) -> bool:
+        return bool(self._preview_actors)
+
     def set_dimmed(self, dimmed: bool, opacity: float = 0.22) -> None:
         """Fade the model (sketch mode keeps it visible but out of the way)."""
         self._dimmed = dimmed
@@ -207,7 +247,11 @@ class Scene:
         """
         bounds = self.model_bounds()
         if bounds is None:
-            return
+            # An empty document frames the default datum extent; without this
+            # the camera stays at VTK's initial 1 mm distance and the origin
+            # marker fills the whole window.
+            half = self.datum.half_extent
+            bounds = (-half, half, -half, half, -half, half)
         camera = self.renderer.GetActiveCamera()
         pos, _, view_dir, right, up, aspect, tan_half = _camera_frame(camera, self.renderer)
         center = tuple(

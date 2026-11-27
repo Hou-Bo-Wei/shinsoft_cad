@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 import shincad
 from shincad.gui.actions import make_action
+from shincad.core.solid_features import HOLE_SIZES
 from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
 from shincad.gui.command_manager import CommandManager
 from shincad.gui.confirmation_corner import ConfirmationCorner
@@ -36,6 +37,12 @@ from shincad.gui.viewport import ViewportWidget
 from shincad.gui.viewport_sync import ViewportSync
 
 DEFAULT_EXTRUDE_DEPTH = 10
+DEFAULT_FILLET_RADIUS = 2
+DEFAULT_CHAMFER_DISTANCE = 2
+DEFAULT_SHELL_THICKNESS = 2
+DEFAULT_DRAFT_ANGLE = 3
+DEFAULT_HOLE_DEPTH = 10
+DEFAULT_HOLE_SIZE = "M6"
 DEFAULT_REFERENCE_OFFSET = 10
 DEFAULT_REFERENCE_ANGLE = 45
 
@@ -158,6 +165,29 @@ class MainWindow(QMainWindow):
         self.extrude_cut_action = self._add_enabled(
             insert_menu, "伸長除料", lambda: self.insert_extrude("cut"), "extrude_cut", "用選取的草圖在實體上切出凹槽"
         )
+        self.revolve_boss_action = self._add_enabled(
+            insert_menu, "旋轉填料", lambda: self.insert_revolve("add"), "revolve_boss", "把選取的草圖繞中心線旋轉成實體"
+        )
+        self.revolve_cut_action = self._add_enabled(
+            insert_menu, "旋轉除料", lambda: self.insert_revolve("cut"), "revolve_cut", "用選取的草圖繞中心線旋轉切除"
+        )
+        insert_menu.addSeparator()
+        self.fillet_action = self._add_enabled(
+            insert_menu, "圓角…", self.insert_fillet, "fillet", "對選取的邊或面做固定半徑圓角"
+        )
+        self.chamfer_action = self._add_enabled(
+            insert_menu, "倒角…", self.insert_chamfer, "chamfer", "對選取的邊或面倒角"
+        )
+        self.hole_action = self._add_enabled(
+            insert_menu, "孔…", self.insert_hole, "hole", "在平面上打直孔、柱孔或錐孔"
+        )
+        self.shell_action = self._add_enabled(
+            insert_menu, "薄殼…", self.insert_shell, "shell", "移除選取的面並把實體挖空成薄殼"
+        )
+        self.draft_action = self._add_enabled(
+            insert_menu, "拔模…", self.insert_draft, "draft", "把選取的面相對中立面傾斜一個角度"
+        )
+        insert_menu.addSeparator()
         reference_menu = insert_menu.addMenu("參考幾何")
         self.ref_plane_action = self._add_enabled(
             reference_menu, "基準面…", self.insert_reference_plane, "ref_plane", "建立偏移或旋轉角度的基準面"
@@ -190,7 +220,12 @@ class MainWindow(QMainWindow):
         manager = self.command_manager
         manager.add_tab(
             "特徵",
-            [self.sketch_action, None, self.extrude_boss_action, self.extrude_cut_action, None, self.undo_action, self.redo_action],
+            [
+                self.sketch_action, None,
+                self.extrude_boss_action, self.extrude_cut_action, self.revolve_boss_action, self.revolve_cut_action, None,
+                self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action, None,
+                self.undo_action, self.redo_action,
+            ],
         )
         manager.add_tab("草圖", [self.sketch_action, None, *self.sketch_editor.command_items])
         manager.add_tab("參考幾何", [self.ref_plane_action, self.ref_axis_action])
@@ -237,6 +272,8 @@ class MainWindow(QMainWindow):
         self.confirmation_corner.confirmed.connect(self._corner_confirmed)
         self.confirmation_corner.cancelled.connect(self._corner_cancelled)
         self.property_panel.mode_changed.connect(self._update_confirmation_corner)
+        self.property_panel.placement_changed.connect(self._set_point_placement)
+        self.property_panel.preview_changed.connect(self.viewport.set_preview)
         self.sketch_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
         self.controller.view_changed.connect(self._sync_visibility_actions)
         self._sync_visibility_actions()
@@ -298,7 +335,7 @@ class MainWindow(QMainWindow):
                 self.new_action, self.open_action, self.save_action, self.save_as_action,
                 self.export_action, self.undo_action, self.redo_action, self.delete_action,
                 self.extrude_boss_action, self.extrude_cut_action, self.sketch_action,
-                self.ref_plane_action, self.ref_axis_action,
+                self.ref_plane_action, self.ref_axis_action, *self._sketch_dependent_actions(), *self._solid_actions(),
             ):
                 action.setEnabled(False)
             self.tree_dock.setEnabled(False)
@@ -319,8 +356,20 @@ class MainWindow(QMainWindow):
         sketch_selected = selected is not None and selected.type == "sketch"
         self.extrude_boss_action.setEnabled(sketch_selected)
         self.extrude_cut_action.setEnabled(sketch_selected)
+        for action in self._sketch_dependent_actions():
+            action.setEnabled(sketch_selected)
+        has_solid = controller.part is not None and controller.part.shape is not None
+        for action in self._solid_actions():
+            action.setEnabled(has_solid)
         self.delete_action.setEnabled(selected is not None)
         self.export_action.setEnabled(controller.part is not None)
+
+    def _sketch_dependent_actions(self) -> tuple[QAction, ...]:
+        return (self.revolve_boss_action, self.revolve_cut_action)
+
+    def _solid_actions(self) -> tuple[QAction, ...]:
+        """Features that work on the solid built so far."""
+        return (self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action)
 
     def _show_rebuild_errors(self) -> None:
         errors = self.controller.rebuild_errors()
@@ -355,6 +404,41 @@ class MainWindow(QMainWindow):
             self.props_tabs.setCurrentWidget(self.property_panel)
             self.props_dock.raise_()
         return opened
+
+    def insert_revolve(self, mode: str) -> bool:
+        """Open the new-feature form for a revolve of the selected sketch."""
+        selected = self.feature_tree.selected_feature()
+        if selected is None or selected.type != "sketch":
+            return False
+        return self._open_new_feature("revolve", {"sketch": selected.id, "mode": mode, "angle": 360})
+
+    def insert_fillet(self) -> bool:
+        return self._open_new_feature("fillet", {"radius": DEFAULT_FILLET_RADIUS})
+
+    def insert_chamfer(self) -> bool:
+        return self._open_new_feature("chamfer", {"distance": DEFAULT_CHAMFER_DISTANCE})
+
+    def insert_hole(self) -> bool:
+        return self._open_new_feature(
+            "hole",
+            {
+                "hole_type": "simple",
+                "size": DEFAULT_HOLE_SIZE,
+                "diameter": HOLE_SIZES[DEFAULT_HOLE_SIZE].clearance,
+                "end": "blind",
+                "depth": DEFAULT_HOLE_DEPTH,
+            },
+        )
+
+    def insert_shell(self) -> bool:
+        return self._open_new_feature("shell", {"thickness": DEFAULT_SHELL_THICKNESS})
+
+    def insert_draft(self) -> bool:
+        return self._open_new_feature("draft", {"angle": DEFAULT_DRAFT_ANGLE})
+
+    def _set_point_placement(self, on: bool) -> None:
+        """Hole form: clicks on a face add hole positions instead of selecting."""
+        self.picker.point_placer = self.property_panel.place_hole_point if on else None
 
     def insert_reference_plane(self) -> bool:
         """插入 → 參考幾何 → 基準面: the form takes the current selection as its base."""

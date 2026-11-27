@@ -252,6 +252,19 @@ class PickScene:
         point = origin + direction * t[i]
         return int(self._tri_face[i]), float((point - view.position) @ view.direction)
 
+    def face_point(self, view: View, x: float, y: float) -> tuple[int, tuple[float, float, float]] | None:
+        """(face index, world point) of the nearest face under display pixel (x, y)."""
+        if not len(self._tri):
+            return None
+        origin, direction = view.ray(x, y)
+        v0 = self._tri[:, 0]
+        t = _ray_triangles(origin, direction, v0, self._tri[:, 1] - v0, self._tri[:, 2] - v0)
+        i = int(np.argmin(t))
+        if not np.isfinite(t[i]):
+            return None
+        point = origin + direction * t[i]
+        return int(self._tri_face[i]), (float(point[0]), float(point[1]), float(point[2]))
+
     def pick(self, view: View, x: float, y: float) -> Pick | None:
         """The item under display pixel (x, y); ``None`` over empty space."""
         cursor = np.array([x, y], dtype=float)

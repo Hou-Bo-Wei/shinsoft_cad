@@ -50,6 +50,8 @@ class ViewportWidget(QWidget):
         self._axes_marker.SetZoom(1.6)
         # Otherwise typing 'i' in the viewport switches the triad off.
         self._axes_marker.KeyPressActivationOff()
+        # an empty document shows the default datum extent, not VTK's 1 mm default camera
+        self.scene.reset_camera_iso()
 
     @property
     def input_widget(self) -> QWidget:
@@ -89,9 +91,14 @@ class ViewportWidget(QWidget):
         self.scene.clear()
         if shape is not None:
             self.scene.show_shape(shape)
-            if fit:
-                self.scene.reset_camera_iso()
-                self._style.user_manipulated = False
+        if fit:
+            self.scene.reset_camera_iso()
+            self._style.user_manipulated = False
+        self.render()
+
+    def set_preview(self, shape) -> None:  # type: ignore[no-untyped-def]
+        """Translucent preview of a feature result (None removes it)."""
+        self.scene.set_preview(shape)
         self.render()
 
     def clear(self) -> None:

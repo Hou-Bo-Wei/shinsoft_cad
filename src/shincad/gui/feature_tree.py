@@ -49,9 +49,21 @@ _DATUM_ICONS = {
 
 def feature_icon_name(type_name: str, params: dict | None = None) -> str:
     """Icon name of a feature type ('' for types without an icon)."""
+    cut = (params or {}).get("mode") == "cut"
     if type_name == "extrude":
-        return "extrude_cut" if (params or {}).get("mode") == "cut" else "extrude_boss"
-    return {"sketch": "sketch", "ref_plane": "ref_plane", "ref_axis": "ref_axis"}.get(type_name, "")
+        return "extrude_cut" if cut else "extrude_boss"
+    if type_name == "revolve":
+        return "revolve_cut" if cut else "revolve_boss"
+    return {
+        "sketch": "sketch",
+        "ref_plane": "ref_plane",
+        "ref_axis": "ref_axis",
+        "fillet": "fillet",
+        "chamfer": "chamfer",
+        "hole": "hole",
+        "shell": "shell",
+        "draft": "draft",
+    }.get(type_name, "")
 
 
 def blank_icon() -> QIcon:
@@ -77,12 +89,15 @@ def _ask_name(parent: QWidget, current: str) -> str | None:
 #: SolidWorks (Traditional Chinese) terms for the two kinds of extrude. The engine's
 #: own feature type label is the generic 拉伸; the GUI shows the mode-specific term.
 EXTRUDE_LABELS = {"add": "伸長填料", "cut": "伸長除料"}
+REVOLVE_LABELS = {"add": "旋轉填料", "cut": "旋轉除料"}
 
 
 def type_label(type_name: str, params: dict | None = None) -> str:
     """Display label of a feature type (extrudes depend on their ``mode``)."""
     if type_name == "extrude":
         return EXTRUDE_LABELS.get((params or {}).get("mode", "add"), EXTRUDE_LABELS["add"])
+    if type_name == "revolve":
+        return REVOLVE_LABELS.get((params or {}).get("mode", "add"), REVOLVE_LABELS["add"])
     try:
         return get_feature_type(type_name).label
     except KeyError:

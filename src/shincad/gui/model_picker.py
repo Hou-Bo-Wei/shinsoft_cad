@@ -32,6 +32,9 @@ class ModelPicker(QObject):
         self.sync = sync
         self.scene = PickScene()
         self.enabled = True
+        #: While set, a left click on a face calls ``point_placer(face_index, world_point)``
+        #: instead of changing the selection (hole placement).
+        self.point_placer = None
         self._hover: Pick | None = None  # what is drawn as hovered
         self._hover_target: Pick | None = None  # what is under the cursor
         renderer = viewport.scene.renderer
@@ -127,12 +130,29 @@ class ModelPicker(QObject):
     def _on_click(self, x: float, y_top: float) -> None:
         if not self.enabled:
             return
+        if self.point_placer is not None:
+            self.place_point_at(x, y_top)
+            return
         try:
             pick = self.pick_at(x, y_top)
         except Exception:  # noqa: BLE001
             _logger.exception("picking failed")
             return
         self.click(pick, ctrl=self._style.control_down())
+
+    def place_point_at(self, x: float, y_top: float) -> bool:
+        """Hand the face point under pixel (x, y) to ``point_placer``; False when there is none."""
+        if self.point_placer is None:
+            return False
+        view = View(self.viewport.scene.renderer)
+        try:
+            hit = self.scene.face_point(view, x, view.height - 1 - y_top)
+        except Exception:  # noqa: BLE001
+            _logger.exception("point placement failed")
+            return False
+        if hit is None:
+            return False
+        return bool(self.point_placer(*hit))
 
     def click(self, pick: Pick | None, *, ctrl: bool = False) -> None:
         """Apply a click on ``pick`` (None = empty space) to the selection."""

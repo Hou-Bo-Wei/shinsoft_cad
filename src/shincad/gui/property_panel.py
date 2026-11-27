@@ -7,8 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, QSize, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, QTimer, Signal
 from PySide6.QtWidgets import (
+    QPlainTextEdit,
     QSizePolicy,
     QCheckBox,
     QComboBox,
@@ -24,10 +25,12 @@ from PySide6.QtWidgets import (
 
 from shincad.core.features import get_feature_type
 from shincad.core.reference_features import describe_reference
+from shincad.core.solid_features import HOLE_SIZES
+from shincad.kernel import references as kernel_refs
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import feature_icon_name, type_label
 from shincad.gui.icons import icon
-from shincad.gui.selection import SelectionModel, reference_from_pick
+from shincad.gui.selection import Pick, SelectionModel, reference_from_pick
 
 _UNSET = object()
 
@@ -58,6 +61,41 @@ KEY_LABELS = {
     "planes": "平面（兩個）",
     "axis": "旋轉軸",
     "angle": "角度 (°)",
+    "edges": "邊",
+    "faces": "面",
+    "tangent_propagation": "沿相切邊延伸",
+    "distance": "距離 (mm)",
+    "distance2": "距離 2 (mm)",
+    "hole_type": "孔類型",
+    "size": "規格",
+    "diameter": "孔徑 (mm)",
+    "cbore_diameter": "柱孔直徑 (mm)",
+    "cbore_depth": "柱孔深度 (mm)",
+    "csk_diameter": "錐孔直徑 (mm)",
+    "csk_angle": "錐孔夾角 (°)",
+    "thickness": "厚度 (mm)",
+    "outward": "向外加厚",
+    "neutral": "中立面",
+    "direction": "旋轉方向",
+    "angle2": "反向角度 (°)",
+    "up_to": "終止面",
+    "direction_ref": "方向參照",
+    "thin": "薄件特徵",
+    "thin_thickness": "壁厚 (mm)",
+    "thin_side": "壁的位置",
+}
+#: Labels that differ from ``KEY_LABELS`` for one feature type.
+LABEL_OVERRIDES = {
+    ("cylinder", "axis"): "軸向",
+    ("revolve", "axis"): "旋轉軸",
+    ("revolve", "angle"): "旋轉角度 (°)",
+    ("fillet", "radius"): "圓角半徑 (mm)",
+    ("hole", "face"): "孔所在的平面",
+    ("hole", "points"): "孔位置 (u, v)",
+    ("hole", "depth"): "孔深 (mm)",
+    ("chamfer", "angle"): "角度 (°)",
+    ("chamfer", "flip"): "改量另一面",
+    ("draft", "angle"): "拔模角度 (°)",
 }
 VALUE_LABELS = {
     "mode": {
@@ -76,20 +114,45 @@ VALUE_LABELS = {
         "two_sided": "兩側不同深度",
         "through_all": "完全貫穿",
         "through_all_both": "完全貫穿（兩側）",
+        "up_to": "成形至某一面",
     },
+    "direction": {"one_way": "單向", "mid_plane": "中間平面（對稱）", "two_way": "兩個方向"},
+    "hole_type": {"simple": "直孔", "counterbore": "柱孔", "countersink": "錐孔"},
+    "thin_side": {"inside": "向內", "outside": "向外", "mid": "中間"},
 }
-# Depth fields that only matter for some "end" choices (extrude).
-END_DEPTH_FIELDS = {
-    "blind": {"depth"},
-    "symmetric": {"depth"},
-    "two_sided": {"depth", "depth2"},
+VALUE_LABELS["mode"].update({"distance": "距離–距離", "angle_distance": "角度–距離"})
+# Fields that only matter for some value of another field: type -> [(controlling key,
+# {value: keys shown for it})]. A key listed for any value of the controlling field is
+# hidden unless the current value lists it.
+CONDITIONAL_FIELDS: dict[str, list[tuple[str, dict[Any, set[str]]]]] = {
+    "extrude": [
+        ("end", {
+            "blind": {"depth"}, "symmetric": {"depth"}, "two_sided": {"depth", "depth2"},
+            "through_all": set(), "through_all_both": set(), "up_to": {"up_to"},
+        }),
+        ("thin", {True: {"thin_thickness", "thin_side"}, False: set()}),
+    ],
+    "revolve": [
+        ("direction", {"one_way": set(), "mid_plane": set(), "two_way": {"angle2"}}),
+        ("thin", {True: {"thin_thickness", "thin_side"}, False: set()}),
+    ],
+    "chamfer": [("mode", {"distance": {"distance2"}, "angle_distance": {"angle"}})],
+    "hole": [
+        ("hole_type", {
+            "simple": set(),
+            "counterbore": {"cbore_diameter", "cbore_depth"},
+            "countersink": {"csk_diameter", "csk_angle"},
+        }),
+        ("end", {"blind": {"depth"}, "through_all": set()}),
+    ],
 }
-DEPTH_KEYS = ("depth", "depth2")
 # Fields that only matter for some "mode" choices of a feature type.
 MODE_FIELDS = {
     "ref_axis": {"edge": {"edge"}, "points": {"points"}, "surface": {"face"}, "planes": {"planes"}},
     "ref_plane": {"offset": {"offset"}, "angle": {"axis", "angle"}},
 }
+#: Feature types whose form opens with its first selection box ready to take picks.
+AUTO_ACTIVATE_TYPES = ("fillet", "chamfer", "hole", "shell", "draft", "revolve")
 
 
 @dataclass(frozen=True)
@@ -99,6 +162,7 @@ class RefSpec:
     accepts: tuple[str, ...]
     count: int = 1  # 1: the value is one reference dict; more: a list of exactly ``count``
     hint: str = "在 3D 視圖或特徵樹選取"
+    multi: bool = False  # a list of any length (picks accumulate while the box is active)
 
 
 _PLANE_KINDS = ("datum", "face", "plane_feature")
@@ -110,7 +174,32 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("ref_axis", "points"): RefSpec(("vertex",), count=2, hint="依序選取兩個頂點"),
     ("ref_axis", "face"): RefSpec(("face",), hint="選取圓柱面或圓錐面"),
     ("ref_axis", "planes"): RefSpec(_PLANE_KINDS, count=2, hint="選取兩個平面"),
+    ("fillet", "edges"): RefSpec(("edge",), multi=True, hint="點選要圓角的邊（可連續點選多條）"),
+    ("fillet", "faces"): RefSpec(("face",), multi=True, hint="選填：圓角這些面的所有邊"),
+    ("chamfer", "edges"): RefSpec(("edge",), multi=True, hint="點選要倒角的邊（可連續點選多條）"),
+    ("chamfer", "faces"): RefSpec(("face",), multi=True, hint="選填：倒角這些面的所有邊"),
+    ("hole", "face"): RefSpec(("face",), hint="點選要打孔的平面"),
+    ("shell", "faces"): RefSpec(("face",), multi=True, hint="點選要移除（開口）的面"),
+    ("draft", "neutral"): RefSpec(_PLANE_KINDS, hint="選取中立面（基準面或平面）"),
+    ("draft", "faces"): RefSpec(("face",), multi=True, hint="點選要拔模的面"),
+    ("revolve", "axis"): RefSpec(("edge", "axis_feature"), hint="選填：直線邊或基準軸（省略＝草圖中的建構線）"),
+    ("extrude", "up_to"): RefSpec(_PLANE_KINDS, hint="選取終止面（面或基準面）"),
+    ("extrude", "direction_ref"): RefSpec(
+        ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：直線邊、基準軸或平面（沿其法向）"
+    ),
 }
+
+
+def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-untyped-def]
+    """The current face or edge pick a persistent reference resolves to, or None when it is gone."""
+    try:
+        if ref.get("kind") == "face":
+            return Pick("face", kernel_refs.resolve_face_reference(shape, ref.get("selector")))
+        if ref.get("kind") == "edge":
+            return Pick("edge", kernel_refs.resolve_edge_reference(shape, ref.get("selector")))
+    except Exception:  # noqa: BLE001
+        return None
+    return None
 
 
 def _format_number(value: Any) -> str:
@@ -190,7 +279,7 @@ class ReferenceBox(QWidget):
         """One reference dict (count 1), a list (count > 1), or None when empty."""
         if not self._refs:
             return None
-        return self._refs[0] if self.spec.count == 1 else list(self._refs)
+        return self._refs[0] if self.spec.count == 1 and not self.spec.multi else list(self._refs)
 
     def set_value(self, value: Any) -> None:
         if value is None:
@@ -199,7 +288,8 @@ class ReferenceBox(QWidget):
             refs = [value]
         else:
             refs = [r for r in value if isinstance(r, dict)]
-        refs = refs[-self.spec.count:]
+        if not self.spec.multi:
+            refs = refs[-self.spec.count:]
         if refs == self._refs:
             return
         self._refs = refs
@@ -209,12 +299,71 @@ class ReferenceBox(QWidget):
     def accept(self, refs: list[dict]) -> None:
         """Take the references that fit (newest last) from the current selection."""
         fitting = [r for r in refs if r.get("kind") in self.spec.accepts]
-        if fitting:
+        if not fitting:
+            return
+        if self.spec.multi:
+            # picks accumulate: only what is not in the box yet is added
+            self.set_value([*self._refs, *(r for r in fitting if r not in self._refs)])
+        else:
             self.set_value(fitting)
+
+    def refs(self) -> list[dict]:
+        """The references in the box, as a list."""
+        return list(self._refs)
 
     def set_active(self, active: bool) -> None:
         self.active = active
         self.edit.setStyleSheet(self.ACTIVE_STYLE if active else "")
+
+
+class PointsEdit(QWidget):
+    """Hole positions: one ``u, v`` pair per line, plus a button to click them onto the face."""
+
+    changed = Signal()
+    placement_toggled = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.edit = QPlainTextEdit()
+        self.edit.setPlaceholderText("每行一個孔：u, v（mm）")
+        self.edit.setFixedHeight(76)
+        self.edit.textChanged.connect(self.changed)
+        layout.addWidget(self.edit)
+        self.place_button = QPushButton("在面上點選放置")
+        self.place_button.setCheckable(True)
+        self.place_button.setToolTip("按下後，在 3D 視圖的平面上點一下即可新增孔位置；再按一次結束")
+        self.place_button.toggled.connect(self.placement_toggled)
+        layout.addWidget(self.place_button)
+
+    def value(self) -> Any:
+        """List of [u, v]; blank -> _UNSET; an unreadable line is passed on as text so validation reports it."""
+        points: list[Any] = []
+        for line in self.edit.toPlainText().splitlines():
+            text = line.strip().replace("，", ",").replace(";", ",")
+            if not text:
+                continue
+            parts = [p for p in text.replace(",", " ").split() if p]
+            try:
+                if len(parts) != 2:
+                    raise ValueError
+                points.append([float(parts[0]), float(parts[1])])
+            except ValueError:
+                points.append(line.strip())
+        return points if points else _UNSET
+
+    def set_value(self, value: Any) -> None:
+        lines = []
+        for point in value if isinstance(value, list) else []:
+            if isinstance(point, (list, tuple)) and len(point) == 2:
+                lines.append(f"{_format_number(round(float(point[0]), 4))}, {_format_number(round(float(point[1]), 4))}")
+        self.edit.setPlainText(chr(10).join(lines))
+
+    def append(self, u: float, v: float) -> None:
+        text = self.edit.toPlainText().rstrip()
+        line = f"{_format_number(round(u, 3))}, {_format_number(round(v, 3))}"
+        self.edit.setPlainText(f"{text}{chr(10)}{line}" if text else line)
 
 
 @dataclass
@@ -236,6 +385,13 @@ class PropertyPanel(QWidget):
     edit_sketch_requested = Signal(str)
     #: The form was opened, closed or switched (the main window shows the confirmation corner).
     mode_changed = Signal()
+    #: Hole placement by clicking on the face was switched on or off.
+    placement_changed = Signal(bool)
+    #: The result shape of the form as it stands now (None: no preview).
+    preview_changed = Signal(object)
+
+    #: Milliseconds after the last form change before the preview is rebuilt.
+    PREVIEW_DELAY_MS = 350
 
     def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -248,8 +404,15 @@ class PropertyPanel(QWidget):
         self._fields: dict[str, _Field] = {}
         self._hidden: set[str] = set()
         self._busy = False
+        self._required: set[str] = set()
         self._selection: SelectionModel | None = None
         self._active_box: ReferenceBox | None = None
+        self._reselecting = False
+        self.preview_error = ""
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(self.PREVIEW_DELAY_MS)
+        self._preview_timer.timeout.connect(self.refresh_preview)
 
         layout = QVBoxLayout(self)
         # PropertyManager header: feature icon, title, and the ✓ / ✗ buttons.
@@ -325,6 +488,10 @@ class PropertyPanel(QWidget):
         self.edit_sketch_button.setEnabled(enabled)
 
     def clear(self) -> None:
+        self._preview_timer.stop()
+        self.preview_error = ""
+        self.preview_changed.emit(None)
+        self.stop_placement()
         self._mode = "idle"
         self._feature_id = None
         self._type_name = None
@@ -356,6 +523,7 @@ class PropertyPanel(QWidget):
         self._original = dict(feature.params)
         self._original_name = feature.name
         self._build_form(feature.type, feature.params, feature.name)
+        self._reselect_boxes()
         self.title_label.setText(f"編輯特徵：{feature.name}")
         self._show_icon(feature.type, feature.params)
         self.apply_button.setText("套用")
@@ -374,7 +542,15 @@ class PropertyPanel(QWidget):
         self._original = {}
         self._original_name = ""
         self._build_form(type_name, dict(initial or {}), "")
-        self._fill_from_selection()
+        if type_name == "hole":
+            self._apply_hole_size(only_empty=True)
+        if type_name != "draft":  # the neutral plane and the faces to draft are picked one after the other
+            self._fill_from_selection()
+        if type_name in AUTO_ACTIVATE_TYPES:
+            boxes = [f.widget for f in self._fields.values() if isinstance(f.widget, ReferenceBox)]
+            first = next((b for b in boxes if b.value() is None or b.spec.multi), boxes[0] if boxes else None)
+            if first is not None:
+                self._activate_box(first)
         self.title_label.setText(f"新增特徵：{type_label(type_name, initial)}")
         self._show_icon(type_name, initial or {})
         self.apply_button.setText("確定")
@@ -460,6 +636,7 @@ class PropertyPanel(QWidget):
         feature_type = get_feature_type(type_name)
         schema = feature_type.schema
         required = set(schema.get("required", []))
+        self._required = required
         name_edit = QLineEdit(name)
         name_edit.setPlaceholderText("（自動命名）")
         self._add_row("__name__", "名稱", name_edit, _text_field("__name__", name_edit))
@@ -467,13 +644,21 @@ class PropertyPanel(QWidget):
             if not isinstance(prop, dict):
                 prop = {}
             field = self._make_field(type_name, key, prop, values.get(key, _UNSET))
-            label = KEY_LABELS.get(key, key) + (" *" if key in required else "")
+            label = LABEL_OVERRIDES.get((type_name, key)) or KEY_LABELS.get(key, key)
+            label += " *" if key in required else ""
             self._add_row(key, label, field.widget, field, prop.get("description", ""))
         self._update_visibility()
 
     def _add_row(self, key: str, label: str, widget: QWidget, field: _Field, tip: str = "") -> None:
         if tip:
             widget.setToolTip(tip)
+        if key != "__name__":
+            if isinstance(widget, QLineEdit):
+                widget.textChanged.connect(self._schedule_preview)
+            elif isinstance(widget, (ReferenceBox, PointsEdit)):
+                (widget.value_changed if isinstance(widget, ReferenceBox) else widget.changed).connect(
+                    self._schedule_preview
+                )
         self._form.addRow(label, widget)
         self._fields[key] = field
 
@@ -489,6 +674,8 @@ class PropertyPanel(QWidget):
         spec = REFERENCE_FIELDS.get((type_name, key))
         if spec is not None:
             return self._reference_box_field(key, spec, value)
+        if type_name == "hole" and key == "points":
+            return self._points_field(key, value)
         if key == "sketch" and "string" in types:
             return self._reference_field(key, value if value is not _UNSET else "")
         if "enum" in prop:
@@ -527,6 +714,13 @@ class PropertyPanel(QWidget):
             key, box, lambda: _UNSET if box.value() is None else box.value(), box.set_value
         )
 
+    def _points_field(self, key: str, value: Any) -> _Field:
+        editor = PointsEdit()
+        if value is not _UNSET:
+            editor.set_value(value)
+        editor.placement_toggled.connect(self.placement_changed)
+        return _Field(key, editor, editor.value, editor.set_value)
+
     def _activate_box(self, box: ReferenceBox) -> None:
         if self._active_box is not None and self._active_box is not box:
             self._active_box.set_active(False)
@@ -554,10 +748,123 @@ class PropertyPanel(QWidget):
             if ref is not None:
                 found.append(ref)
         box.accept(found)
+        if box.spec.multi:
+            self._reselect_boxes()
+        elif self._type_name in AUTO_ACTIVATE_TYPES and box.value() is not None and found:
+            self._advance_from(box)
+
+    def _advance_from(self, box: ReferenceBox) -> None:
+        """A single-reference box was filled: the next empty box becomes the active one."""
+        boxes = [f.widget for key, f in self._fields.items() if isinstance(f.widget, ReferenceBox) and key not in self._hidden]
+        later = boxes[boxes.index(box) + 1:]
+        target = next((b for b in later if b.value() is None), None)
+        if target is not None and self._selection is not None:
+            self._selection.clear()
+            self._activate_box(target)
 
     def _on_selection_changed(self) -> None:
-        if self._active_box is not None:
+        if self._active_box is not None and not self._reselecting:
             self._take_selection(self._active_box)
+
+    def _reselect_boxes(self) -> None:
+        """Keep everything the selection boxes hold highlighted (a plain click would replace it)."""
+        part = self.controller.part
+        if self._selection is None or part is None or part.shape is None:
+            return
+        picks: list[Pick] = []
+        for field in self._fields.values():
+            if not isinstance(field.widget, ReferenceBox) or not field.widget.spec.multi:
+                continue
+            for ref in field.widget.refs():
+                pick = pick_for_reference(ref, part.shape)
+                if pick is not None and pick not in picks:
+                    picks.append(pick)
+        if not picks:
+            return
+        self._reselecting = True
+        try:
+            self._selection.set(picks)
+        finally:
+            self._reselecting = False
+
+    # -- live preview ---------------------------------------------------------------------------
+
+    def _schedule_preview(self, *_args) -> None:  # type: ignore[no-untyped-def]
+        if self._mode != "idle" and self._type_name not in (None, "sketch"):
+            self._preview_timer.start()
+
+    def refresh_preview(self) -> None:
+        """Rebuild the preview now (normally a short delay after the last change)."""
+        self._preview_timer.stop()
+        if self._mode == "idle" or self._type_name in (None, "sketch") or self._busy:
+            return
+        params = {key: value for key, value in ((k, f.read()) for k, f in self._active_fields()) if value is not _UNSET}
+        try:
+            shape, message = self.controller.preview_feature(self._type_name, params, self._feature_id)
+        except Exception as exc:  # noqa: BLE001  (a preview must never break editing)
+            shape, message = None, f"預覽失敗：{exc}"
+        self.preview_error = message
+        self.error_label.setText(f"預覽：{message}" if message else "")
+        self.preview_changed.emit(shape)
+
+    # -- choices with side effects --------------------------------------------------------------
+
+    def _on_choice_changed(self, key: str) -> None:
+        self._update_visibility()
+        self._schedule_preview()
+        if self._type_name == "hole" and key in ("size", "hole_type"):
+            self._apply_hole_size(only_empty=key == "hole_type")
+
+    def _apply_hole_size(self, *, only_empty: bool = False) -> None:
+        """Fill the diameters from the chosen screw size (the user can still overwrite them)."""
+        size = HOLE_SIZES.get(self._fields["size"].read())
+        if size is None:
+            return
+        for key, value in (
+            ("diameter", size.clearance),
+            ("cbore_diameter", size.cbore_diameter),
+            ("cbore_depth", size.cbore_depth),
+            ("csk_diameter", size.csk_diameter),
+        ):
+            field = self._fields.get(key)
+            if field is None or (only_empty and field.read() is not _UNSET):
+                continue
+            field.write(value)
+
+    # -- hole placement ------------------------------------------------------------------------------
+
+    def stop_placement(self) -> None:
+        """Leave the click-to-place mode of the hole form."""
+        field = self._fields.get("points")
+        if field is not None and isinstance(field.widget, PointsEdit):
+            field.widget.place_button.setChecked(False)
+
+    def place_hole_point(self, face_index: int, point: tuple[float, float, float]) -> bool:
+        """A click on face ``face_index`` at ``point`` while placing holes; True when a point was added."""
+        part = self.controller.part
+        field = self._fields.get("points")
+        if part is None or part.shape is None or field is None or not isinstance(field.widget, PointsEdit):
+            return False
+        shape = part.shape
+        face_box = self.reference_box("face")
+        try:
+            if face_box.value() is None:
+                face_box.set_value(reference_from_pick(Pick("face", face_index), shape))
+            ref = face_box.value()
+            picked = kernel_refs.resolve_face_reference(shape, ref.get("selector"))
+            if picked != face_index:
+                self.error_label.setText("請點在所選的面上（或先清除「孔所在的平面」）")
+                return False
+            frame = kernel_refs.face_plane_frame(shape, face_index)
+        except Exception as exc:  # noqa: BLE001  (a non-planar face or stale reference)
+            self.error_label.setText(f"無法在這個面上放置孔：{exc}")
+            return False
+        delta = [point[i] - frame.origin[i] for i in range(3)]
+        u = sum(delta[i] * frame.x_dir[i] for i in range(3))
+        v = sum(delta[i] * frame.y_dir[i] for i in range(3))
+        field.widget.append(u, v)
+        self.error_label.setText("")
+        return True
 
     @staticmethod
     def _summary_field(key: str, text: str) -> _Field:
@@ -568,6 +875,9 @@ class PropertyPanel(QWidget):
     def _enum_field(self, key: str, choices: list, value: Any, default: Any) -> _Field:
         combo = QComboBox()
         labels = VALUE_LABELS.get(key, {})
+        optional = default is _UNSET and key not in self._required
+        if optional:
+            combo.addItem("（不指定）", _UNSET)
         for choice in choices:
             combo.addItem(labels.get(choice, str(choice)), choice)
 
@@ -579,14 +889,14 @@ class PropertyPanel(QWidget):
         initial = default if value is _UNSET else value
         if initial is not _UNSET:
             write(initial)
-        combo.currentIndexChanged.connect(lambda *_: self._update_visibility())
+        combo.currentIndexChanged.connect(lambda *_: self._on_choice_changed(key))
         return _Field(key, combo, combo.currentData, write, default=default)
 
-    @staticmethod
-    def _bool_field(key: str, value: Any, default: Any) -> _Field:
+    def _bool_field(self, key: str, value: Any, default: Any) -> _Field:
         box = QCheckBox()
         initial = default if value is _UNSET else value
         box.setChecked(bool(initial) if initial is not _UNSET else False)
+        box.toggled.connect(lambda *_: self._on_choice_changed(key))
         return _Field(key, box, box.isChecked, lambda v: box.setChecked(bool(v)),
                       default=False if default is _UNSET else default)
 
@@ -609,28 +919,31 @@ class PropertyPanel(QWidget):
 
         return _Field(key, combo, lambda: combo.currentData() if combo.currentIndex() >= 0 else _UNSET, write)
 
+    def _set_visible(self, key: str, visible: bool) -> None:
+        field = self._fields.get(key)
+        if field is None:
+            return
+        if visible:
+            self._hidden.discard(key)
+        else:
+            self._hidden.add(key)
+        self._form.setRowVisible(field.widget, visible)
+
     def _update_visibility(self) -> None:
         mode_field = self._fields.get("mode")
         by_mode = MODE_FIELDS.get(self._type_name or "")
         if mode_field is not None and by_mode is not None and mode_field.read() in by_mode:
             needed_keys = by_mode[mode_field.read()]
             for key in set().union(*by_mode.values()):
-                field = self._fields.get(key)
-                if field is not None:
-                    if key in needed_keys:
-                        self._hidden.discard(key)
-                    else:
-                        self._hidden.add(key)
-                    self._form.setRowVisible(field.widget, key in needed_keys)
-        end_field = self._fields.get("end")
-        if end_field is None:
-            return
-        needed = END_DEPTH_FIELDS.get(end_field.read(), set())
-        for key in DEPTH_KEYS:
-            field = self._fields.get(key)
-            if field is not None:
-                self._hidden.discard(key) if key in needed else self._hidden.add(key)
-                self._form.setRowVisible(field.widget, key in needed)
+                self._set_visible(key, key in needed_keys)
+        for controller, shown_by_value in CONDITIONAL_FIELDS.get(self._type_name or "", []):
+            field = self._fields.get(controller)
+            if field is None:
+                continue
+            value = field.read()
+            shown = shown_by_value.get(value, set())
+            for key in set().union(*shown_by_value.values()):
+                self._set_visible(key, key in shown)
 
     # -- reading the form -------------------------------------------------------------------
 
@@ -652,19 +965,18 @@ class PropertyPanel(QWidget):
         payload: dict = {"part_id": self.controller.part_id, "type": self._type_name, "params": params}
         if self._name_text():
             payload["name"] = self._name_text()
-        elif self._type_name == "extrude":
-            payload["name"] = self._default_extrude_name(params)
+        else:
+            payload["name"] = self._default_name(params)
         return payload
 
-    def _default_extrude_name(self, params: dict) -> str:
-        """伸長填料N / 伸長除料N, counting extrudes of the same mode."""
-        mode = params.get("mode", "add")
+    def _default_name(self, params: dict) -> str:
+        """伸長填料N / 旋轉除料N / 圓角N …: counts the features with the same displayed label."""
+        label = type_label(self._type_name or "", params)
         part = self.controller.part
         same = sum(
-            1 for f in (part.features if part is not None else [])
-            if f.type == "extrude" and f.params.get("mode", "add") == mode
+            1 for f in (part.features if part is not None else []) if type_label(f.type, f.params) == label
         )
-        return f"{type_label('extrude', params)}{same + 1}"
+        return f"{label}{same + 1}"
 
     def _edit_payload(self) -> dict | None:
         """feature_edit parameters holding only what the form changed; None when nothing did."""

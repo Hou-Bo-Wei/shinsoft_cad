@@ -17,9 +17,15 @@ import cadquery
 
 from shincad.core.features import BuildContext, FeatureError, FeatureType, register_feature_type
 from shincad.core.params import ParameterError
-from shincad.core.reference_features import PLANE_REF_TEXT, resolve_plane_ref
+from shincad.core.reference_features import (
+    LINE_REF_TEXT,
+    PLANE_REF_TEXT,
+    resolve_line_ref,
+    resolve_plane_ref,
+)
 from shincad.core.schema import SchemaError, apply_defaults, validate
 from shincad.kernel.errors import KernelError
+from shincad.kernel import solid_ops
 from shincad.kernel.extrude import extrude_faces, intersection_volume
 from shincad.kernel.volume import measure_volume
 from shincad.sketch.model import CONSTRAINT_SPECS, Sketch
@@ -41,6 +47,7 @@ _END_CHOICES: tuple[str, ...] = (
     "two_sided",
     "through_all",
     "through_all_both",
+    "up_to",
 )
 
 _THROUGH_ENDS = ("through_all", "through_all_both")
@@ -51,6 +58,7 @@ _NEEDED_KEYS: dict[str, tuple[str, ...]] = {
     "two_sided": ("depth", "depth2"),
     "through_all": (),
     "through_all_both": (),
+    "up_to": (),
 }
 
 _VEC3 = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
@@ -280,6 +288,22 @@ _SKETCH_TOOL_SCHEMA = {
 
 _DEPTH_TEXT = "數值（mm）或引用零件參數的運算式字串，必須為正"
 
+_THIN_SIDES = solid_ops.THIN_SIDES
+_THIN_PROPERTIES: dict = {
+    "thin": {
+        "type": "boolean",
+        "default": False,
+        "description": "薄件特徵：把封閉輪廓變成壁厚 thin_thickness 的環（只長出牆，不填滿）",
+    },
+    "thin_thickness": {"description": "thin=true 時的壁厚（mm）；" + _DEPTH_TEXT},
+    "thin_side": {
+        "type": "string",
+        "enum": list(_THIN_SIDES),
+        "default": "inside",
+        "description": "壁相對輪廓的位置：inside＝向內（輪廓是外緣）、outside＝向外（輪廓是內緣）、mid＝以輪廓為中線",
+    },
+}
+
 _EXTRUDE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -297,14 +321,28 @@ _EXTRUDE_SCHEMA = {
             "description": (
                 "終止條件：blind＝從草圖平面沿法向拉 depth；symmetric＝總長 depth、平面兩側各一半；"
                 "two_sided＝法向 depth、反向 depth2；through_all＝沿法向貫穿整個既有實體；"
-                "through_all_both＝往兩側都貫穿（打通孔最穩）。through_all* 需要先有實體。"
+                "through_all_both＝往兩側都貫穿（打通孔最穩）；up_to＝成形至 up_to 指定的面或基準面（尾端會被該平面修剪）。"
+                "through_all* 需要先有實體，且方向要垂直於草圖平面。"
             ),
         },
         # depth/depth2 are unconstrained at schema level because unused
         # params must not fail here; the build validates values by end type.
         "depth": {"description": "blind/symmetric/two_sided 的深度；" + _DEPTH_TEXT},
         "depth2": {"description": "two_sided 反方向的深度；" + _DEPTH_TEXT},
+        "up_to": {
+            "type": "object",
+            "description": "end=up_to 的終止面：" + PLANE_REF_TEXT + "。必須在拉伸方向的前方，且不可與拉伸方向平行",
+        },
         "reverse": {"type": "boolean", "default": False, "description": "true 時拉伸方向反轉（沿 −法向）"},
+        "direction_ref": {
+            "type": "object",
+            "description": (
+                "選填：拉伸方向參照，預設為草圖平面的法向。可以是直線（沿其方向）或平面（沿其法向）。"
+                + LINE_REF_TEXT.replace("直線參照", "直線")
+                + "；或" + PLANE_REF_TEXT
+            ),
+        },
+        **_THIN_PROPERTIES,
     },
     "required": ["sketch"],
     "additionalProperties": False,
@@ -424,6 +462,102 @@ def _evaluate_depths(name: str, params: dict, table, needed: tuple[str, ...]) ->
     return values
 
 
+def _thin_params(ctx: BuildContext) -> tuple[float, str] | None:
+    """(thickness, side) when the feature is a thin feature, else None."""
+    if not ctx.feature.params.get("thin"):
+        return None
+    name = ctx.feature.name
+    if "thin_thickness" not in ctx.feature.params:
+        raise FeatureError(f"特徵 {name!r} 的 thin 為 true 時必須提供 thin_thickness")
+    values = _evaluate_depths(name, ctx.feature.params, ctx.table, ("thin_thickness",))
+    thickness = values["thin_thickness"]
+    if not (math.isfinite(thickness) and thickness > 0.0):
+        raise FeatureError(f"特徵 {name!r} 的參數 'thin_thickness' 必須是有限的正數，目前為 {thickness!r}")
+    return thickness, ctx.choice("thin_side", _THIN_SIDES, "inside")
+
+
+def _thin_profile(ctx: BuildContext, faces: list[cadquery.Face]) -> list[cadquery.Face]:
+    thin = _thin_params(ctx)
+    if thin is None:
+        return faces
+    try:
+        return solid_ops.thin_faces(faces, *thin)
+    except KernelError as exc:
+        raise FeatureError(f"特徵 {ctx.feature.name!r}：{exc}") from None
+
+
+_PLANE_REF_KINDS = ("datum", "face", "plane_feature")
+
+
+def _extrude_direction(ctx: BuildContext, normal: tuple[float, float, float]) -> tuple[float, float, float]:
+    """The sketch normal, or the direction of the ``direction_ref`` line or plane."""
+    ref = ctx.feature.params.get("direction_ref")
+    if ref is None:
+        return normal
+    kind = ref.get("kind") if isinstance(ref, dict) else None
+    if kind in _PLANE_REF_KINDS:
+        return resolve_plane_ref(ctx, ref, "參數 direction_ref").normal
+    return resolve_line_ref(ctx, ref, "參數 direction_ref")[1]
+
+
+def _combine_piece(ctx: BuildContext, mode: str, piece: cadquery.Shape) -> cadquery.Shape:
+    """Fuse the new ``piece`` into the current shape, or cut it out."""
+    name = ctx.feature.name
+    if mode == "add":
+        if ctx.shape is None:
+            return piece
+        from shincad.kernel.booleans import fuse
+
+        try:
+            return fuse(ctx.shape, piece, keep_small_solids=True)
+        except KernelError as exc:
+            raise FeatureError(f"特徵 {name!r} 合併失敗：{exc}") from None
+    if ctx.shape is None:
+        raise FeatureError(f"特徵 {name!r}：切除（cut）需要已存在的實體")
+    return _cut_checked(name, ctx.shape, piece)
+
+
+def _plane_distance_range(
+    faces: list[cadquery.Face], frame, direction: tuple[float, float, float]
+) -> tuple[float, float]:
+    """Smallest and largest distance along ``direction`` from the profiles to the plane of ``frame``."""
+    normal = frame.normal
+    slope = sum(n * d for n, d in zip(normal, direction))
+    values: list[float] = []
+    for face in faces:
+        for edge in face.Edges():
+            for k in range(17):
+                p = edge.positionAt(k / 16.0, mode="parameter")
+                gap = sum(n * (o - c) for n, o, c in zip(normal, frame.origin, (p.x, p.y, p.z)))
+                values.append(gap / slope)
+    return min(values), max(values)
+
+
+def _extrude_up_to(
+    ctx: BuildContext, faces: list[cadquery.Face], direction: tuple[float, float, float], reverse: bool
+) -> cadquery.Shape:
+    """Prism from the profiles up to the plane given by ``up_to`` (trimmed when it is tilted)."""
+    name = ctx.feature.name
+    if "up_to" not in ctx.feature.params:
+        raise FeatureError(f"特徵 {name!r} 的 end 為 up_to 時必須提供 up_to（終止面）")
+    frame = resolve_plane_ref(ctx, ctx.feature.params["up_to"], "參數 up_to")
+    unit = tuple(-c for c in direction) if reverse else direction
+    slope = sum(n * d for n, d in zip(frame.normal, unit))
+    if abs(slope) < 1e-6:
+        raise FeatureError(f"特徵 {name!r}：終止面與拉伸方向平行，拉伸不會碰到它")
+    near, far = _plane_distance_range(faces, frame, unit)
+    if near <= 1e-9:
+        raise FeatureError(f"特徵 {name!r}：終止面不在拉伸方向的前方（草圖有一部分已在終止面後面）")
+    try:
+        piece = extrude_faces(faces, direction, end="blind", depth=far, reverse=reverse)
+        if far - near > 1e-9:
+            keep = tuple(-c if slope > 0 else c for c in frame.normal)
+            piece = solid_ops.trim_to_plane(piece, frame.origin, keep)
+    except (KernelError, ValueError) as exc:
+        raise FeatureError(f"特徵 {name!r} 拉伸失敗：{exc}") from None
+    return piece
+
+
 def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
     ctx = _apply_schema(ctx, _EXTRUDE_SCHEMA)
     params = ctx.feature.params
@@ -445,7 +579,8 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
                 f"特徵 {name!r} 的參數 {key!r} 必須是有限的正數，目前為 {value!r}"
             )
 
-    trimmed = {key: params[key] for key in ("sketch", "mode", "end", "reverse") if key in params}
+    kept = ("sketch", "mode", "end", "reverse", "up_to", "direction_ref", "thin", "thin_thickness", "thin_side")
+    trimmed = {key: params[key] for key in kept if key in params}
     trimmed.update({key: params[key] for key in needed})
     ctx = ctx.with_feature(dataclasses.replace(ctx.feature, params=trimmed))
 
@@ -453,44 +588,189 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
         raise FeatureError(f"特徵 {name!r} 的 end 為 {end} 需要先有實體")
 
     sketch_record = _upstream_sketch(ctx)
-    faces = _profile_faces(ctx, sketch_record)
+    faces = _thin_profile(ctx, _profile_faces(ctx, sketch_record))
 
     try:
-        direction = _upstream_sketch_model(ctx, sketch_record).plane.normal
+        normal = _upstream_sketch_model(ctx, sketch_record).plane.normal
     except FeatureError:
         raise
     except Exception as exc:
         raise FeatureError(
             f"特徵 {name!r} 的上游草圖 {sketch_record.name!r} 資料無法解析：{exc}"
         ) from None
+    direction = _extrude_direction(ctx, normal)
+    alignment = abs(sum(a * b for a, b in zip(direction, normal)))
+    if end in _THROUGH_ENDS and alignment < 1.0 - 1e-6:
+        raise FeatureError(f"特徵 {name!r} 的 end 為 {end} 時，拉伸方向必須垂直於草圖平面")
+    if alignment < 1e-6:
+        raise FeatureError(f"特徵 {name!r} 的拉伸方向與草圖平面平行，無法拉伸")
 
-    try:
-        piece = extrude_faces(
-            faces,
-            direction,
-            end=end,
-            depth=values.get("depth"),
-            depth2=values.get("depth2"),
-            reverse=params["reverse"],
-            target=ctx.shape if (mode == "cut" or end in _THROUGH_ENDS) else None,
-            through_clearance=_CUT_THROUGH_CLEARANCE if mode == "cut" else 0.0,
-        )
-    except (KernelError, ValueError) as exc:
-        raise FeatureError(f"特徵 {name!r} 拉伸失敗：{exc}") from None
-
-    if mode == "add":
-        if ctx.shape is None:
-            return piece
-        from shincad.kernel.booleans import fuse
-
+    if end == "up_to":
+        piece = _extrude_up_to(ctx, faces, direction, params["reverse"])
+    else:
         try:
-            return fuse(ctx.shape, piece, keep_small_solids=True)
-        except KernelError as exc:
-            raise FeatureError(f"特徵 {name!r} 合併失敗：{exc}") from None
+            piece = extrude_faces(
+                faces,
+                direction,
+                end=end,
+                depth=values.get("depth"),
+                depth2=values.get("depth2"),
+                reverse=params["reverse"],
+                target=ctx.shape if (mode == "cut" or end in _THROUGH_ENDS) else None,
+                through_clearance=_CUT_THROUGH_CLEARANCE if mode == "cut" else 0.0,
+            )
+        except (KernelError, ValueError) as exc:
+            raise FeatureError(f"特徵 {name!r} 拉伸失敗：{exc}") from None
+    return _combine_piece(ctx, mode, piece)
 
-    if ctx.shape is None:
-        raise FeatureError(f"特徵 {name!r}：切除（cut）需要已存在的實體")
-    return _cut_checked(name, ctx.shape, piece)
+
+# ---------------------------------------------------------------------------
+# revolve
+# ---------------------------------------------------------------------------
+
+_DIRECTIONS = ("one_way", "mid_plane", "two_way")
+_AXIS_TOL = 1e-5
+
+_REVOLVE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sketch": {"type": "string", "description": "要旋轉的草圖特徵 id（必須排在本特徵之前）"},
+        "mode": {
+            "type": "string",
+            "enum": ["add", "cut"],
+            "default": "add",
+            "description": "add：旋轉填料（與既有實體聯集）；cut：旋轉除料（需要先有實體）",
+        },
+        "axis": {
+            "type": "object",
+            "description": (
+                "選填：旋轉軸。{\"kind\": \"sketch_line\", \"line\": <草圖內的線圖元 id>}（草圖中的中心線／建構線），"
+                "或 " + LINE_REF_TEXT + "。省略時使用草圖中唯一的一條建構線。輪廓不可跨過旋轉軸"
+            ),
+        },
+        "angle": {
+            "type": ["number", "string"],
+            "default": 360,
+            "description": "旋轉角度（度，0～360），預設 360；數值或引用零件參數的運算式字串",
+        },
+        "direction": {
+            "type": "string",
+            "enum": list(_DIRECTIONS),
+            "default": "one_way",
+            "description": "one_way＝單向（依右手定則繞軸方向）；mid_plane＝以草圖平面為中間對稱各轉一半；two_way＝正向 angle、反向 angle2",
+        },
+        "angle2": {"description": "direction=two_way 的反向角度（度）；" + _DEPTH_TEXT},
+        "reverse": {"type": "boolean", "default": False, "description": "true 時旋轉方向反轉"},
+        **_THIN_PROPERTIES,
+    },
+    "required": ["sketch"],
+    "additionalProperties": False,
+}
+
+
+def _sketch_axis(ctx: BuildContext, sketch: Sketch) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """(point, unit direction) of the revolve axis."""
+    name = ctx.feature.name
+    ref = ctx.feature.params.get("axis")
+    line = None
+    if isinstance(ref, dict) and ref.get("kind") == "sketch_line":
+        entity_id = ref.get("line")
+        entity = sketch.entities.get(entity_id) if isinstance(entity_id, str) else None
+        if entity is None or type(entity).__name__ != "Line":
+            raise FeatureError(f"特徵 {name!r} 的旋轉軸指向草圖內不存在的線 {entity_id!r}")
+        line = entity
+    elif ref is None:
+        candidates = [item for item in sketch.lines if item.construction]
+        if len(candidates) != 1:
+            found = "沒有建構線" if not candidates else f"有 {len(candidates)} 條建構線"
+            raise FeatureError(
+                f"特徵 {name!r} 沒有指定旋轉軸，而且草圖{found}：請在草圖畫一條建構線（中心線）當旋轉軸，或用 axis 指定"
+            )
+        line = candidates[0]
+    if line is not None:
+        a = sketch.get(line.p1)
+        b = sketch.get(line.p2)
+        start = sketch.plane.to_3d(a.x, a.y)
+        end = sketch.plane.to_3d(b.x, b.y)
+        delta = tuple(e - s for s, e in zip(start, end))
+        length = math.sqrt(sum(c * c for c in delta))
+        if length < 1e-9:
+            raise FeatureError(f"特徵 {name!r} 的旋轉軸線長度為零")
+        return start, tuple(c / length for c in delta)  # type: ignore[return-value]
+    point, direction = resolve_line_ref(ctx, ref, "參數 axis")
+    return point, direction
+
+
+def _check_not_crossing(
+    ctx: BuildContext,
+    faces: list[cadquery.Face],
+    plane_normal: tuple[float, float, float],
+    point: tuple[float, float, float],
+    direction: tuple[float, float, float],
+) -> None:
+    """The profile may touch the axis but must stay on one side of it."""
+    side = (
+        plane_normal[1] * direction[2] - plane_normal[2] * direction[1],
+        plane_normal[2] * direction[0] - plane_normal[0] * direction[2],
+        plane_normal[0] * direction[1] - plane_normal[1] * direction[0],
+    )
+    if sum(c * c for c in side) < 1e-12:
+        raise FeatureError(f"特徵 {ctx.feature.name!r} 的旋轉軸垂直於草圖平面，輪廓無法繞它旋轉成實體")
+    low = math.inf
+    high = -math.inf
+    for face in faces:
+        for edge in face.Edges():
+            for k in range(33):
+                p = edge.positionAt(k / 32.0, mode="parameter")
+                value = sum(s * (c - o) for s, c, o in zip(side, (p.x, p.y, p.z), point))
+                low, high = min(low, value), max(high, value)
+    if low < -_AXIS_TOL and high > _AXIS_TOL:
+        raise FeatureError(
+            f"特徵 {ctx.feature.name!r} 的輪廓跨過旋轉軸（兩側都有輪廓），請讓輪廓只在軸的一側（可以貼著軸）"
+        )
+
+
+def _build_revolve(ctx: BuildContext) -> cadquery.Shape:
+    ctx = _apply_schema(ctx, _REVOLVE_SCHEMA)
+    params = ctx.feature.params
+    name = ctx.feature.name
+    mode = ctx.choice("mode", ("add", "cut"), "add")
+    direction = ctx.choice("direction", _DIRECTIONS, "one_way")
+    angle = ctx.num("angle", 360.0)
+    if not 0.0 < angle <= 360.0:
+        raise FeatureError(f"特徵 {name!r} 的旋轉角度必須在 0 到 360 度之間（不含 0），目前為 {angle:g}")
+    back = 0.0
+    forward = angle
+    if direction == "mid_plane":
+        forward = back = angle / 2.0
+    elif direction == "two_way":
+        if "angle2" not in params:
+            raise FeatureError(f"特徵 {name!r} 的 direction 為 two_way 時必須提供 angle2")
+        back = _evaluate_depths(name, params, ctx.table, ("angle2",))["angle2"]
+        if not (math.isfinite(back) and back > 0.0):
+            raise FeatureError(f"特徵 {name!r} 的參數 'angle2' 必須是有限的正數，目前為 {back!r}")
+        if angle + back > 360.0 + 1e-9:
+            raise FeatureError(f"特徵 {name!r} 兩個方向的角度合計不可超過 360 度（目前 {angle + back:g}）")
+
+    sketch_record = _upstream_sketch(ctx)
+    try:
+        sketch = _upstream_sketch_model(ctx, sketch_record)
+    except FeatureError:
+        raise
+    except Exception as exc:
+        raise FeatureError(
+            f"特徵 {name!r} 的上游草圖 {sketch_record.name!r} 資料無法解析：{exc}"
+        ) from None
+    point, axis_dir = _sketch_axis(ctx, sketch)
+    if params["reverse"]:
+        axis_dir = tuple(-c for c in axis_dir)  # type: ignore[assignment]
+    faces = _thin_profile(ctx, _profile_faces(ctx, sketch_record))
+    _check_not_crossing(ctx, faces, sketch.plane.normal, point, axis_dir)
+    try:
+        piece = solid_ops.revolve_faces(faces, point, axis_dir, forward, back)
+    except KernelError as exc:
+        raise FeatureError(f"特徵 {name!r} 旋轉失敗：{exc}") from None
+    return _combine_piece(ctx, mode, piece)
 
 
 def _cut_checked(
@@ -557,7 +837,21 @@ _EXTRUDE = FeatureType(
     build=_build_extrude,
     description=(
         "把先前草圖特徵的所有封閉輪廓沿草圖平面法向拉伸（top +Z、front −Y、right +X）；"
-        "mode=cut 用來挖孔或切槽。"
+        "mode=cut 用來挖孔或切槽。end 可為指定深度、對稱、兩側不同深度、完全貫穿或成形至某一面（up_to）；"
+        "direction_ref 可改用其他方向；thin=true 做薄件（只長出壁厚 thin_thickness 的牆）。"
+    ),
+)
+
+
+_REVOLVE = FeatureType(
+    name="revolve",
+    label="旋轉",
+    schema=_REVOLVE_SCHEMA,
+    build=_build_revolve,
+    description=(
+        "把先前草圖特徵的封閉輪廓繞一條軸旋轉（mode=add 旋轉填料、mode=cut 旋轉除料）。"
+        "軸預設是草圖中唯一的建構線（中心線），也可用 axis 指定草圖線、模型直線邊或基準軸；"
+        "輪廓不可跨過旋轉軸。angle 預設 360，direction 可單向、中間面對稱或雙向。"
     ),
 )
 
@@ -566,3 +860,4 @@ def register_sketch_features() -> None:
     """Register the sketch feature types; idempotent (safe to call again)."""
     register_feature_type(_SKETCH, replace=True)
     register_feature_type(_EXTRUDE, replace=True)
+    register_feature_type(_REVOLVE, replace=True)

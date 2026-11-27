@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, Signal
 
 from shincad.core.commands import CommandResult
 from shincad.core.document import Document, Part
+from shincad.core.features import Feature
 from shincad.core.exporting import ExportResult, export_part
 from shincad.core.fileio import FILE_EXTENSION, load_document, save_document
 from shincad.core.session import Session
@@ -119,6 +120,30 @@ class DocumentController(QObject):
 
     def window_title(self) -> str:
         return f"ShinCAD - {self.display_name}{'*' if self.is_dirty else ''}"
+
+    def preview_feature(self, type_name: str, params: dict, feature_id: str | None = None):  # type: ignore[no-untyped-def]
+        """Build the part with a feature added (or, with ``feature_id``, with its parameters replaced).
+
+        Works on a copy: the document, the undo history and the displayed model are untouched.
+        Returns ``(shape, "")`` or ``(None, zh-TW message)``.
+        """
+        part = self.part
+        if part is None:
+            return None, "沒有零件"
+        if part.rollback is not None:
+            return None, "回溯棒不在最後時不提供預覽"
+        trial = Part.from_dict(part.to_dict())
+        if feature_id is None:
+            trial.insert_feature(Feature(id="__preview__", type=type_name, name="預覽", params=dict(params)))
+            target = "__preview__"
+        else:
+            trial.find(feature_id).params = dict(params)
+            target = feature_id
+        trial.rebuild()
+        status = trial.statuses.get(target)
+        if status is None or status.state == "error":
+            return None, status.message if status is not None else "預覽失敗"
+        return trial.shape, ""
 
     def rebuild_errors(self) -> list[tuple[str, str, str]]:
         """(feature_id, feature_name, message) for every feature that failed to build."""

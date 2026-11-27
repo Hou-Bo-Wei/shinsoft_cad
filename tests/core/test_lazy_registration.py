@@ -141,7 +141,10 @@ def test_list_feature_types_in_fresh_interpreter():
         """
     rc, out, err = _run_fresh(code)
     assert rc == 0, err
-    assert _line(out, "NAMES") == "['box', 'cylinder', 'ref_plane', 'ref_axis', 'sketch', 'extrude']"
+    assert _line(out, "NAMES") == (
+        "['box', 'cylinder', 'ref_plane', 'ref_axis', 'fillet', 'chamfer', 'hole', 'shell', 'draft', "
+        "'sketch', 'extrude', 'revolve']"
+    )
 
 
 def test_llm_path_stays_light_and_still_loads_a_document(sketch_asset):
@@ -172,7 +175,10 @@ def test_app_path_registers_sketch_features_and_loads_a_document(sketch_asset):
     rc, out, err = _run_fresh(textwrap.dedent(code) + _load_and_report(sketch_asset))
     assert rc == 0, err
     assert _line(out, "EAGER") == "True"
-    assert _line(out, "REGISTERED") == "['box', 'cylinder', 'extrude', 'ref_axis', 'ref_plane', 'sketch']"
+    assert _line(out, "REGISTERED") == (
+        "['box', 'chamfer', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', 'ref_axis', "
+        "'ref_plane', 'revolve', 'shell', 'sketch']"
+    )
     assert _line(out, "STATES") == "['ok', 'ok']"
     assert _line(out, "VOLUME") == "500.0"
 
@@ -187,7 +193,10 @@ def test_ensure_loaded_is_idempotent():
     module = sys.modules["shincad.sketch"]
     _plugins.ensure_loaded()
     names = [ft.name for ft in list_feature_types()]
-    assert names == ["box", "cylinder", "ref_plane", "ref_axis", "sketch", "extrude"]
+    assert names == [
+        "box", "cylinder", "ref_plane", "ref_axis", "fillet", "chamfer", "hole", "shell", "draft",
+        "sketch", "extrude", "revolve",
+    ]
     assert sys.modules["shincad.sketch"] is module
 
 
