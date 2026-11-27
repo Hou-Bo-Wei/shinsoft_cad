@@ -47,6 +47,7 @@ hiddenimports = [
     "PySide6.QtWidgets",
     "PySide6.QtOpenGL",
     "PySide6.QtOpenGLWidgets",
+    "PySide6.QtSvg",
     "shiboken6",
     "shiboken6.Shiboken",
     "PySide6.support.deprecated",
@@ -61,7 +62,9 @@ a = Analysis(
     [str(SRC_ROOT / "shincad" / "__main__.py")],
     pathex=[str(SRC_ROOT)],
     binaries=[],
-    datas=[],
+    # The SVG icon set is loaded at run time by shincad.gui.icons (next to the module,
+    # or under sys._MEIPASS in a frozen build).
+    datas=[(str(SRC_ROOT / "shincad" / "gui" / "icons" / "*.svg"), "shincad/gui/icons")],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

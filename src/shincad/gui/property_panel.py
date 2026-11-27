@@ -7,8 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Signal
 from PySide6.QtWidgets import (
+    QSizePolicy,
     QCheckBox,
     QComboBox,
     QFormLayout,
@@ -24,7 +25,8 @@ from PySide6.QtWidgets import (
 from shincad.core.features import get_feature_type
 from shincad.core.reference_features import describe_reference
 from shincad.gui.document_controller import DocumentController
-from shincad.gui.feature_tree import type_label
+from shincad.gui.feature_tree import feature_icon_name, type_label
+from shincad.gui.icons import icon
 from shincad.gui.selection import SelectionModel, reference_from_pick
 
 _UNSET = object()
@@ -232,6 +234,8 @@ class PropertyPanel(QWidget):
     feature_created = Signal(str)
     #: The 編輯草圖 button was pressed; argument is the sketch feature id.
     edit_sketch_requested = Signal(str)
+    #: The form was opened, closed or switched (the main window shows the confirmation corner).
+    mode_changed = Signal()
 
     def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -248,9 +252,26 @@ class PropertyPanel(QWidget):
         self._active_box: ReferenceBox | None = None
 
         layout = QVBoxLayout(self)
+        # PropertyManager header: feature icon, title, and the ✓ / ✗ buttons.
+        header = QHBoxLayout()
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(28, 28)
+        self.icon_label.setScaledContents(True)
+        header.addWidget(self.icon_label)
         self.title_label = QLabel(IDLE_HINT)
         self.title_label.setWordWrap(True)
-        layout.addWidget(self.title_label)
+        # its text length must not change the dock's width (the 3D view would be resized)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.title_label, 1)
+        layout.addLayout(header)
+        self.apply_button = QPushButton(icon("confirm"), "套用")
+        self.cancel_button = QPushButton(icon("cancel"), "取消")
+        confirm_row = QHBoxLayout()
+        for button in (self.apply_button, self.cancel_button):
+            button.setIconSize(QSize(20, 20))
+            confirm_row.addWidget(button)
+        confirm_row.addStretch(1)
+        layout.addLayout(confirm_row)
         self._form_host = QWidget()
         self._form = QFormLayout(self._form_host)
         self._form.setContentsMargins(0, 0, 0, 0)
@@ -263,14 +284,8 @@ class PropertyPanel(QWidget):
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet("color: #c0392b;")
         layout.addWidget(self.error_label)
-        buttons = QHBoxLayout()
-        self.apply_button = QPushButton("套用")
-        self.cancel_button = QPushButton("取消")
         self.apply_button.clicked.connect(self.apply)
         self.cancel_button.clicked.connect(self.cancel)
-        buttons.addWidget(self.apply_button)
-        buttons.addWidget(self.cancel_button)
-        layout.addLayout(buttons)
         layout.addStretch(1)
 
         self._sketch_editing_enabled = False
@@ -315,10 +330,13 @@ class PropertyPanel(QWidget):
         self._type_name = None
         self._clear_form()
         self.title_label.setText(IDLE_HINT)
+        self.icon_label.clear()
+        self.icon_label.setVisible(False)
         self.error_label.setText("")
         self.edit_sketch_button.setVisible(False)
         self.apply_button.setVisible(False)
         self.cancel_button.setVisible(False)
+        self.mode_changed.emit()
 
     def edit_feature(self, feature_id: str) -> bool:
         part = self.controller.part
@@ -339,6 +357,7 @@ class PropertyPanel(QWidget):
         self._original_name = feature.name
         self._build_form(feature.type, feature.params, feature.name)
         self.title_label.setText(f"編輯特徵：{feature.name}")
+        self._show_icon(feature.type, feature.params)
         self.apply_button.setText("套用")
         self._show_buttons(is_sketch=feature.type == "sketch")
         status = part.statuses.get(feature_id)
@@ -357,10 +376,17 @@ class PropertyPanel(QWidget):
         self._build_form(type_name, dict(initial or {}), "")
         self._fill_from_selection()
         self.title_label.setText(f"新增特徵：{type_label(type_name, initial)}")
+        self._show_icon(type_name, initial or {})
         self.apply_button.setText("確定")
         self._show_buttons(is_sketch=False)
         self.error_label.setText("")
         return True
+
+    def _show_icon(self, type_name: str, params: dict) -> None:
+        name = feature_icon_name(type_name, params)
+        self.icon_label.setPixmap(icon(name).pixmap(28, 28) if name else icon("part").pixmap(28, 28))
+        self.icon_label.setVisible(True)
+        self.mode_changed.emit()
 
     def field_widget(self, key: str) -> QWidget:
         return self._fields[key].widget

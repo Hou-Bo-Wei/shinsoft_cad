@@ -132,7 +132,7 @@ def test_sketch_action_uses_the_selected_plane_and_turns_the_camera(window):
     assert camera.GetPosition()[1] < camera.GetFocalPoint()[1]
     assert tuple(round(c, 6) for c in camera.GetViewUp()) == (0.0, 0.0, 1.0)
     assert camera.GetParallelScale() == pytest.approx(50.0)  # default 100 mm area
-    assert editor.toolbar.isVisible() and editor.dock.isVisible()
+    assert window.command_manager.current_tab() == "草圖" and editor.dock.isVisible()
     assert editor.tool_name == "select"
 
 
@@ -156,7 +156,7 @@ def test_the_document_is_frozen_while_sketching_and_restored_afterwards(window):
     assert window.sketch_editor.begin_new("front") is False  # no nested session
     window.sketch_editor.cancel()
     assert window.new_action.isEnabled() and window.tree_dock.isEnabled() and window.sketch_action.isEnabled()
-    assert not window.sketch_editor.toolbar.isVisible()
+    assert window.command_manager.current_tab() == "特徵"
 
 
 def test_leaving_restores_camera_dimming_and_datum_planes(window):
@@ -555,7 +555,8 @@ def test_zooming_redraws_the_labels_once_and_does_not_loop(window, mouse, qapp):
     calls = []
     original = editor.refresh
     editor.refresh = lambda: (calls.append(1), original())[1]  # type: ignore[method-assign]
-    label_before = editor.renderer._labels[0].GetPosition()
+    # the constraint glyphs are screen-sized quads: their corners move when the scale changes
+    label_before = editor.renderer._sprites[0].poly.GetPoints().GetPoint(2)
     interactor = window.viewport.input_widget.GetRenderWindow().GetInteractor()
     width, height = window.viewport.input_widget.GetRenderWindow().GetSize()
     interactor.SetEventInformationFlipY(width // 2, height // 2)
@@ -564,7 +565,7 @@ def test_zooming_redraws_the_labels_once_and_does_not_loop(window, mouse, qapp):
     assert 1 <= len(calls) <= 3
     scale_after = editor.projector.mm_per_pixel()
     assert scale_after < 0.138  # zoomed in
-    label_after = editor.renderer._labels[0].GetPosition()
+    label_after = editor.renderer._sprites[0].poly.GetPoints().GetPoint(2)
     assert label_after != label_before  # the pixel offset was re-applied at the new scale
 
 

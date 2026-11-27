@@ -1,16 +1,23 @@
-"""VTK display of sketch geometry (no Qt).
+"""VTK display of sketch geometry.
 
 ``SketchRenderer`` draws the sketch being edited: geometry, points, selection,
-tool preview, snap indicator, origin marker and constraint/dimension labels.
-``SketchWireDisplay`` draws stored sketches as plain wire geometry in the 3D view.
+tool preview, snap indicator, origin marker, dimensions (extension lines, arrows,
+text) and the constraint glyphs, which are the GUI icon SVGs rasterised into
+textured quads. ``SketchWireDisplay`` draws stored sketches as plain wire geometry
+in the 3D view.
 """
 
 from __future__ import annotations
 
 import math
 
+import numpy as np
 import vtk
+from PySide6.QtGui import QColor, QImage
+from vtkmodules.util import numpy_support
 
+from shincad.gui import icons
+from shincad.gui.sketch import dimensioning
 from shincad.gui.sketch.geometry2d import Vec2, entity_polyline
 from shincad.gui.sketch.tools import Hint, Tool
 from shincad.gui.sketch.workspace import SketchWorkspace
@@ -27,6 +34,23 @@ RED: Color = (0.9, 0.05, 0.05)
 GREY: Color = (0.35, 0.35, 0.40)
 GREEN: Color = (0.0, 0.6, 0.15)
 WIRE: Color = (0.05, 0.35, 0.75)
+
+#: Colours of drawn dimensions by state.
+DIM_COLORS: dict[str, Color] = {
+    "normal": (0.0, 0.38, 0.12),
+    "selected": ORANGE,
+    "conflict": RED,
+    "reference": (0.5, 0.5, 0.55),
+    "preview": (0.2, 0.3, 0.9),
+}
+#: Background of a constraint glyph by state (RGBA).
+GLYPH_BACKGROUNDS = {
+    "normal": (255, 255, 255, 235),
+    "selected": (255, 214, 150, 250),
+    "conflict": (255, 180, 180, 250),
+}
+GLYPH_PX = 20.0
+GLYPH_TEXTURE_PX = 48
 
 DASH_PX = 8.0
 GAP_PX = 5.0
@@ -136,6 +160,127 @@ class Layer:
         self.renderer.RemoveActor(self.actor)
 
 
+class FillLayer:
+    """One actor drawing filled triangles (dimension arrowheads) in a single colour."""
+
+    def __init__(self, renderer: vtk.vtkRenderer, color: Color) -> None:
+        self.renderer = renderer
+        self.mapper = vtk.vtkPolyDataMapper()
+        self.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        self.mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-3.0, -3.0)
+        self.actor = vtk.vtkActor()
+        self.actor.SetMapper(self.mapper)
+        self.actor.PickableOff()
+        self.actor.UseBoundsOff()
+        self.actor.GetProperty().SetColor(*color)
+        self.actor.GetProperty().SetLighting(False)
+        self.actor.SetVisibility(False)
+        renderer.AddActor(self.actor)
+
+    def set_triangles(self, triangles: list[list[tuple[float, float, float]]]) -> None:
+        points = vtk.vtkPoints()
+        cells = vtk.vtkCellArray()
+        for triangle in triangles:
+            first = points.GetNumberOfPoints()
+            for x, y, z in triangle:
+                points.InsertNextPoint(x, y, z)
+            cells.InsertNextCell(3)
+            for i in range(first, first + 3):
+                cells.InsertCellPoint(i)
+        poly = vtk.vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetPolys(cells)
+        self.mapper.SetInputData(poly)
+        self.actor.SetVisibility(len(triangles) > 0)
+
+    def remove(self) -> None:
+        self.renderer.RemoveActor(self.actor)
+
+
+_TEXTURES: dict[tuple[str, str], vtk.vtkTexture] = {}
+
+
+def glyph_texture(icon_name: str, state: str) -> vtk.vtkTexture:
+    """Textured-quad image of an icon on a state-coloured plate (cached per icon and state)."""
+    key = (icon_name, state)
+    texture = _TEXTURES.get(key)
+    if texture is None:
+        image = icons.render_image(icon_name, GLYPH_TEXTURE_PX, background=QColor(*GLYPH_BACKGROUNDS[state]))
+        image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        size = image.width()
+        array = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(size, image.bytesPerLine() // 4, 4)[:, :size]
+        flipped = np.ascontiguousarray(array[::-1])  # VTK images start at the bottom row
+        data = vtk.vtkImageData()
+        data.SetDimensions(size, size, 1)
+        data.GetPointData().SetScalars(numpy_support.numpy_to_vtk(flipped.reshape(-1, 4), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR))
+        data.GetPointData().GetScalars().SetNumberOfComponents(4)
+        texture = vtk.vtkTexture()
+        texture.SetInputData(data)
+        texture.SetInterpolate(True)
+        texture.SetColorModeToDirectScalars()
+        _TEXTURES[key] = texture
+    return texture
+
+
+class GlyphSprite:
+    """A screen-sized textured quad lying in the sketch plane."""
+
+    def __init__(self, renderer: vtk.vtkRenderer) -> None:
+        self.renderer = renderer
+        self.poly = vtk.vtkPolyData()
+        points = vtk.vtkPoints()
+        for _ in range(4):
+            points.InsertNextPoint(0.0, 0.0, 0.0)
+        cells = vtk.vtkCellArray()
+        cells.InsertNextCell(4)
+        for i in range(4):
+            cells.InsertCellPoint(i)
+        self.poly.SetPoints(points)
+        self.poly.SetPolys(cells)
+        tcoords = vtk.vtkFloatArray()
+        tcoords.SetNumberOfComponents(2)
+        for u, v in ((0, 0), (1, 0), (1, 1), (0, 1)):
+            tcoords.InsertNextTuple2(u, v)
+        self.poly.GetPointData().SetTCoords(tcoords)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputData(self.poly)
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-4.0, -4.0)
+        self.actor = vtk.vtkActor()
+        self.actor.SetMapper(mapper)
+        self.actor.PickableOff()
+        self.actor.UseBoundsOff()
+        self.actor.GetProperty().SetLighting(False)
+        self.actor.ForceTranslucentOn()
+        self.actor.SetVisibility(False)
+        renderer.AddActor(self.actor)
+        self._shown: tuple[str, str] | None = None
+
+    def show(self, corners: list[tuple[float, float, float]], icon_name: str, state: str) -> None:
+        points = self.poly.GetPoints()
+        for i, (x, y, z) in enumerate(corners):
+            points.SetPoint(i, x, y, z)
+        points.Modified()
+        self.poly.Modified()
+        if self._shown != (icon_name, state):
+            self.actor.SetTexture(glyph_texture(icon_name, state))
+            self._shown = (icon_name, state)
+        self.actor.SetVisibility(True)
+
+    def hide(self) -> None:
+        self.actor.SetVisibility(False)
+
+    def remove(self) -> None:
+        self.renderer.RemoveActor(self.actor)
+
+
+def _arrow_triangle(tip: Vec2, direction: Vec2, size: float) -> list[Vec2]:
+    base = (tip[0] - direction[0] * size, tip[1] - direction[1] * size)
+    half = 0.32 * size
+    normal = (-direction[1] * half, direction[0] * half)
+    return [tip, (base[0] + normal[0], base[1] + normal[1]), (base[0] - normal[0], base[1] - normal[1])]
+
+
 def _square(center: Vec2, half: float) -> list[Vec2]:
     x, y = center
     return [(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half), (x - half, y - half)]
@@ -170,11 +315,19 @@ class SketchRenderer:
         self.preview = Layer(renderer, GREY, line_width=1.5)
         self.hint = Layer(renderer, GREEN, line_width=2.0)
         self.origin = Layer(renderer, (0.55, 0.1, 0.1), line_width=1.5)
+        self.dim_lines = {key: Layer(renderer, color, line_width=1.5) for key, color in DIM_COLORS.items()}
+        self.dim_fills = {key: FillLayer(renderer, color) for key, color in DIM_COLORS.items()}
         self._layers = [
             self.geometry, self.construction, self.points, self.selected, self.selected_points,
             self.hover, self.conflict, self.preview, self.hint, self.origin,
+            *self.dim_lines.values(),
         ]
         self._labels: list[vtk.vtkBillboardTextActor3D] = []
+        self._sprites: list[GlyphSprite] = []
+        self.info_actor = self._make_text_actor()
+        self.info_actor.GetTextProperty().SetColor(*(0.1, 0.1, 0.1))
+        self.info_actor.GetTextProperty().SetJustificationToLeft()
+        self.info_actor.SetVisibility(False)
 
     # -- helpers ----------------------------------------------------------------------
 
@@ -186,12 +339,28 @@ class SketchRenderer:
     def _lines3(self, polylines: list[list[Vec2]]) -> list[list[tuple[float, float, float]]]:
         return [[self._p3(point) for point in polyline] for polyline in polylines]
 
+    def _make_text_actor(self) -> vtk.vtkBillboardTextActor3D:
+        actor = vtk.vtkBillboardTextActor3D()
+        actor.GetTextProperty().SetFontSize(LABEL_FONT_SIZE)
+        actor.GetTextProperty().SetJustificationToCentered()
+        actor.GetTextProperty().SetVerticalJustificationToCentered()
+        actor.GetTextProperty().BoldOn()
+        actor.PickableOff()
+        self.renderer.AddActor(actor)
+        return actor
+
     def remove(self) -> None:
         for layer in self._layers:
             layer.remove()
+        for fill in self.dim_fills.values():
+            fill.remove()
         for label in self._labels:
             self.renderer.RemoveActor(label)
         self._labels.clear()
+        for sprite in self._sprites:
+            sprite.remove()
+        self._sprites.clear()
+        self.renderer.RemoveActor(self.info_actor)
 
     # -- drawing ----------------------------------------------------------------------
 
@@ -237,9 +406,20 @@ class SketchRenderer:
         self.selected_points.set_data([[self._p3(p)] for p in sel_points])
         self.preview.set_data(self._lines3(tool.preview() if tool is not None else []))
         self._update_hint(tool.hint() if tool is not None else None, mm_per_px)
+        self._update_info(tool, mm_per_px)
         size = 8.0 * mm_per_px
         self.origin.set_data(self._lines3([[(-size, 0.0), (size, 0.0)], [(0.0, -size), (0.0, size)]]))
-        self._update_labels(ws, mm_per_px)
+        self._update_annotations(ws, tool, mm_per_px)
+
+    def _update_info(self, tool: Tool | None, mm_per_px: float) -> None:
+        info = tool.info() if tool is not None else None
+        if info is None:
+            self.info_actor.SetVisibility(False)
+            return
+        text, position = info
+        self.info_actor.SetInput(text)
+        self.info_actor.SetVisibility(True)
+        self.info_actor.SetPosition(*self._p3((position[0] + 16.0 * mm_per_px, position[1] - 16.0 * mm_per_px)))
 
     def _update_hint(self, hint: Hint | None, mm_per_px: float) -> None:
         if hint is None:
@@ -252,37 +432,77 @@ class SketchRenderer:
             shape = _diamond(hint.xy, half)
         else:
             shape = _square(hint.xy, half)
-        self.hint.set_data(self._lines3([shape]))
+        shapes = [shape]
+        if hint.guide is not None:
+            shapes.append(list(hint.guide))
+        self.hint.set_data(self._lines3(shapes))
 
-    def _update_labels(self, ws: SketchWorkspace, mm_per_px: float) -> None:
+    def _glyph_corners(self, center: Vec2, half: float) -> list[tuple[float, float, float]]:
+        x, y = center
+        return [self._p3((x - half, y - half)), self._p3((x + half, y - half)), self._p3((x + half, y + half)), self._p3((x - half, y + half))]
+
+    def _update_annotations(self, ws: SketchWorkspace, tool: Tool | None, mm_per_px: float) -> None:
+        """Dimensions (lines, arrowheads, text) and constraint glyph sprites."""
         labels = ws.labels(mm_per_px)
-        while len(self._labels) < len(labels):
-            actor = vtk.vtkBillboardTextActor3D()
-            actor.GetTextProperty().SetFontSize(LABEL_FONT_SIZE)
-            actor.GetTextProperty().SetJustificationToCentered()
-            actor.GetTextProperty().SetVerticalJustificationToCentered()
-            actor.GetTextProperty().BoldOn()
-            actor.PickableOff()
-            self.renderer.AddActor(actor)
-            self._labels.append(actor)
         selected = set(ws.selection)
+        lines: dict[str, list[list[Vec2]]] = {key: [] for key in DIM_COLORS}
+        triangles: dict[str, list[list[Vec2]]] = {key: [] for key in DIM_COLORS}
+        texts: list[tuple[str, Vec2, Color]] = []
+        glyphs: list[tuple[str, Vec2, str]] = []
+
+        def add_shape(shape: dimensioning.DimShape, key: str) -> None:
+            lines[key].extend(list(polyline) for polyline in shape.lines)
+            triangles[key].extend(_arrow_triangle(tip, direction, shape.arrow_size) for tip, direction in shape.arrows)
+            texts.append((shape.text, shape.text_pos, DIM_COLORS[key]))
+
+        for label in labels:
+            active = label.constraint_id in selected or label.constraint_id == ws.hover
+            if label.shape is not None:
+                if label.conflicting:
+                    key = "conflict"
+                elif active:
+                    key = "selected"
+                elif label.reference:
+                    key = "reference"
+                else:
+                    key = "normal"
+                add_shape(label.shape, key)
+            else:
+                state = "conflict" if label.conflicting else "selected" if active else "normal"
+                glyphs.append((label.glyph or "", label.position, state))
+        spec = getattr(tool, "spec", None) if tool is not None else None
+        cursor = getattr(tool, "cursor", None) if tool is not None else None
+        if spec is not None and cursor is not None:
+            try:
+                text = dimensioning.spec_text(spec)
+                add_shape(dimensioning.layout(ws.sketch, spec.type, spec.refs, cursor, text, mm_per_px), "preview")
+            except dimensioning.DimensionError:
+                pass
+        for key in DIM_COLORS:
+            self.dim_lines[key].set_data(self._lines3(lines[key]))
+            self.dim_fills[key].set_triangles([[self._p3(point) for point in tri] for tri in triangles[key]])
+
+        while len(self._labels) < len(texts):
+            self._labels.append(self._make_text_actor())
         for index, actor in enumerate(self._labels):
-            if index >= len(labels):
+            if index >= len(texts):
                 actor.SetVisibility(False)
                 continue
-            label = labels[index]
+            text, position, color = texts[index]
             actor.SetVisibility(True)
-            actor.SetInput(label.text)
-            actor.SetPosition(*self._p3(label.position))
-            if label.conflicting:
-                color = RED
-            elif label.constraint_id in selected or label.constraint_id == ws.hover:
-                color = ORANGE
-            elif label.is_dimension:
-                color = (0.0, 0.25, 0.0)
-            else:
-                color = (0.45, 0.05, 0.45)
+            actor.SetInput(text)
+            actor.SetPosition(*self._p3(position))
             actor.GetTextProperty().SetColor(*color)
+
+        while len(self._sprites) < len(glyphs):
+            self._sprites.append(GlyphSprite(self.renderer))
+        half = 0.5 * GLYPH_PX * mm_per_px
+        for index, sprite in enumerate(self._sprites):
+            if index >= len(glyphs):
+                sprite.hide()
+                continue
+            name, position, state = glyphs[index]
+            sprite.show(self._glyph_corners(position, half), name, state)
 
 
 def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:

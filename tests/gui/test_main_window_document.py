@@ -95,7 +95,7 @@ def test_insert_actions_need_a_selected_sketch(window):
     assert not window.extrude_boss_action.isEnabled()  # nothing selected yet
     window.feature_tree.select_feature(sketch_id)
     assert window.extrude_boss_action.isEnabled() and window.extrude_cut_action.isEnabled()
-    assert window.insert_toolbar.actions().count(window.extrude_boss_action) == 1
+    assert window.command_manager.button_for(window.extrude_boss_action) is not None
     extrude_id = add_extrude(controller, sketch_id)
     window.feature_tree.select_feature(extrude_id)
     assert not window.extrude_boss_action.isEnabled()

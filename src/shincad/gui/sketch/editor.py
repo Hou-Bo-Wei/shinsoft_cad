@@ -7,27 +7,31 @@ the display up to date and, on 確認, stores the result with one document comma
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+import math
+
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import (
     QDockWidget,
     QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
-    QToolBar,
 )
 
+from shincad.core.params import ParameterError
+from shincad.gui.actions import make_action
 from shincad.gui.sketch import dimensioning
+from shincad.gui.sketch.inline_edit import InlineValueBox
 from shincad.gui.sketch.picking import PlaneProjector
 from shincad.gui.sketch.render import SketchRenderer
 from shincad.gui.sketch.panel import SketchPanel
-from shincad.gui.sketch.tools import Pointer, Tool, edit_dimension, make_tool
+from shincad.gui.sketch.tools import LineTool, Pointer, Tool, edit_dimension, make_tool
 from shincad.gui.sketch.workspace import SketchWorkspace
 from shincad.kernel import references as refs
 from shincad.sketch.errors import SketchError
 from shincad.sketch.features import effective_sketch_data
-from shincad.sketch.model import Sketch
+from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
 from shincad.sketch.plane import SketchPlane
 
 #: Pixels within which the pointer snaps to / hits an entity.
@@ -39,15 +43,17 @@ FIT_FILL = 0.7
 CAMERA_DISTANCE = 500.0
 
 PLANE_LABELS = {"top": "上視基準面", "front": "前視基準面", "right": "右視基準面"}
-TOOL_ICON_TEXT = {
-    "select": "選取",
-    "line": "直線",
-    "rectangle": "矩形",
-    "center_rectangle": "中心矩形",
-    "circle": "圓",
-    "arc": "圓弧",
-    "dimension": "智慧尺寸",
+#: Sketch tools: name -> (Chinese name, one-line description).
+TOOL_INFO = {
+    "select": ("選取", "選取、拖曳點與線，雙擊尺寸可修改數值"),
+    "line": ("直線", "連續畫線；按住 Shift 把角度吸附到 15° 的倍數，雙擊或 Esc 結束"),
+    "rectangle": ("矩形", "以兩個對角點畫矩形"),
+    "center_rectangle": ("中心矩形", "由中心點與一個角點畫矩形"),
+    "circle": ("圓", "點選圓心，再點圓周上的一點"),
+    "arc": ("圓弧", "依序點選圓心、起點、終點方向"),
+    "dimension": ("智慧尺寸", "點選圖元後移動滑鼠預覽，再點一下放置並輸入數值"),
 }
+TOOL_ICON_TEXT = {name: info[0] for name, info in TOOL_INFO.items()}
 
 
 def ask_plane(parent) -> str | None:  # type: ignore[no-untyped-def]
@@ -85,7 +91,8 @@ class SketchEditor(QObject):
         self.last_pos: tuple[float, float] | None = None
         # Replaceable hooks (tests substitute them for the modal dialogs).
         self.ask_plane = lambda: ask_plane(self.window)
-        self.ask_value = self._ask_value_dialog
+        self.ask_value = self._ask_value_inline
+        self.ask_reference = self._ask_reference_dialog
         self.confirm_discard = self._confirm_discard_dialog
         self._saved_camera: dict | None = None
         self._saved_planes_visible = True
@@ -101,48 +108,51 @@ class SketchEditor(QObject):
 
     # -- UI ---------------------------------------------------------------------------------
 
-    def _action(self, text: str, slot, shortcuts: list[str] | None = None, checkable: bool = False) -> QAction:  # type: ignore[no-untyped-def]
-        action = QAction(text, self.window)
-        action.setCheckable(checkable)
-        if shortcuts:
-            action.setShortcuts([QKeySequence(s) for s in shortcuts])
-        action.triggered.connect(slot)
-        return action
-
     def _build_ui(self) -> None:
         window = self.window
-        self.toolbar = QToolBar("草圖工具", window)
-        self.toolbar.setObjectName("草圖工具")
         self.tool_actions: dict[str, QAction] = {}
-        group = QActionGroup(self.toolbar)
+        group = QActionGroup(window)
         group.setExclusive(True)
-        for name, text in TOOL_ICON_TEXT.items():
-            action = self._action(text, lambda checked=False, n=name: self.set_tool(n), checkable=True)
+        for name, (text, description) in TOOL_INFO.items():
+            icon_name = "dimension" if name == "dimension" else name
+            action = make_action(
+                window, text, icon_name, description,
+                lambda checked=False, n=name: self.set_tool(n), checkable=True,
+            )
             group.addAction(action)
-            self.toolbar.addAction(action)
             self.tool_actions[name] = action
-            if name == "select":
-                self.toolbar.addSeparator()
-        self.toolbar.addSeparator()
-        self.construction_action = self._action("建構線", self.toggle_construction)
-        self.delete_action = self._action("刪除", self.delete_selected, ["Delete"])
-        self.undo_action = self._action("復原", self.undo, ["Ctrl+Z"])
-        self.redo_action = self._action("重做", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
-        for action in (self.construction_action, self.delete_action, self.undo_action, self.redo_action):
-            self.toolbar.addAction(action)
-        self.toolbar.addSeparator()
-        self.confirm_action = self._action("確認", self.confirm, ["Ctrl+Return", "Ctrl+Enter"])
-        self.cancel_action = self._action("取消", self.cancel_clicked)
-        self.escape_action = self._action("取消工具", self.on_escape, ["Esc"])
-        self.toolbar.addAction(self.confirm_action)
-        self.toolbar.addAction(self.cancel_action)
-        window.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
+        self.construction_action = make_action(
+            window, "建構線", "construction", "把選取的圖元切換成建構線（虛線，不參與輪廓）", self.toggle_construction
+        )
+        self.delete_action = make_action(window, "刪除", "delete", "刪除選取的圖元、尺寸或限制條件", self.delete_selected, ["Delete"])
+        self.undo_action = make_action(window, "復原", "undo", "復原草圖內的上一個動作", self.undo, ["Ctrl+Z"])
+        self.redo_action = make_action(window, "重做", "redo", "重做草圖內被復原的動作", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
+        self.confirm_action = make_action(
+            window, "確認", "sketch_exit", "結束草圖並儲存", self.confirm, ["Ctrl+Return", "Ctrl+Enter"]
+        )
+        self.cancel_action = make_action(window, "取消", "cancel", "放棄這次草圖的變更", self.cancel_clicked)
+        self.escape_action = make_action(window, "取消工具", "cancel", "取消目前的操作", self.on_escape, ["Esc"])
+        # What the command manager's 草圖 tab shows, in order (None: separator).
+        self.command_items: list[QAction | None] = [
+            *self.tool_actions.values(),
+            None,
+            self.construction_action,
+            self.delete_action,
+            None,
+            self.undo_action,
+            self.redo_action,
+            None,
+            self.confirm_action,
+            self.cancel_action,
+        ]
         window.addAction(self.escape_action)
         for action in (self.delete_action, self.undo_action, self.redo_action, self.confirm_action):
             window.addAction(action)
 
         self.panel = SketchPanel()
         self.panel.constraint_chosen.connect(self._add_constraint)
+        self.panel.property_entered.connect(self._on_property_entered)
+        self.panel.set_evaluator(self._evaluate_number)
         self.dock = QDockWidget("草圖", window)
         self.dock.setObjectName("草圖")
         self.dock.setWidget(self.panel)
@@ -155,11 +165,13 @@ class SketchEditor(QObject):
         status.addPermanentWidget(self.coord_label)
 
     def _set_ui_active(self, active: bool) -> None:
-        self.toolbar.setVisible(active)
         self.dock.setVisible(active)
         self.coord_label.setVisible(active)
         self.dof_label.setVisible(active)
-        for action in (self.escape_action, self.delete_action, self.undo_action, self.redo_action, self.confirm_action):
+        for action in (
+            self.escape_action, self.delete_action, self.undo_action, self.redo_action,
+            self.confirm_action, self.cancel_action, self.construction_action, *self.tool_actions.values(),
+        ):
             action.setEnabled(active)
 
     # -- state -------------------------------------------------------------------------------
@@ -404,7 +416,9 @@ class SketchEditor(QObject):
         if self.tool is not None:
             self.tool.cancel()
         self.ws.hover = None
-        self.tool = make_tool(name, self.ws, lambda spec, existing: self.ask_value(spec, existing))
+        self.tool = make_tool(
+            name, self.ws, lambda spec, existing: self.ask_value(spec, existing), lambda: self.ask_reference()
+        )
         if not self.tool_actions[name].isChecked():
             self.tool_actions[name].setChecked(True)
         self.refresh()
@@ -540,6 +554,7 @@ class SketchEditor(QObject):
             if key != self._panel_key:
                 self._panel_key = key
                 self.panel.set_constraints(ws.applicable_constraints(entities), len(entities))
+            self._refresh_properties(entities)
             self.undo_action.setEnabled(ws.can_undo)
             self.redo_action.setEnabled(ws.can_redo)
             self.viewport.render()
@@ -596,23 +611,122 @@ class SketchEditor(QObject):
         if self.ws is None:
             return False
         changed = edit_dimension(self.ws, constraint_id, self.ask_value)
+        if not changed and self.ws.message:
+            self._message(self.ws.message)
         self.refresh()
         return changed
 
     # -- dialogs -----------------------------------------------------------------------------------
 
-    def _ask_value_dialog(self, spec: dimensioning.DimensionSpec, existing: bool) -> float | None:
-        is_angle = spec.type == "angle"
-        value, ok = QInputDialog.getDouble(
-            self.window,
-            "修改尺寸" if existing else "智慧尺寸",
-            f"{spec.title}（{dimensioning.UNITS[spec.type]}）：",
-            spec.value,
-            0.001,
-            179.999 if is_angle else 100000.0,
-            3,
+    def _evaluate_number(self, text: str) -> float:
+        """Number or global-parameter expression; raises ``ValueError`` with a user-facing message."""
+        text = text.strip()
+        if not text:
+            raise ValueError("請輸入數值")
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        part = self.controller.part
+        if part is None:
+            raise ValueError("文件中沒有零件")
+        try:
+            return float(part.params.evaluate(text))
+        except (ParameterError, ArithmeticError, TypeError) as exc:
+            raise ValueError(f"無法計算：{exc}") from exc
+
+    def _dimension_anchor(self, spec: dimensioning.DimensionSpec) -> QPoint:
+        """Global screen position just right of where the dimension is drawn."""
+        widget = self.viewport.input_widget
+        placement = spec.placement
+        if placement is None and self.projector is not None:
+            placement = dimensioning.default_placement(
+                self.ws.sketch, spec.type, spec.refs, self.projector.mm_per_pixel()  # type: ignore[union-attr]
+            )
+        position = self.display_position(*placement) if placement is not None else None
+        if position is None:
+            return widget.mapToGlobal(QPoint(widget.width() // 2, widget.height() // 2))
+        return widget.mapToGlobal(QPoint(int(position[0]) + 18, int(position[1]) - 12))
+
+    def _ask_value_inline(self, spec: dimensioning.DimensionSpec, existing: bool):  # type: ignore[no-untyped-def]
+        """The small 「修改」 box at the dimension; value, ``(value, type)`` or None."""
+        box = InlineValueBox(spec, existing, self._evaluate_number, self.window)
+        answer = box.exec_at(self._dimension_anchor(spec))
+        box.deleteLater()
+        return answer
+
+    def _ask_reference_dialog(self) -> bool:
+        answer = QMessageBox.question(
+            self.window, "過度定義", "此尺寸會使草圖過度定義，要改為從動尺寸嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
         )
-        return value if ok else None
+        return answer == QMessageBox.StandardButton.Yes
+
+    # -- property fields (PropertyManager) -----------------------------------------------------
+
+    def _refresh_properties(self, entities: list[str]) -> None:
+        """Fill the panel's property form for the line being drawn or the single selected entity."""
+        ws = self.ws
+        assert ws is not None
+        tool = self.tool
+        if isinstance(tool, LineTool) and tool.busy:
+            live = tool.live()
+            if live is not None:
+                self.panel.set_properties("drawing_line", "drawing", {"length": live[0], "angle": live[1]})
+                return
+        selected_constraints = [i for i in ws.selection if i not in ws.sketch.entities]
+        if len(entities) != 1 or selected_constraints:
+            self.panel.set_properties(None, None, {})
+            return
+        entity = ws.sketch.get(entities[0])
+        sketch = ws.sketch
+        if isinstance(entity, Line):
+            a, b = sketch.get(entity.p1), sketch.get(entity.p2)
+            values = {
+                "length": math.hypot(b.x - a.x, b.y - a.y),
+                "angle": math.degrees(math.atan2(b.y - a.y, b.x - a.x)) % 360.0,
+            }
+            self.panel.set_properties("line", entity.id, values)
+        elif isinstance(entity, (Circle, Arc)):
+            radius = ws.circle_or_arc_radius(entity.id) or 0.0
+            self.panel.set_properties("circle" if isinstance(entity, Circle) else "arc", entity.id, {"radius": radius})
+        elif isinstance(entity, Point):
+            self.panel.set_properties("point", entity.id, {"x": entity.x, "y": entity.y})
+        else:
+            self.panel.set_properties(None, None, {})
+
+    def _on_property_entered(self, mode: str, values: dict, key: str) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            if mode == "drawing_line":
+                tool = self.tool
+                if isinstance(tool, LineTool) and tool.commit_polar(values["length"], values["angle"]):
+                    self._after_tool_event()
+                else:
+                    self._message("請先在圖面上點選線的起點")
+                return
+            entities = [i for i in ws.selection if i in ws.sketch.entities]
+            if len(entities) != 1:
+                return
+            target = entities[0]
+            if mode == "line":
+                if key == "length":
+                    if ws.set_line_length(target, values["length"], lambda: self.ask_reference()) is None:
+                        self._message("已取消：此尺寸會使草圖過度定義")
+                else:
+                    ws.set_line_angle(target, values["angle"])
+            elif mode in ("circle", "arc"):
+                if ws.place_dimension("radius", (target,), values["radius"], None, lambda: self.ask_reference()) is None:
+                    self._message("已取消：此尺寸會使草圖過度定義")
+            elif mode == "point":
+                ws.move_point(target, values["x"], values["y"])
+        except SketchError as exc:
+            self._message(str(exc))
+        self._panel_key = None
+        self.refresh()
 
     def _confirm_discard_dialog(self) -> bool:
         answer = QMessageBox.question(

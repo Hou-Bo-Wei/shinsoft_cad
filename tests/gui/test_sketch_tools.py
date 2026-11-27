@@ -367,7 +367,9 @@ def test_dimension_a_circle_is_a_diameter_and_an_arc_a_radius():
     arc = ws.add_arc((50, 0), (58, 0), (50, 9))
     tool, asked = _dim_tool(ws, [24.0, 12.0])
     click(tool, 5.1, 0)
+    click(tool, 20, 20)  # empty space places it
     click(tool, 50 + 4, 8 * 0.5 * 1.7320508)  # on the arc at 60 degrees
+    click(tool, 70, 20)
     assert asked == [("diameter", 10.0, False), ("radius", 8.0, False)]
     assert ws.sketch.circles[0].radius == pytest.approx(12)
     arc_entity = ws.sketch.get(arc)
@@ -383,6 +385,8 @@ def test_dimension_two_points_is_a_distance():
     tool, asked = _dim_tool(ws, [100.0])
     click(tool, 40, 10)  # end of the first line: a point
     click(tool, 110, 130)  # end of the second line: a point
+    assert not asked and tool.picked
+    click(tool, 80, 60)  # placed between them: the aligned distance
     assert asked[0][0] == "distance"
     assert ws.sketch.constraints[-1].type == "distance"
     assert ws.sketch.constraints[-1].value == 100.0
@@ -395,6 +399,7 @@ def test_dimension_two_non_parallel_lines_is_an_angle():
     tool, asked = _dim_tool(ws, [45.0])
     click(tool, 20, 5)  # first line
     click(tool, 105, 115)  # second line
+    click(tool, 122.7, 58.2)  # in the sector spanned by both line directions
     assert asked[0][0] == "angle"
     assert ws.sketch.constraints[-1].type == "angle"
     assert ws.sketch.constraints[-1].value == 45.0

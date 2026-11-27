@@ -7,6 +7,7 @@ active tool; tests feed synthetic pointers directly.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,8 +32,13 @@ from shincad.sketch.model import Arc, Circle, Line
 DRAG_THRESHOLD_PX = 3.0
 #: Pixel radius of a constraint label's hit area (labels sit further out than the pick tolerance).
 LABEL_HIT_PX = 7.0
-#: Ask for a dimension value: (spec, title) -> value in user units, or None if cancelled.
-AskValue = Callable[[dimensioning.DimensionSpec, bool], float | None]
+#: Angle step of Shift-snapping while drawing a line.
+SNAP_ANGLE_DEG = 15.0
+#: Ask for a dimension value: (spec, existing?) -> value in user units, ``(value, type)`` when the
+#: user also switched radius/diameter, or None if cancelled.
+AskValue = Callable[[dimensioning.DimensionSpec, bool], "float | tuple[float, str] | None"]
+#: Ask whether an over-defining dimension should become a reference (driven) one.
+AskReference = Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,8 @@ class Hint:
 
     kind: str
     xy: Vec2
+    #: Inference line to draw (start, far end), e.g. the Shift-snapped angle.
+    guide: tuple[Vec2, Vec2] | None = None
 
 
 class Tool:
@@ -108,6 +116,10 @@ class Tool:
     def hint(self) -> Hint | None:
         return self._hint
 
+    def info(self) -> tuple[str, Vec2] | None:
+        """Live text (and where to draw it) shown next to the cursor, e.g. length and angle."""
+        return None
+
     # -- helpers ----------------------------------------------------------------------
 
     def _snap(self, p: Pointer) -> Snap | None:
@@ -144,7 +156,11 @@ class _TwoStepTool(Tool):
 
 
 class LineTool(_TwoStepTool):
-    """Chained polyline: click, click, ...; double-click or Esc ends the chain."""
+    """Chained polyline: click, click, ...; double-click or Esc ends the chain.
+
+    While a segment is being drawn its length and angle (degrees from +X) are
+    shown at the cursor; Shift snaps the angle to 15 degree steps.
+    """
 
     name = "line"
     label = "直線"
@@ -157,30 +173,71 @@ class LineTool(_TwoStepTool):
         self._first_point = None
         return super().cancel()
 
+    @property
+    def start_xy(self) -> Vec2 | None:
+        if self.first is None:
+            return None
+        return self.first.xy if isinstance(self.first, Snap) else self.first
+
+    def _free_end(self, p: Pointer, start: Vec2) -> tuple[Vec2, Hint | None]:
+        """Where a free end lands: Shift snaps the angle, else near-axis ends are aligned."""
+        if p.shift:
+            dx, dy = p.pos[0] - start[0], p.pos[1] - start[1]
+            length = math.hypot(dx, dy)
+            if length > 0.0:
+                step = math.radians(SNAP_ANGLE_DEG)
+                angle = round(math.atan2(dy, dx) / step) * step
+                end = (start[0] + length * math.cos(angle), start[1] + length * math.sin(angle))
+                far = (start[0] + 1e6 * math.cos(angle), start[1] + 1e6 * math.sin(angle))
+                return end, Hint("angle", end, (start, far))
+        axis = axis_inference(start, p.pos)
+        if axis == "horizontal":
+            end = (p.pos[0], start[1])
+            return end, Hint("horizontal", end)
+        if axis == "vertical":
+            end = (start[0], p.pos[1])
+            return end, Hint("vertical", end)
+        return p.pos, None
+
     def move(self, p: Pointer) -> None:
         snap = self._snap(p)
         self.cursor = snap.xy if snap is not None else p.pos
-        if self.first is not None and snap is None:
-            start = self.first.xy if isinstance(self.first, Snap) else self.first
-            axis = axis_inference(start, p.pos)
-            if axis == "horizontal":
-                self.cursor = (p.pos[0], start[1])
-                self._hint = Hint("horizontal", self.cursor)
-            elif axis == "vertical":
-                self.cursor = (start[0], p.pos[1])
-                self._hint = Hint("vertical", self.cursor)
+        start = self.start_xy
+        if start is not None and snap is None:
+            self.cursor, hint = self._free_end(p, start)
+            self._hint = hint
+
+    def live(self) -> tuple[float, float] | None:
+        """(length mm, angle degrees from +X in [0, 360)) of the segment being drawn."""
+        start = self.start_xy
+        if start is None or self.cursor is None:
+            return None
+        dx, dy = self.cursor[0] - start[0], self.cursor[1] - start[1]
+        return math.hypot(dx, dy), math.degrees(math.atan2(dy, dx)) % 360.0
+
+    def info(self) -> tuple[str, Vec2] | None:
+        live = self.live()
+        if live is None or self.cursor is None:
+            return None
+        length, angle = live
+        return f"{length:.2f}  {angle:.1f}°", self.cursor
 
     def click(self, p: Pointer) -> None:
         self.message = ""
         snap = self._snap(p)
-        where: Where = snap if snap is not None else p.pos
+        start = self.start_xy
+        free = p.pos
+        if start is not None and snap is None:
+            free = self._free_end(p, start)[0]
+            if p.shift:
+                self._hint = None
+        where: Where = snap if snap is not None else free
         if self.first is None:
             self.first = where
-            self.cursor = snap.xy if snap is not None else p.pos
+            self.cursor = snap.xy if snap is not None else free
             return
-        start_xy = self.first.xy if isinstance(self.first, Snap) else self.first
-        end_xy = snap.xy if snap is not None else p.pos
-        if dist(start_xy, end_xy) < p.tol / 4.0:
+        end_xy = snap.xy if snap is not None else free
+        if dist(start, end_xy) < p.tol / 4.0:  # type: ignore[arg-type]
             return
         try:
             line_id = self.ws.add_line(self.first, where)
@@ -196,6 +253,16 @@ class LineTool(_TwoStepTool):
             return
         self.first = Snap("point", xy(self.ws.sketch, line.p2), line.p2)
         self.cursor = self.first.xy
+
+    def commit_polar(self, length: float, angle_deg: float) -> bool:
+        """Finish the segment being drawn with a typed length and angle (False if none is open)."""
+        start = self.start_xy
+        if start is None or length <= 0.0:
+            return False
+        end = (start[0] + length * math.cos(math.radians(angle_deg)), start[1] + length * math.sin(math.radians(angle_deg)))
+        before = self.first
+        self.click(Pointer(end, 0.0, 1.0))
+        return self.first is not before or self.first is None
 
     def double_click(self, p: Pointer) -> None:
         self.cancel()
@@ -385,6 +452,7 @@ class SelectTool(Tool):
         self._dragging = False
         self._last_solve = -1e9
         self._pending: Pointer | None = None
+        self._dim_target: str | None = None
 
     def cancel(self) -> bool:
         if self._dragging:
@@ -399,6 +467,7 @@ class SelectTool(Tool):
 
     def _reset_drag(self) -> None:
         self._dragging = False
+        self._dim_target = None
         self._target = None
         self._pending = None
         self._press = None
@@ -406,11 +475,22 @@ class SelectTool(Tool):
     # -- picking ----------------------------------------------------------------------
 
     def _at(self, p: Pointer) -> str | None:
-        """Constraint label or entity under the pointer."""
+        """Point, else constraint label/dimension, else entity under the pointer."""
+        point = pick(self.ws.sketch, p.pos, p.tol, ("point",))
+        if point is not None:
+            return point
         label = self.ws.label_hit(p.pos, LABEL_HIT_PX * p.mm_per_px, p.mm_per_px)
         if label is not None:
             return label
         return pick(self.ws.sketch, p.pos, p.tol)
+
+    def _dimension_at(self, p: Pointer) -> str | None:
+        target = self._at(p)
+        if target is not None and any(
+            c.id == target and c.type in dimensioning.VALUE_TYPES for c in self.ws.sketch.constraints
+        ):
+            return target
+        return None
 
     def move(self, p: Pointer) -> None:
         if self._dragging or self._press is not None:
@@ -436,13 +516,15 @@ class SelectTool(Tool):
         if target is None or self.ask_value is None:
             return
         if any(c.id == target and c.type in dimensioning.VALUE_TYPES for c in self.ws.sketch.constraints):
-            edit_dimension(self.ws, target, self.ask_value)
+            if not edit_dimension(self.ws, target, self.ask_value):
+                self.message = self.ws.message
 
     # -- dragging ---------------------------------------------------------------------
 
     def press(self, p: Pointer) -> None:
         super().press(p)
-        target = pick(self.ws.sketch, p.pos, p.tol)
+        self._dim_target = self._dimension_at(p)
+        target = None if self._dim_target is not None else pick(self.ws.sketch, p.pos, p.tol)
         self._target = target
         self._origins = {}
         self._grab = p.pos
@@ -462,6 +544,15 @@ class SelectTool(Tool):
 
     def drag(self, p: Pointer) -> None:
         super().drag(p)
+        if self._dim_target is not None:
+            if not self._moved:
+                return
+            if not self._dragging:
+                self._dragging = True
+                self.ws.selection = [self._dim_target]
+                self.ws.begin_drag()
+            self.ws.move_dimension(self._dim_target, p.pos)
+            return
         if not self._moved or self._target is None:
             return
         if not self._dragging:
@@ -491,25 +582,39 @@ class SelectTool(Tool):
 
     def release(self, p: Pointer) -> None:
         if self._dragging:
-            self._apply_drag(p)
+            if self._dim_target is not None:
+                self.ws.move_dimension(self._dim_target, p.pos)
+            else:
+                self._apply_drag(p)
             self.ws.end_drag()
             self._reset_drag()
             self._moved = False
             return
         self._target = None
+        self._dim_target = None
         super().release(p)
 
 
 class DimensionTool(Tool):
-    """智慧尺寸: pick one or two entities, type the value."""
+    """智慧尺寸: click an entity, a live preview follows the cursor, click to place, type the value.
+
+    A second entity can be clicked before placing (distance between two entities,
+    angle between two lines); clicking empty space (or the same entity) places it.
+    """
 
     name = "dimension"
     label = "智慧尺寸"
 
-    def __init__(self, ws: SketchWorkspace, ask_value: AskValue) -> None:
+    def __init__(self, ws: SketchWorkspace, ask_value: AskValue, ask_reference: AskReference | None = None) -> None:
         super().__init__(ws)
         self.ask_value = ask_value
+        self.ask_reference = ask_reference
         self.picked: list[str] = []
+        self.cursor: Vec2 | None = None
+        #: "radius"/"diameter" override for a single circle or arc (None: the default).
+        self.round_type: str | None = None
+        #: The dimension that would be created at the cursor (drawn as the live preview).
+        self.spec: dimensioning.DimensionSpec | None = None
 
     @property
     def busy(self) -> bool:
@@ -518,49 +623,72 @@ class DimensionTool(Tool):
     def cancel(self) -> bool:
         was_busy = self.busy
         self.picked = []
+        self.spec = None
+        self.round_type = None
         self.ws.selection = []
         return was_busy
 
+    def _refresh_spec(self) -> None:
+        self.spec = None
+        if not self.picked or self.cursor is None:
+            return
+        try:
+            self.spec = dimensioning.make_spec(self.ws.sketch, self.picked, self.cursor, self.round_type)
+        except dimensioning.DimensionError:
+            self.spec = None
+
     def move(self, p: Pointer) -> None:
+        self.cursor = p.pos
         self.ws.hover = pick(self.ws.sketch, p.pos, p.tol)
+        self._refresh_spec()
+
+    def _is_own_endpoint(self, target: str) -> bool:
+        first = self.ws.sketch.get(self.picked[0])
+        return isinstance(first, Line) and target in (first.p1, first.p2)
 
     def click(self, p: Pointer) -> None:
         self.message = ""
+        self.cursor = p.pos
         target = pick(self.ws.sketch, p.pos, p.tol)
-        if target is None:
-            # an empty click places the length of a single picked line
-            if len(self.picked) == 1 and isinstance(self.ws.sketch.get(self.picked[0]), Line):
-                self._dimension(list(self.picked))
-            else:
-                self.cancel()
-            return
-        entity = self.ws.sketch.get(target)
         if not self.picked:
-            if isinstance(entity, (Circle, Arc)):
-                self._dimension([target])
-            else:
-                self.picked = [target]
-                self.ws.selection = [target]
+            if target is None:
+                return
+            self.picked = [target]
+            self.ws.selection = [target]
+            self._refresh_spec()
             return
-        if target == self.picked[0]:
-            self._dimension([target])
+        if target is not None and len(self.picked) == 1 and target != self.picked[0] and not self._is_own_endpoint(target):
+            candidate = [self.picked[0], target]
+            try:
+                dimensioning.make_spec(self.ws.sketch, candidate, p.pos, self.round_type)
+            except dimensioning.DimensionError as exc:
+                self._fail(exc)  # keep the first pick; the user can click something else
+                return
+            self.picked = candidate
+            self.ws.selection = list(candidate)
+            self._refresh_spec()
             return
-        self._dimension([self.picked[0], target])
+        self._place(p.pos)
 
-    def _dimension(self, ids: list[str]) -> None:
-        self.picked = []
-        self.ws.selection = []
+    def _place(self, pos: Vec2) -> None:
+        picked, round_type = list(self.picked), self.round_type
+        self.cancel()
         try:
-            spec = dimensioning.infer_dimension(self.ws.sketch, ids)
+            spec = dimensioning.make_spec(self.ws.sketch, picked, pos, round_type)
             existing = self.ws.find_dimension(spec.type, spec.refs)
             if existing is not None:
                 spec = dimensioning.DimensionSpec(
-                    spec.type, spec.refs, dimensioning.shown_value(self.ws.sketch, existing)
+                    spec.type, spec.refs, dimensioning.shown_value(self.ws.sketch, existing), pos
                 )
-            value = self.ask_value(spec, existing is not None)
-            if value is None:
+            answer = self.ask_value(spec, existing is not None)
+            if answer is None:
                 return
-            self.ws.set_dimension(spec.type, spec.refs, value)
+            value, chosen = answer if isinstance(answer, tuple) else (answer, None)
+            if chosen is not None and chosen != spec.type and len(picked) == 1:
+                spec = dimensioning.make_spec(self.ws.sketch, picked, pos, chosen)
+            created = self.ws.place_dimension(spec.type, spec.refs, value, pos, self.ask_reference)
+            if created is None:
+                self.message = "已取消：此尺寸會使草圖過度定義"
         except (dimensioning.DimensionError, SketchError) as exc:
             self._fail(exc)
 
@@ -570,14 +698,26 @@ def edit_dimension(ws: SketchWorkspace, constraint_id: str, ask_value: AskValue)
     constraint = next((c for c in ws.sketch.constraints if c.id == constraint_id), None)
     if constraint is None or constraint.type not in dimensioning.VALUE_TYPES:
         return False
-    spec = dimensioning.DimensionSpec(
-        constraint.type, constraint.refs, dimensioning.shown_value(ws.sketch, constraint)
-    )
-    value = ask_value(spec, True)
-    if value is None:
+    if constraint.reference:
+        ws.message = "從動尺寸只顯示量測值，不能修改"
         return False
+    spec = dimensioning.DimensionSpec(
+        constraint.type, constraint.refs, dimensioning.shown_value(ws.sketch, constraint), constraint.placement
+    )
+    answer = ask_value(spec, True)
+    if answer is None:
+        return False
+    value, chosen = answer if isinstance(answer, tuple) else (answer, None)
+    dim_type = constraint.type
+    refs = constraint.refs
     try:
-        ws.set_dimension(spec.type, spec.refs, value)
+        if chosen is not None and chosen != dim_type and dim_type in ("radius", "diameter"):
+            # switching radius <-> diameter: replace the dimension, keeping its position
+            with ws.transaction():
+                ws.sketch.remove_constraint(constraint.id)
+                ws.sketch.add_constraint(chosen, list(refs), value, placement=constraint.placement)
+            return True
+        ws.set_dimension(dim_type, refs, value)
     except SketchError as exc:
         ws.message = str(exc)
         return False
@@ -587,7 +727,7 @@ def edit_dimension(ws: SketchWorkspace, constraint_id: str, ask_value: AskValue)
 TOOL_NAMES = ("select", "line", "rectangle", "center_rectangle", "circle", "arc", "dimension")
 
 
-def make_tool(name: str, ws: SketchWorkspace, ask_value: AskValue) -> Tool:
+def make_tool(name: str, ws: SketchWorkspace, ask_value: AskValue, ask_reference: AskReference | None = None) -> Tool:
     if name == "select":
         return SelectTool(ws, ask_value)
     if name == "line":
@@ -601,5 +741,5 @@ def make_tool(name: str, ws: SketchWorkspace, ask_value: AskValue) -> Tool:
     if name == "arc":
         return ArcTool(ws)
     if name == "dimension":
-        return DimensionTool(ws, ask_value)
+        return DimensionTool(ws, ask_value, ask_reference)
     raise KeyError(name)

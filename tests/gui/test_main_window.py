@@ -75,7 +75,7 @@ def test_main_window_shell(qapp):
             "對話助手",
             "草圖",  # sketch mode panel, hidden until a sketch is opened
         }
-        assert window.sketch_editor.dock.isHidden() and window.sketch_editor.toolbar.isHidden()
+        assert window.sketch_editor.dock.isHidden() and window.command_manager.current_tab() == "特徵"
         assert window.dockWidgetArea(tree_dock) == Qt.DockWidgetArea.LeftDockWidgetArea
         assert window.dockWidgetArea(props_dock) == Qt.DockWidgetArea.RightDockWidgetArea
         assert window.dockWidgetArea(chat_dock) == Qt.DockWidgetArea.RightDockWidgetArea

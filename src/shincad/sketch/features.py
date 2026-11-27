@@ -58,11 +58,11 @@ _ID = {"type": "string", "minLength": 1}
 _PLANE_NAMES = ("top", "front", "right")
 
 
-def _closed_object(properties: dict) -> dict:
-    """An object holding exactly ``properties``, all of them required."""
+def _closed_object(properties: dict, optional: dict | None = None) -> dict:
+    """An object holding ``properties`` (all required) and maybe the ``optional`` ones."""
     return {
         "type": "object",
-        "properties": properties,
+        "properties": {**properties, **(optional or {})},
         "required": list(properties),
         "additionalProperties": False,
     }
@@ -187,14 +187,24 @@ def _constraints_schema() -> dict:
             "type": {"type": "string", "enum": list(CONSTRAINT_SPECS)},
             "refs": {"type": "array", "items": _ID},
             "value": {"type": ["number", "null"]},
-        }
+        },
+        optional={
+            "placement": {
+                "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
+                "description": "尺寸文字在草圖上的位置 [x, y]（mm），只影響顯示；不需要時省略",
+            },
+            "reference": {
+                "type": "boolean",
+                "description": "true＝從動尺寸（只顯示量測值，不參與求解）；一般省略",
+            },
+        },
     )
     item["anyOf"] = [
         {"properties": {"type": {"enum": names}, "refs": refs, "value": value}}
         for refs, value, names in groups
     ]
     description = (
-        "幾何約束清單，每筆 {id, type, refs, value} 四個鍵都必填；不需要約束時整個清單給 []。"
+        "幾何約束清單，每筆 {id, type, refs, value} 四個鍵都必填（尺寸可另加選填的 placement、reference）；不需要約束時整個清單給 []。"
         "建構特徵時不會重新求解約束，所以點座標本身就必須正確。"
         "refs 是圖元 id（依下列順序與圖元種類；同一筆內不可重複，不能指向另一個約束），"
         "同一組圖元不可重複加同一種約束。長度與距離單位 mm，角度單位為度。各型別：\n"

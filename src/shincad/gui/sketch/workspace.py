@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from shincad.gui.sketch import dimensioning
+from collections.abc import Callable
+
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
 from shincad.sketch.errors import SketchError
 from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Line, Point, Sketch
@@ -39,6 +41,8 @@ CONSTRAINT_GLYPHS = {
 }
 
 MIN_SIZE = 1e-6
+#: Length of the hidden construction line along +X that line angles are measured from.
+AXIS_REF_LENGTH = 10.0
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,11 @@ class Label:
     position: Vec2
     is_dimension: bool
     conflicting: bool
+    #: Icon name of a (non-dimension) constraint's in-view glyph.
+    glyph: str | None = None
+    #: Drawing of a dimension (extension/dimension lines, arrowheads).
+    shape: dimensioning.DimShape | None = None
+    reference: bool = False
 
 
 class SketchWorkspace:
@@ -310,23 +319,131 @@ class SketchWorkspace:
             constraint_id = self.sketch.add_constraint(type_name, list(refs), value)
         return constraint_id
 
-    def find_dimension(self, dim_type: str, refs: tuple[str, ...]) -> Constraint | None:
+    def find_dimension(self, dim_type: str, refs: tuple[str, ...], reference: bool = False) -> Constraint | None:
+        """The driving (or, with ``reference``, the reference) dimension of this type on these entities."""
         for constraint in self.sketch.constraints:
-            if constraint.type == dim_type and set(constraint.refs) == set(refs):
+            if constraint.type == dim_type and set(constraint.refs) == set(refs) and constraint.reference == reference:
                 return constraint
         return None
 
-    def set_dimension(self, dim_type: str, refs: tuple[str, ...], shown_value: float) -> str:
+    def set_dimension(
+        self,
+        dim_type: str,
+        refs: tuple[str, ...],
+        shown_value: float,
+        placement: Vec2 | None = None,
+        *,
+        reference: bool = False,
+    ) -> str:
         """Create the dimension, or change the existing one on the same entities."""
-        existing = self.find_dimension(dim_type, refs)
-        stored = dimensioning.to_stored_angle(self.sketch, refs, shown_value) if dim_type == "angle" else shown_value
-        with self.transaction(anchor=self._anchor_of(refs)):
-            if existing is not None:
-                self.sketch.set_constraint_value(existing.id, stored)
-                return_id = existing.id
-            else:
-                return_id = self.sketch.add_constraint(dim_type, list(refs), stored)
-        return return_id
+        with self.transaction(anchor=None if reference else self._anchor_of(refs), apply=not reference):
+            return self._set_dimension_in_place(dim_type, refs, shown_value, placement, reference)
+
+    def _set_dimension_in_place(
+        self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None, reference: bool
+    ) -> str:
+        existing = self.find_dimension(dim_type, refs, reference)
+        effective = placement if placement is not None else (existing.placement if existing else None)
+        stored = (
+            dimensioning.to_stored_angle(self.sketch, refs, shown_value, effective)
+            if dim_type == "angle"
+            else shown_value
+        )
+        if existing is not None:
+            self.sketch.set_constraint_value(existing.id, stored)
+            if placement is not None:
+                self.sketch.set_constraint_placement(existing.id, placement)
+            return existing.id
+        return self.sketch.add_constraint(dim_type, list(refs), stored, placement=placement, reference=reference)
+
+    def would_overdefine(self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None) -> bool:
+        """True when adding this (new) driving dimension would conflict with what is there."""
+        if not self.solve_ok or self.find_dimension(dim_type, refs) is not None:
+            return False
+        probe = self.sketch.copy()
+        try:
+            stored = (
+                dimensioning.to_stored_angle(probe, refs, shown_value, placement)
+                if dim_type == "angle"
+                else shown_value
+            )
+            probe.add_constraint(dim_type, list(refs), stored, placement=placement)
+            result = solve_sketch(probe, apply=False)
+        except SketchError:
+            return False
+        return result.status in ("inconsistent", "over_constrained")
+
+    def place_dimension(
+        self,
+        dim_type: str,
+        refs: tuple[str, ...],
+        shown_value: float,
+        placement: Vec2 | None,
+        ask_reference: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """Add a dimension; when it would over-define the sketch ``ask_reference`` decides.
+
+        ``True`` adds it as a reference (driven) dimension, ``False`` (or no
+        callback) adds nothing and returns ``None``.
+        """
+        if self.would_overdefine(dim_type, refs, shown_value, placement):
+            if ask_reference is None or not ask_reference():
+                return None
+            measured = dimensioning.measure(self.sketch, dim_type, refs, placement)
+            return self.set_dimension(dim_type, refs, measured, placement, reference=True)
+        return self.set_dimension(dim_type, refs, shown_value, placement)
+
+    def set_dimension_placement(self, constraint_id: str, placement: Vec2) -> None:
+        """Move a dimension's text/line (one undo step; used outside a drag)."""
+        with self.transaction(apply=False):
+            self.sketch.set_constraint_placement(constraint_id, placement)
+
+    def move_dimension(self, constraint_id: str, placement: Vec2) -> None:
+        """Placement change during a drag (``begin_drag``/``end_drag`` own the undo step)."""
+        self.sketch.set_constraint_placement(constraint_id, placement)
+
+    # -- property-manager edits (typed values) ---------------------------------------------
+
+    def set_line_length(self, line_id: str, length: float, ask_reference: Callable[[], bool] | None = None) -> str | None:
+        line = self.sketch.get(line_id)
+        assert isinstance(line, Line)
+        return self.place_dimension("distance", (line.p1, line.p2), length, None, ask_reference)
+
+    def set_line_angle(self, line_id: str, degrees: float) -> str:
+        """Angle of a line from +X: an angle dimension against a hidden fixed construction axis."""
+        line = self.sketch.get(line_id)
+        assert isinstance(line, Line)
+        degrees %= 360.0
+        stored = degrees if degrees <= 180.0 else 360.0 - degrees
+        start, end = self._xy(line.p1), self._xy(line.p2)
+        length = dist(start, end)
+        with self.transaction(anchor=line.p1):
+            # the angle dimension is unsigned: first swing the end to the requested side
+            # (above or below the axis), then let the solver set the exact value
+            radians = math.radians(degrees)
+            self.sketch.set_geometry(
+                points={line.p2: (start[0] + length * math.cos(radians), start[1] + length * math.sin(radians))}
+            )
+            axis = self._x_axis_line()
+            return self._set_dimension_in_place("angle", (line_id, axis), stored, None, False)
+
+    def _x_axis_line(self) -> str:
+        origin = self.ensure_origin()
+        sketch = self.sketch
+        fixed = {c.refs[0] for c in sketch.constraints if c.type == "fixed"}
+        for candidate in sketch.lines:
+            if candidate.construction and candidate.p1 == origin and candidate.p2 in fixed:
+                end = self._xy(candidate.p2)
+                if abs(end[0] - AXIS_REF_LENGTH) < 1e-9 and abs(end[1]) < 1e-9:
+                    return candidate.id
+        end_id = sketch.add_point(AXIS_REF_LENGTH, 0.0)
+        sketch.add_constraint("fixed", [end_id])
+        return sketch.add_line(origin, end_id, construction=True)
+
+    def move_point(self, point_id: str, x: float, y: float) -> None:
+        """Put a point at (x, y); the rest of the sketch follows its constraints."""
+        with self.transaction(anchor=point_id):
+            self.sketch.set_geometry(points={point_id: (x, y)})
 
     def _anchor_of(self, refs: tuple[str, ...]) -> str | None:
         """The point that stays put when a dimension on ``refs`` changes."""
@@ -431,39 +548,45 @@ class SketchWorkspace:
         for constraint in self.sketch.constraints:
             try:
                 label = self._label(constraint, mm_per_px, stacked, constraint.id in conflicts)
-            except (SketchError, dimensioning.DimensionError):
+            except (SketchError, dimensioning.DimensionError, AssertionError):
                 continue
             labels.append(label)
         return labels
 
     def _label(self, constraint: Constraint, mm_per_px: float, stacked: dict, conflicting: bool) -> Label:
         sketch = self.sketch
-        is_dimension = constraint.type in dimensioning.VALUE_TYPES
-        if is_dimension:
+        px = max(mm_per_px, 1e-9)
+        if constraint.type in dimensioning.VALUE_TYPES:
             text = dimensioning.dimension_text(sketch, constraint)
-            base = dimensioning.dimension_anchor(sketch, constraint)
-        else:
-            text = CONSTRAINT_GLYPHS.get(constraint.type, constraint.type)
-            anchors = [entity_anchor(sketch, ref) for ref in constraint.refs]
-            base = (sum(a[0] for a in anchors) / len(anchors), sum(a[1] for a in anchors) / len(anchors))
+            placement = constraint.placement
+            if placement is None:
+                placement = dimensioning.default_placement(sketch, constraint.type, constraint.refs, mm_per_px)
+                # automatic positions on the same spot are fanned out
+                key = (round(placement[0] / px / 6), round(placement[1] / px / 6))
+                slot = stacked.get(key, 0)
+                stacked[key] = slot + 1
+                if slot:
+                    shift = 0.7071 * 16.0 * slot * mm_per_px
+                    placement = (placement[0] + shift, placement[1] + shift)
+            shape = dimensioning.layout(sketch, constraint.type, constraint.refs, placement, text, mm_per_px)
+            return Label(constraint.id, text, shape.text_pos, True, conflicting, None, shape, constraint.reference)
+        anchors = [entity_anchor(sketch, ref) for ref in constraint.refs]
+        base = (sum(a[0] for a in anchors) / len(anchors), sum(a[1] for a in anchors) / len(anchors))
         offset = self._offset_direction(constraint)
-        key = (round(base[0] / max(mm_per_px, 1e-9) / 4), round(base[1] / max(mm_per_px, 1e-9) / 4))
+        key = (round(base[0] / px / 4), round(base[1] / px / 4))
         slot = stacked.get(key, 0)
         stacked[key] = slot + 1
-        distance_px = (20.0 if is_dimension else 17.0) + 16.0 * slot
+        distance_px = 17.0 + 16.0 * slot
         position = (base[0] + offset[0] * distance_px * mm_per_px, base[1] + offset[1] * distance_px * mm_per_px)
-        return Label(constraint.id, text, position, is_dimension, conflicting)
+        text = CONSTRAINT_GLYPHS.get(constraint.type, constraint.type)
+        return Label(constraint.id, text, position, False, conflicting, constraint.type)
 
     def _offset_direction(self, constraint: Constraint) -> Vec2:
-        """Unit direction a label is pushed away from its geometry (perpendicular to lines)."""
+        """Unit direction a glyph is pushed away from its geometry (perpendicular to lines)."""
         sketch = self.sketch
         first = sketch.entities.get(constraint.refs[0])
         direction: Vec2 | None = None
-        if constraint.type == "distance" and isinstance(first, Point):
-            second = sketch.entities.get(constraint.refs[1])
-            if isinstance(second, Point):
-                direction = (second.x - first.x, second.y - first.y)
-        elif isinstance(first, Line):
+        if isinstance(first, Line):
             a, b = xy(sketch, first.p1), xy(sketch, first.p2)
             direction = (b[0] - a[0], b[1] - a[1])
         if direction is None or math.hypot(*direction) < 1e-12:
@@ -472,11 +595,15 @@ class SketchWorkspace:
         return (-direction[1] / length, direction[0] / length)
 
     def label_hit(self, pos: Vec2, tol: float, mm_per_px: float) -> str | None:
-        """Id of the constraint whose label lies within ``tol`` mm of ``pos``."""
+        """Id of the constraint whose glyph or dimension lies within ``tol`` mm of ``pos``."""
         best: tuple[float, str] | None = None
         for label in self.labels(mm_per_px):
-            distance = dist(pos, label.position)
-            if distance <= tol and (best is None or distance < best[0]):
+            if label.shape is not None:
+                distance = dimensioning.shape_hit(label.shape, pos, tol)
+            else:
+                distance = dist(pos, label.position)
+                distance = distance if distance <= tol else None
+            if distance is not None and (best is None or distance < best[0]):
                 best = (distance, label.constraint_id)
         return best[1] if best else None
 

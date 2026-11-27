@@ -34,6 +34,8 @@ def test_specs_labels_are_chinese() -> None:
 
 def test_specs_expected_types() -> None:
     assert set(CONSTRAINT_SPECS) == {
+        "hdistance",
+        "vdistance",
         "coincident",
         "point_on",
         "midpoint",

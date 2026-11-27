@@ -104,9 +104,10 @@ def test_the_tree_menu_hides_and_shows_a_datum_plane_with_a_grey_icon(window, qa
     assert not window.viewport.scene.datum.is_plane_visible("right")
     assert not window.visibility_actions["right"].isChecked()
     assert item.foreground(0).color().name() == "#8c8c8c"
-    grey_icon = item.icon(0).pixmap(16, 16)
-    colors = {grey_icon.toImage().pixelColor(x, y).name() for x in range(16) for y in range(16)}
-    assert visible_icon != "" and "#aaaaaa" in colors
+    grey_icon = item.icon(0).pixmap(16, 16).toImage()
+    opaque = [grey_icon.pixelColor(x, y) for x in range(16) for y in range(16) if grey_icon.pixelColor(x, y).alpha() > 0]
+    assert visible_icon != "" and opaque
+    assert all(c.red() == c.green() == c.blue() for c in opaque)  # no colour left
     assert [a.text() for a in tree.build_context_menu(item).actions()] == ["顯示"]
     tree.build_context_menu(item).actions()[0].trigger()
     assert not window.controller.document.is_hidden("right")

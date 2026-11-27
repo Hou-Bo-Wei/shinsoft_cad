@@ -260,6 +260,8 @@ CONSTRAINT_SPECS: Mapping[str, ConstraintSpec] = MappingProxyType({
         value_required=True,
         value_min=0.0,
     ),
+    "hdistance": _specs("水平距離", (("point", "point"),), value_required=True, value_min=0.0),
+    "vdistance": _specs("垂直距離", (("point", "point"),), value_required=True, value_min=0.0),
     "angle": _specs(
         "角度",
         (("line", "line"),),
@@ -294,6 +296,10 @@ class Constraint:
     type: str
     refs: tuple[str, ...]
     value: float | None = None
+    #: Where the dimension's text/dimension line sits (sketch mm); display only.
+    placement: tuple[float, float] | None = None
+    #: A reference (driven) dimension only reports the measurement; the solver ignores it.
+    reference: bool = False
     kind: ClassVar[str] = "constraint"
 
     def __post_init__(self) -> None:
@@ -318,6 +324,14 @@ class Constraint:
         if self.value is not None:
             value = _check_number(self.value, f"約束 {self.id} 的 value")
             object.__setattr__(self, "value", value)
+        if self.placement is not None:
+            if not isinstance(self.placement, (tuple, list)) or len(self.placement) != 2:
+                raise SketchError(f"約束 {self.id} 的 placement 必須是 [x, y]，收到：{_short_repr(self.placement)}")
+            px = _check_number(self.placement[0], f"約束 {self.id} 的 placement[0]")
+            py = _check_number(self.placement[1], f"約束 {self.id} 的 placement[1]")
+            object.__setattr__(self, "placement", (px, py))
+        if not isinstance(self.reference, bool):
+            raise SketchError(f"約束 {self.id} 的 reference 必須是 true/false，收到：{_short_repr(self.reference)}")
 
 
 @dataclass(frozen=True)
@@ -718,6 +732,8 @@ class Sketch:
         refs: Any,
         value: float | None,
         cid: str | None = None,
+        placement: Any = None,
+        reference: Any = False,
     ) -> Constraint:
         if not isinstance(type, str) or type not in CONSTRAINT_SPECS:
             available = "、".join(sorted(CONSTRAINT_SPECS))
@@ -761,7 +777,7 @@ class Sketch:
         duplicate: Constraint | None = None
         key = frozenset(ref_ids)
         for existing in self._constraints.values():
-            if existing.type == type and frozenset(existing.refs) == key:
+            if existing.type == type and frozenset(existing.refs) == key and existing.reference == reference:
                 duplicate = existing
                 break
         if duplicate is not None:
@@ -784,12 +800,29 @@ class Sketch:
         else:
             if value is not None:
                 raise SketchError(f"約束 {type}（{spec.label}）不需要 value，收到：{_short_repr(value)}")
-        return Constraint(id=cid if cid is not None else self.new_id("cn"), type=type, refs=tuple(ref_ids), value=value)
+        if reference is True and not spec.value_required:
+            raise SketchError(f"約束 {type}（{spec.label}）不是尺寸，不能設為從動")
+        return Constraint(
+            id=cid if cid is not None else self.new_id("cn"),
+            type=type,
+            refs=tuple(ref_ids),
+            value=value,
+            placement=placement,
+            reference=reference,
+        )
 
-    def add_constraint(self, type: str, refs: Any, value: float | None = None) -> str:
+    def add_constraint(
+        self,
+        type: str,
+        refs: Any,
+        value: float | None = None,
+        *,
+        placement: Any = None,
+        reference: bool = False,
+    ) -> str:
         snapshot = self._snapshot_counters()
         try:
-            constraint = self._check_constraint(type, refs, value, None)
+            constraint = self._check_constraint(type, refs, value, None, placement, reference)
             return self._register_constraint(constraint)
         except SketchError:
             self._restore_counters(snapshot)
@@ -822,6 +855,22 @@ class Sketch:
             if not spec.max_exclusive and value > spec.value_max:
                 raise SketchError(f"約束 {id}（{spec.label}）的 value 必須 ≤ {spec.value_max}，收到：{value}")
         self._constraints[id] = replace(constraint, value=value)
+
+    def set_constraint_placement(self, id: str, placement: Any) -> None:
+        """Move a dimension's text (``None`` resets it to the automatic position)."""
+        constraint = self._constraints.get(id)
+        if constraint is None:
+            raise SketchError(f"找不到約束 id「{id}」")
+        self._constraints[id] = replace(constraint, placement=placement)
+
+    def set_constraint_reference(self, id: str, flag: bool) -> None:
+        """Switch a dimension between driving and reference (driven)."""
+        constraint = self._constraints.get(id)
+        if constraint is None:
+            raise SketchError(f"找不到約束 id「{id}」")
+        if flag and not CONSTRAINT_SPECS[constraint.type].value_required:
+            raise SketchError(f"約束 {id}（{CONSTRAINT_SPECS[constraint.type].label}）不是尺寸，不能設為從動")
+        self._constraints[id] = replace(constraint, reference=bool(flag))
 
     def set_construction(self, id: str, flag: bool) -> None:
         entity = self._entities.get(id)
@@ -1057,15 +1106,15 @@ class Sketch:
                 record["end"] = entity.end
                 record["construction"] = entity.construction
             entities.append(record)
-        constraints = [
-            {
-                "id": c.id,
-                "type": c.type,
-                "refs": list(c.refs),
-                "value": c.value,
-            }
-            for c in self._constraints.values()
-        ]
+        constraints = []
+        for c in self._constraints.values():
+            record_c: dict[str, Any] = {"id": c.id, "type": c.type, "refs": list(c.refs), "value": c.value}
+            # optional keys are written only when set, so older readers/files stay valid
+            if c.placement is not None:
+                record_c["placement"] = [c.placement[0], c.placement[1]]
+            if c.reference:
+                record_c["reference"] = True
+            constraints.append(record_c)
         return {
             "version": 1,
             "name": self._name,
@@ -1134,7 +1183,7 @@ class Sketch:
             missing_c = expected_c - set(record)
             if missing_c:
                 raise SketchError(f"constraints[{index}] 缺少鍵：{sorted(map(str, missing_c))}")
-            unknown_c = set(record) - expected_c
+            unknown_c = set(record) - expected_c - {"placement", "reference"}
             if unknown_c:
                 raise SketchError(f"constraints[{index}] 有未知鍵：{sorted(map(str, unknown_c))}")
             cid = record["id"]
@@ -1145,7 +1194,10 @@ class Sketch:
             if cid in sketch._constraints:
                 raise SketchError(f"constraints[{index}] 的 id「{cid}」重複")
             try:
-                constraint = sketch._check_constraint(record["type"], record["refs"], record["value"], cid)
+                constraint = sketch._check_constraint(
+                    record["type"], record["refs"], record["value"], cid,
+                    record.get("placement"), record.get("reference", False),
+                )
             except SketchError as exc:
                 raise SketchError(f"constraints[{index}] 無效：{exc}") from exc
             sketch._constraints[constraint.id] = constraint

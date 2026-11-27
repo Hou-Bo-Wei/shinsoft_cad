@@ -719,6 +719,21 @@ def _convert_constraint(
 
     ctype = constraint.type
     value = constraint.value
+    if constraint.reference:
+        return 0  # a reference (driven) dimension only measures
+    if ctype in ("hdistance", "vdistance") and value is not None and signature == ("point", "point"):
+        # Projected distance without a direction entity: a helper point shares one
+        # coordinate with each end, so |helper - first| is the axis-aligned distance.
+        # The helper has two unknowns and gets two constraints, so dof is unchanged.
+        x0, y0 = ctx.coords[refs[0]]
+        x1, y1 = ctx.coords[refs[1]]
+        helper = system.add_point_2d(x1 if ctype == "hdistance" else x0, y0 if ctype == "hdistance" else y1, wp)
+        first_axis = slvs.Constraint.HORIZONTAL if ctype == "hdistance" else slvs.Constraint.VERTICAL
+        second_axis = slvs.Constraint.VERTICAL if ctype == "hdistance" else slvs.Constraint.HORIZONTAL
+        system.add_constraint(int(first_axis), wp, 0.0, handle(0), helper, slvs.Entity.NONE, slvs.Entity.NONE)
+        system.add_constraint(int(second_axis), wp, 0.0, helper, handle(1), slvs.Entity.NONE, slvs.Entity.NONE)
+        system.distance(handle(0), helper, value, wp)
+        return 3
     if ctype == "coincident" and signature == ("point", "point"):
         system.coincident(handle(0), handle(1), wp)
         return 1

@@ -6,20 +6,23 @@ Mostly wiring: the document lives in ``DocumentController``, file dialogs in
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDialog,
     QDockWidget,
     QMainWindow,
     QTabWidget,
     QTextEdit,
-    QToolBar,
+    QVBoxLayout,
     QWidget,
 )
 
 import shincad
+from shincad.gui.actions import make_action
 from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
+from shincad.gui.command_manager import CommandManager
+from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import FeatureTree
 from shincad.gui.file_ui import FileUi
@@ -61,9 +64,10 @@ VIEW_SHORTCUTS = {
 class MainWindow(QMainWindow):
     """Top-level window with menus, docks and the 3D viewport."""
 
-    def __init__(self) -> None:
+    def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self.resize(1280, 800)
+        self._settings = settings
         self.controller = DocumentController(self)
         self.file_ui = FileUi(self, self.controller)
         self.file_ui.notify = lambda text: self.statusBar().showMessage(text, 5000)
@@ -72,56 +76,62 @@ class MainWindow(QMainWindow):
         self._build_central()
         self._build_docks()
         self._build_menus()
-        self._build_toolbar()
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
         self.picker = ModelPicker(self.viewport, self.selection, self.viewport_sync)
         self.viewport_sync.after_update.append(self.picker.refresh)
         self.picker.refresh()
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         self.sketch_editor = SketchEditor(self)
+        self._build_command_manager()
         self._connect_signals()
         self.statusBar().showMessage("就緒")
         self._refresh_state()
 
     def _build_central(self) -> None:
         self.viewport = ViewportWidget(self)
-        self.setCentralWidget(self.viewport)
+        # The command manager sits above the 3D view; the confirmation corner floats over it.
+        self.command_manager = CommandManager(self._settings)
+        central = QWidget()
+        column = QVBoxLayout(central)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.command_manager)
+        column.addWidget(self.viewport, 1)
+        self.setCentralWidget(central)
+        self.confirmation_corner = ConfirmationCorner(self.viewport)
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("檔案")
-        self.new_action = self._add_enabled(file_menu, "新建", self.file_ui.new)
-        self.new_action.setShortcut(QKeySequence.StandardKey.New)
-        self.open_action = self._add_enabled(file_menu, "開啟…", self.file_ui.open)
-        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
-        self.save_action = self._add_enabled(file_menu, "儲存", self.file_ui.save)
-        self.save_action.setShortcut(QKeySequence.StandardKey.Save)
-        self.save_as_action = self._add_enabled(file_menu, "另存新檔…", self.file_ui.save_as)
-        self.save_as_action.setShortcut("Ctrl+Shift+S")
+        self.new_action = self._add_enabled(file_menu, "新建", self.file_ui.new, "new", "建立新文件", ["Ctrl+N"])
+        self.open_action = self._add_enabled(file_menu, "開啟…", self.file_ui.open, "open", "開啟既有文件", ["Ctrl+O"])
+        self.save_action = self._add_enabled(file_menu, "儲存", self.file_ui.save, "save", "儲存目前的文件", ["Ctrl+S"])
+        self.save_as_action = self._add_enabled(
+            file_menu, "另存新檔…", self.file_ui.save_as, "save_as", "以新的檔名儲存", ["Ctrl+Shift+S"]
+        )
         file_menu.addSeparator()
-        self.export_action = self._add_enabled(file_menu, "匯出…", self.file_ui.export)
+        self.export_action = self._add_enabled(file_menu, "匯出…", self.file_ui.export, "export", "匯出 STL、STEP 或 OBJ")
         file_menu.addSeparator()
-        self._add_enabled(file_menu, "離開", self.close)
+        self._add_enabled(file_menu, "離開", self.close, "exit", "關閉 ShinCAD")
 
         edit_menu = self.menuBar().addMenu("編輯")
-        self.undo_action = self._add_enabled(edit_menu, "復原", self.controller.undo)
-        self.undo_action.setShortcut("Ctrl+Z")
-        self.redo_action = self._add_enabled(edit_menu, "重做", self.controller.redo)
-        self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.undo_action = self._add_enabled(edit_menu, "復原", self.controller.undo, "undo", "復原上一個動作", ["Ctrl+Z"])
+        self.redo_action = self._add_enabled(
+            edit_menu, "重做", self.controller.redo, "redo", "重做被復原的動作", ["Ctrl+Y", "Ctrl+Shift+Z"]
+        )
         edit_menu.addSeparator()
-        self.delete_action = self._add_enabled(edit_menu, "刪除特徵", self._delete_selected)
+        self.delete_action = self._add_enabled(edit_menu, "刪除特徵", self._delete_selected, "delete", "刪除特徵樹中選取的特徵")
 
         view_menu = self.menuBar().addMenu("檢視")
-        fit_action = self._add_enabled(view_menu, "適合視窗", self._fit_all)
-        fit_action.setShortcut("F")
+        self._add_enabled(view_menu, "適合視窗", self._fit_all, "fit_all", "讓模型填滿視窗", ["F"])
         standard_menu = view_menu.addMenu("標準視角")
         self.standard_view_actions: dict[str, QAction] = {}
         for name in STANDARD_VIEWS:
             action = self._add_enabled(
-                standard_menu, VIEW_LABELS[name], lambda checked=False, n=name: self.viewport.set_view(n)
+                standard_menu, VIEW_LABELS[name], lambda checked=False, n=name: self.viewport.set_view(n),
+                "iso_view" if name == "iso" else None, f"切換到{VIEW_LABELS[name]}", [VIEW_SHORTCUTS[name]],
             )
-            action.setShortcut(VIEW_SHORTCUTS[name])
             self.standard_view_actions[name] = action
-        self._add_enabled(view_menu, "等角視圖", self.viewport.iso_view)
+        self._add_enabled(view_menu, "等角視圖", self.viewport.iso_view, "iso_view", "切換到等角視圖")
 
         # What is shown is document state (saved with the file, not undoable): the
         # actions run ``datum_visibility_set`` and follow ``controller.view_changed``.
@@ -138,37 +148,53 @@ class MainWindow(QMainWindow):
             self.visibility_actions[token] = action
 
         insert_menu = self.menuBar().addMenu("插入")
-        self.sketch_action = self._add_enabled(insert_menu, "草圖", lambda: self.sketch_editor.insert_sketch())
+        self.sketch_action = self._add_enabled(
+            insert_menu, "草圖", lambda: self.sketch_editor.insert_sketch(), "sketch",
+            "在選取的平面或面上開始畫草圖",
+        )
         self.extrude_boss_action = self._add_enabled(
-            insert_menu, "伸長填料", lambda: self.insert_extrude("add")
+            insert_menu, "伸長填料", lambda: self.insert_extrude("add"), "extrude_boss", "把選取的草圖伸長成實體"
         )
         self.extrude_cut_action = self._add_enabled(
-            insert_menu, "伸長除料", lambda: self.insert_extrude("cut")
+            insert_menu, "伸長除料", lambda: self.insert_extrude("cut"), "extrude_cut", "用選取的草圖在實體上切出凹槽"
         )
         reference_menu = insert_menu.addMenu("參考幾何")
-        self.ref_plane_action = self._add_enabled(reference_menu, "基準面…", self.insert_reference_plane)
-        self.ref_axis_action = self._add_enabled(reference_menu, "基準軸…", self.insert_reference_axis)
+        self.ref_plane_action = self._add_enabled(
+            reference_menu, "基準面…", self.insert_reference_plane, "ref_plane", "建立偏移或旋轉角度的基準面"
+        )
+        self.ref_axis_action = self._add_enabled(
+            reference_menu, "基準軸…", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
+        )
 
         tools_menu = self.menuBar().addMenu("工具")
         self.ai_settings_action = self._add_enabled(
-            tools_menu, "AI 助手設定…", self.open_ai_settings
+            tools_menu, "AI 助手設定…", self.open_ai_settings, "ai", "設定 Claude 金鑰與模型"
         )
 
         help_menu = self.menuBar().addMenu("說明")
-        self._add_enabled(help_menu, "關於", self._about)
+        self._add_enabled(help_menu, "關於", self._about, "info", "顯示版本資訊")
 
-    def _add_enabled(self, menu, text: str, slot) -> QAction:
-        action = QAction(text, self)
-        action.triggered.connect(slot)
+    def _add_enabled(
+        self, menu, text: str, slot, icon_name: str | None = None, description: str = "",
+        shortcuts: list[str] | None = None,
+    ) -> QAction:
+        if icon_name:
+            action = make_action(self, text, icon_name, description, slot, shortcuts)
+        else:
+            action = make_action(self, text, "", description, slot, shortcuts)
         menu.addAction(action)
         return action
 
-    def _build_toolbar(self) -> None:
-        self.insert_toolbar = QToolBar("插入", self)
-        self.insert_toolbar.setObjectName("插入")
-        for action in (self.sketch_action, self.extrude_boss_action, self.extrude_cut_action):
-            self.insert_toolbar.addAction(action)
-        self.addToolBar(self.insert_toolbar)
+    def _build_command_manager(self) -> None:
+        """The tabbed icon bar: 特徵, 草圖 (the sketch editor's actions) and 參考幾何."""
+        manager = self.command_manager
+        manager.add_tab(
+            "特徵",
+            [self.sketch_action, None, self.extrude_boss_action, self.extrude_cut_action, None, self.undo_action, self.redo_action],
+        )
+        manager.add_tab("草圖", [self.sketch_action, None, *self.sketch_editor.command_items])
+        manager.add_tab("參考幾何", [self.ref_plane_action, self.ref_axis_action])
+        manager.set_current_tab("特徵")
 
     def _build_docks(self) -> None:
         self.feature_tree = FeatureTree(self.controller)
@@ -207,9 +233,36 @@ class MainWindow(QMainWindow):
         self.feature_tree.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
         self.feature_tree.selection_changed.connect(self._sync_selected_sketch)
         self.sketch_editor.mode_changed.connect(self._refresh_state)
+        self.sketch_editor.mode_changed.connect(self._on_sketch_mode_changed)
+        self.confirmation_corner.confirmed.connect(self._corner_confirmed)
+        self.confirmation_corner.cancelled.connect(self._corner_cancelled)
+        self.property_panel.mode_changed.connect(self._update_confirmation_corner)
         self.sketch_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
         self.controller.view_changed.connect(self._sync_visibility_actions)
         self._sync_visibility_actions()
+
+    # -- command manager and confirmation corner --------------------------------------------
+
+    def _on_sketch_mode_changed(self, active: bool) -> None:
+        """Entering a sketch shows the 草圖 tab; leaving it returns to 特徵."""
+        self.command_manager.set_current_tab("草圖" if active else "特徵")
+        self._update_confirmation_corner()
+
+    def _update_confirmation_corner(self) -> None:
+        """✓ / ✗ at the viewport's top-right while a sketch or a feature form is open."""
+        self.confirmation_corner.set_open(self.sketch_editor.active or self.property_panel.mode != "idle")
+
+    def _corner_confirmed(self) -> None:
+        if self.sketch_editor.active:
+            self.sketch_editor.confirm()
+        else:
+            self.property_panel.apply()
+
+    def _corner_cancelled(self) -> None:
+        if self.sketch_editor.active:
+            self.sketch_editor.cancel()
+        else:
+            self.property_panel.cancel()
 
     # -- document-driven UI state --------------------------------------------------------
 

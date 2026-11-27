@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QInputDialog, QMenu, QStyle, QTreeWidget, QTreeWidgetItem, QWidget
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent, QPixmap
+from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
 from shincad.core.features import get_feature_type
 from shincad.gui.document_controller import DocumentController
+from shincad.gui.icons import faded_icon, icon, overlay_icon
 
 KIND_ROLE = int(Qt.ItemDataRole.UserRole)
 VALUE_ROLE = KIND_ROLE + 1
@@ -36,47 +37,36 @@ Key = tuple[str, str]
 REFERENCE_TYPES = ("ref_plane", "ref_axis")
 
 _ICON_SIZE = 16
-_PLANE_COLORS = {"top": (60, 110, 200), "front": (40, 150, 70), "right": (210, 120, 30)}
-_REF_COLORS = {"ref_plane": (30, 140, 150), "ref_axis": (150, 60, 190)}
+
+#: Icon of each datum item of the tree (kind, value) -> icon name.
+_DATUM_ICONS = {
+    (KIND_ORIGIN, ""): "origin",
+    (KIND_PLANE, "top"): "plane_top",
+    (KIND_PLANE, "front"): "plane_front",
+    (KIND_PLANE, "right"): "plane_right",
+}
+
+
+def feature_icon_name(type_name: str, params: dict | None = None) -> str:
+    """Icon name of a feature type ('' for types without an icon)."""
+    if type_name == "extrude":
+        return "extrude_cut" if (params or {}).get("mode") == "cut" else "extrude_boss"
+    return {"sketch": "sketch", "ref_plane": "ref_plane", "ref_axis": "ref_axis"}.get(type_name, "")
 
 
 def blank_icon() -> QIcon:
-    """Transparent icon: keeps feature rows aligned with the datum rows that have icons."""
+    """Transparent icon: keeps rows aligned with the ones that have icons."""
     pixmap = QPixmap(_ICON_SIZE, _ICON_SIZE)
     pixmap.fill(Qt.GlobalColor.transparent)
     return QIcon(pixmap)
 
 
 def datum_icon(kind: str, name: str = "", hidden: bool = False) -> QIcon:
-    """Small drawn icon of a datum item; grey when the item is hidden."""
-    pixmap = QPixmap(_ICON_SIZE, _ICON_SIZE)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    if hidden:
-        rgb = (170, 170, 170)
-    elif kind in ("plane", "ref_plane"):
-        rgb = _PLANE_COLORS.get(name, _REF_COLORS["ref_plane"])
-    elif kind == "origin":
-        rgb = (200, 170, 20)
-    else:
-        rgb = _REF_COLORS["ref_axis"]
-    color = QColor(*rgb)
-    painter.setPen(QPen(color, 1.5))
-    if kind in ("plane", "ref_plane"):
-        fill = QColor(*rgb, 70)
-        painter.setBrush(fill)
-        painter.drawPolygon(QPolygonF([QPointF(3, 12), QPointF(10, 12), QPointF(14, 4), QPointF(7, 4)]))
-    elif kind == "origin":
-        painter.setBrush(color)
-        painter.drawEllipse(QPointF(8, 8), 3.5, 3.5)
-    else:
-        pen = QPen(color, 1.5)
-        pen.setStyle(Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        painter.drawLine(QPointF(2, 13), QPointF(14, 3))
-    painter.end()
-    return QIcon(pixmap)
+    """Icon of a datum item or reference feature; faded when the item is hidden."""
+    icon_name = _DATUM_ICONS.get((kind, name)) or {"ref_plane": "ref_plane", "ref_axis": "ref_axis"}.get(kind, "")
+    if not icon_name:
+        return blank_icon()
+    return faded_icon(icon_name) if hidden else icon(icon_name)
 
 
 def _ask_name(parent: QWidget, current: str) -> str | None:
@@ -119,6 +109,7 @@ class FeatureTree(QTreeWidget):
         super().__init__(parent)
         self.controller = controller
         self.setHeaderHidden(True)
+        self.setIconSize(QSize(20, 20))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu_requested)
         self.currentItemChanged.connect(lambda *_: self.selection_changed.emit())
@@ -146,6 +137,7 @@ class FeatureTree(QTreeWidget):
     def _fill(self, part) -> None:  # type: ignore[no-untyped-def]
         root = QTreeWidgetItem(self, [part.name])
         root.setData(0, KIND_ROLE, KIND_PART)
+        root.setIcon(0, icon("part"))
         document = self.controller.document
         for kind, value, text in DATUM_ITEMS:
             item = QTreeWidgetItem(root, [text])
@@ -164,6 +156,7 @@ class FeatureTree(QTreeWidget):
     def _add_rollback_marker(self, root: QTreeWidgetItem) -> None:
         marker = QTreeWidgetItem(root, [ROLLBACK_TEXT])
         marker.setData(0, KIND_ROLE, KIND_ROLLBACK)
+        marker.setIcon(0, icon("rollback"))
         marker.setForeground(0, _GREY)
 
     def _add_feature(self, root: QTreeWidgetItem, part, feature) -> None:  # type: ignore[no-untyped-def]
@@ -177,7 +170,8 @@ class FeatureTree(QTreeWidget):
         item = QTreeWidgetItem(root, [text])
         item.setData(0, KIND_ROLE, KIND_FEATURE)
         item.setData(0, VALUE_ROLE, feature.id)
-        item.setIcon(0, blank_icon())
+        base = feature_icon_name(feature.type, feature.params)
+        item.setIcon(0, icon(base) if base else blank_icon())
         if feature.type in REFERENCE_TYPES:
             hidden = self.feature_hidden(feature.id)
             item.setIcon(0, datum_icon(feature.type, "", hidden))
@@ -185,8 +179,10 @@ class FeatureTree(QTreeWidget):
                 item.setForeground(0, _GREY)
         if state in ("suppressed", "rolled_back"):
             item.setForeground(0, _GREY)
+            if base:
+                item.setIcon(0, overlay_icon(base, "status_suppressed") if state == "suppressed" else faded_icon(base))
         elif state == "error":
-            item.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxCritical))
+            item.setIcon(0, overlay_icon(base, "status_error") if base else icon("status_error"))
             item.setForeground(0, _RED)
             tooltip = f"重建失敗：{status.message}"
         item.setToolTip(0, tooltip)
