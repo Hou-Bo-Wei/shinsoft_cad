@@ -91,7 +91,7 @@ def test_no_key_means_no_network(method: str, monkeypatch: pytest.MonkeyPatch) -
                     next(target.stream(ASK))
                 else:
                     getattr(target, method)()
-            assert "AI 設定" in str(info.value)
+            assert "AI 助手設定" in str(info.value)
         assert attempts == []
         assert server.requests == []
 

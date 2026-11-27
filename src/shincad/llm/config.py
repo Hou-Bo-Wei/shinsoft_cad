@@ -498,7 +498,7 @@ def save_config(config: LlmConfig, path: str | Path | None = None, *, include_ke
     A Claude key is never written: include_key=True with one raises ValueError.
     """
     if include_key and config._holds_claude_key():
-        raise ValueError("Claude API 金鑰不可寫入設定檔；請在「AI 設定」儲存，金鑰會加密保存")
+        raise ValueError("Claude API 金鑰不可寫入設定檔；請在「AI 助手設定」儲存，金鑰會加密保存")
     file_path = Path(path) if path is not None else default_config_path()
     data = config.to_dict(include_key=include_key)
     file_path.parent.mkdir(parents=True, exist_ok=True)

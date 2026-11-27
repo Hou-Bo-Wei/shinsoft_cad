@@ -171,11 +171,35 @@ def _merge_pieces(pieces: list[cadquery.Shape]) -> cadquery.Shape:
         raise KernelError("拉伸結果無效")
     if not result.Solids() or result.Volume() <= _TOL:
         raise KernelError("拉伸結果為空（沒有剩餘實體）")
+    if len(pieces) > 1:
+        _check_union_bounds(pieces, result)
     # every piece is a profile the user drew, however small next to the others
     filtered = _filter_degenerate_solids(result, keep_small_solids=True)
     if filtered is None:
         raise KernelError("拉伸結果為空（沒有剩餘實體）")
     return _unwrap_single_solid(filtered)
+
+
+def _check_union_bounds(pieces: list[cadquery.Shape], result: cadquery.Shape) -> None:
+    """A union is at least its largest piece and at most the sum of all pieces.
+
+    The n-ary fuse of overlapping profiles has no single partner boolean to
+    check against (see ``booleans``), so only these bounds are enforced.
+    """
+    from shincad.kernel.volume import measure_volume
+
+    estimates = [measure_volume(piece) for piece in pieces]
+    total = measure_volume(result)
+    slack = 10.0 * (total.error + sum(e.error for e in estimates)) + 1e-9 * sum(
+        abs(e.value) for e in estimates
+    )
+    largest = max(e.value for e in estimates)
+    summed = sum(e.value for e in estimates)
+    if not (largest - slack <= total.value <= summed + slack):
+        raise KernelError(
+            "拉伸聯集結果檢查失敗：幾何核心產生的實體體積不合理"
+            f"（{total.value:.6g} mm³，應介於 {largest:.6g} 與 {summed:.6g} mm³ 之間）"
+        )
 
 
 def _target_range(
@@ -325,10 +349,15 @@ def intersection_volume(a: cadquery.Shape, b: cadquery.Shape) -> float:
     """Shared material volume of ``a`` and ``b``; 0.0 when disjoint or touching.
 
     Raises KernelError when the kernel cannot determine it, so that a failed
-    check is never mistaken for "nothing in common".
+    check is never mistaken for "nothing in common". The volume comes from
+    :func:`shincad.kernel.volume.measure_volume` (``Shape.Volume()`` is off by
+    up to 1e-3 of the solid on B-spline trimmed faces), and the common is
+    cached so that a following ``booleans.cut(a, b)`` reuses it for its check.
     """
+    from shincad.kernel.booleans import common_volume
+
     try:
-        total = sum(float(solid.Volume()) for solid in a.intersect(b).Solids())
+        total = common_volume(a, b).value
     except Exception as exc:
         raise KernelError(f"交集體積計算失敗：{exc}") from exc
     if not math.isfinite(total):

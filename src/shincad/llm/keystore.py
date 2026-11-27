@@ -223,7 +223,7 @@ def _read_record() -> tuple[str, datetime] | None:
             return record
         failure = (
             f"API 金鑰檔 {path} 已損毀或無法解密（可能來自其他電腦或其他使用者）。"
-            "請到「AI 設定」重新輸入金鑰。"
+            "請到「AI 助手設定」重新輸入金鑰。"
         )
     raise KeyStoreError(failure)
 

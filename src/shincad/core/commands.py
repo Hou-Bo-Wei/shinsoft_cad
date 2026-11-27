@@ -58,13 +58,24 @@ class CommandResult:
 
 @dataclass
 class CommandSpec:
-    """One command: name, description, schema and handler."""
+    """One command: name, description, schema and handler.
+
+    ``touches_files``: the command reads or writes the file system; such
+    commands are never offered to the LLM (``tool_schemas`` skips them).
+
+    ``feature_type_variants``: the schema has a ``type`` property naming a
+    feature type and a ``params`` object holding that type's parameters. Tool
+    generators may then publish one variant per feature type, with ``type``
+    fixed and ``params`` described by the feature type's own schema.
+    """
 
     name: str
     description: str
     label: str
     schema: dict | Callable[[], dict]
     handler: Callable[["Document", dict], dict | None]
+    touches_files: bool = False
+    feature_type_variants: bool = False
 
     def get_schema(self) -> dict:
         """Resolve the schema; callables are invoked lazily."""
@@ -104,9 +115,11 @@ class CommandRegistry:
         return list(self._specs.values())
 
     def tool_schemas(self) -> list[dict]:
-        """OpenAI-compatible tool schemas, one dict per command."""
+        """OpenAI-compatible tool schemas, one per command (file commands excluded)."""
         tools: list[dict] = []
         for spec in self._specs.values():
+            if spec.touches_files:
+                continue
             schema = spec.get_schema()
             if not isinstance(schema, dict):
                 raise TypeError(f"command {spec.name!r}: schema must be a dict")

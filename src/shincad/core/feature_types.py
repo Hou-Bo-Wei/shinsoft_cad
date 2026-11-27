@@ -114,16 +114,24 @@ def _build_cylinder(ctx: BuildContext) -> cadquery.Shape:
     return _combine(ctx, cylinder, mode)
 
 
+_NUMBER_OR_EXPR = "數值（mm）或引用零件參數的運算式字串（例如 \"w/2\"）"
+_MODE = {
+    "type": "string",
+    "enum": ["add", "cut"],
+    "default": "add",
+    "description": "add：與既有實體聯集；cut：從既有實體切除（需要先有實體）",
+}
+
 _BOX_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "dx": {"type": ["number", "string"]},
-        "dy": {"type": ["number", "string"]},
-        "dz": {"type": ["number", "string"]},
-        "x": {"type": ["number", "string"], "default": 0},
-        "y": {"type": ["number", "string"], "default": 0},
-        "z": {"type": ["number", "string"], "default": 0},
-        "mode": {"type": "string", "enum": ["add", "cut"], "default": "add"},
+        "dx": {"type": ["number", "string"], "description": "X 方向長度，正數；" + _NUMBER_OR_EXPR},
+        "dy": {"type": ["number", "string"], "description": "Y 方向長度，正數；" + _NUMBER_OR_EXPR},
+        "dz": {"type": ["number", "string"], "description": "Z 方向長度（高度），正數；" + _NUMBER_OR_EXPR},
+        "x": {"type": ["number", "string"], "default": 0, "description": "最小角落的 X 座標"},
+        "y": {"type": ["number", "string"], "default": 0, "description": "最小角落的 Y 座標"},
+        "z": {"type": ["number", "string"], "default": 0, "description": "最小角落的 Z 座標"},
+        "mode": _MODE,
     },
     "required": ["dx", "dy", "dz"],
     "additionalProperties": False,
@@ -132,20 +140,37 @@ _BOX_SCHEMA: dict[str, Any] = {
 _CYLINDER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "radius": {"type": ["number", "string"]},
-        "height": {"type": ["number", "string"]},
-        "x": {"type": ["number", "string"], "default": 0},
-        "y": {"type": ["number", "string"], "default": 0},
-        "z": {"type": ["number", "string"], "default": 0},
-        "axis": {"type": "string", "enum": ["x", "y", "z"], "default": "z"},
-        "mode": {"type": "string", "enum": ["add", "cut"], "default": "add"},
+        "radius": {"type": ["number", "string"], "description": "半徑，正數；" + _NUMBER_OR_EXPR},
+        "height": {"type": ["number", "string"], "description": "沿 axis 正方向的高度，正數；" + _NUMBER_OR_EXPR},
+        "x": {"type": ["number", "string"], "default": 0, "description": "底面圓心的 X 座標"},
+        "y": {"type": ["number", "string"], "default": 0, "description": "底面圓心的 Y 座標"},
+        "z": {"type": ["number", "string"], "default": 0, "description": "底面圓心的 Z 座標"},
+        "axis": {
+            "type": "string",
+            "enum": ["x", "y", "z"],
+            "default": "z",
+            "description": "圓柱軸向；從底面圓心往該軸正方向長出 height",
+        },
+        "mode": _MODE,
     },
     "required": ["radius", "height"],
     "additionalProperties": False,
 }
 
-_BOX = FeatureType(name="box", label="方塊", schema=_BOX_SCHEMA, build=_build_box)
-_CYLINDER = FeatureType(name="cylinder", label="圓柱", schema=_CYLINDER_SCHEMA, build=_build_cylinder)
+_BOX = FeatureType(
+    name="box",
+    label="方塊",
+    schema=_BOX_SCHEMA,
+    build=_build_box,
+    description="軸對齊方塊，範圍 x..x+dx、y..y+dy、z..z+dz（預設角落在原點）。",
+)
+_CYLINDER = FeatureType(
+    name="cylinder",
+    label="圓柱",
+    schema=_CYLINDER_SCHEMA,
+    build=_build_cylinder,
+    description="圓柱：底面圓心在 (x, y, z)，沿 axis 正方向長 height；mode=cut 可打圓孔。",
+)
 
 
 def register_builtin_features() -> None:

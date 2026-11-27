@@ -412,12 +412,12 @@ def _status_error(exc: anthropic.APIStatusError, secret: Secret, model: str) -> 
     if status == 401:
         return make(
             LlmAuthError,
-            "Claude API 金鑰無效或已過期（HTTP 401）。請到「AI 設定」更新 API 金鑰。",
+            "Claude API 金鑰無效或已過期（HTTP 401）。請到「AI 助手設定」更新 API 金鑰。",
         )
     if status == 403:
         return make(
             LlmAuthError,
-            "Claude API 拒絕存取（HTTP 403）：此金鑰沒有權限。請到「AI 設定」確認或更新 API 金鑰。",
+            "Claude API 拒絕存取（HTTP 403）：此金鑰沒有權限。請到「AI 助手設定」確認或更新 API 金鑰。",
         )
     if status == 402:
         return make(LlmRequestError, "Anthropic 帳戶的付款或額度有問題（HTTP 402）。")
@@ -425,7 +425,7 @@ def _status_error(exc: anthropic.APIStatusError, secret: Secret, model: str) -> 
         shown = secret.scrub(model)
         return make(
             LlmRequestError,
-            f"找不到模型或資源（HTTP 404，模型：{shown}）。請在「AI 設定」確認模型名稱。",
+            f"找不到模型或資源（HTTP 404，模型：{shown}）。請在「AI 助手設定」確認模型名稱。",
         )
     if status == 408:
         return make(LlmTimeoutError, "Claude API 回報請求逾時（HTTP 408）。")

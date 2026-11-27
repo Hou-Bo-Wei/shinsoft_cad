@@ -74,8 +74,23 @@ def test_status_mapping(status: int, error_type: str, expected: type) -> None:
 
 def test_401_tells_the_user_to_update_the_key() -> None:
     error, _ = _fail(api_error(401, "authentication_error", "invalid x-api-key"))
-    for expected in ("金鑰", "無效", "過期", "AI 設定", "更新"):
+    for expected in ("金鑰", "無效", "過期", "AI 助手設定", "更新"):
         assert expected in str(error)
+
+
+@pytest.mark.parametrize(
+    "behavior",
+    [
+        api_error(401, "authentication_error"),
+        api_error(403, "permission_error"),
+        api_error(404, "not_found_error"),
+        sse([("error", {"type": "error", "error": {"type": "authentication_error", "message": "x"}})]),
+    ],
+    ids=["401", "403", "404", "in-stream"],
+)
+def test_messages_name_the_settings_dialog(behavior) -> None:
+    error, _ = _fail(behavior)
+    assert "「AI 助手設定」" in str(error)
 
 
 def test_rate_limit_carries_retry_after() -> None:
@@ -199,7 +214,7 @@ def test_model_queries_map_auth_errors(method: str) -> None:
     with FakeClaude(api_error(401, "authentication_error")) as server:
         with pytest.raises(LlmAuthError) as info:
             getattr(make_client(server), method)()
-    assert "AI 設定" in str(info.value)
+    assert "AI 助手設定" in str(info.value)
 
 
 # ------------------------------------------------------------------- secrecy

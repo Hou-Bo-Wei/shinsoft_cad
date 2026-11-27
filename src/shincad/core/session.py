@@ -337,6 +337,22 @@ class Session:
         if before is not None:
             self._restore(before)
 
+    def revert_in_group(self, snapshot: dict) -> None:
+        """Restore ``snapshot`` (a ``document.to_dict()`` taken inside the open group).
+
+        Takes back commands that already succeeded within the group without
+        closing it; the group's undo entry then ends at the restored state.
+        """
+        state = self._group
+        if state is None:
+            raise RuntimeError("沒有進行中的群組，無法在群組內復原")
+        self._restore(snapshot)
+        if state.before is None:
+            return
+        restored = self.document.to_dict()
+        state.after = restored
+        state.changed = restored != state.before
+
     @contextmanager
     def group(self, label: str) -> Iterator[None]:
         """Context manager; exceptions inside do not undo completed commands."""

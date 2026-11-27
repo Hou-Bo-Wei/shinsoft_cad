@@ -211,7 +211,7 @@ class ClaudeAccumulator:
         kind = str(error.get("type") or "unknown")
         detail = self._secret.scrub(str(error.get("message") or "（未附訊息）"))[:300]
         cls = _STREAM_ERRORS.get(kind, LlmServerError)
-        hint = "請到「AI 設定」確認或更新 API 金鑰。" if cls is LlmAuthError else ""
+        hint = "請到「AI 助手設定」確認或更新 API 金鑰。" if cls is LlmAuthError else ""
         return cls(
             f"Claude 在串流中回報錯誤（{self._secret.scrub(kind)[:60]}）：{detail}{hint}"
         )

@@ -95,13 +95,13 @@ def _transport(cancel: threading.Event | None) -> ModuleType:
 def _key_problem(secret: Secret, config: LlmConfig) -> str | None:
     value = secret.reveal()
     if not value:
-        return "尚未設定 Claude API 金鑰。請到「AI 設定」輸入 API 金鑰。"
+        return "尚未設定 Claude API 金鑰。請到「AI 助手設定」輸入 API 金鑰。"
     if not value.isascii() or not value.isprintable() or any(c.isspace() for c in value):
-        return "Claude API 金鑰格式不正確（含有空白、換行或非半形字元）。請到「AI 設定」重新輸入。"
+        return "Claude API 金鑰格式不正確（含有空白、換行或非半形字元）。請到「AI 助手設定」重新輸入。"
     if not value.startswith(ANTHROPIC_KEY_PREFIX):
         for name in {config.api_key_env, "LITELLM_API_KEY"}:
             if name and os.environ.get(name, "").strip() == value:
-                return "這把金鑰是 OpenAI 相容閘道的金鑰，不會傳給 Anthropic。請到「AI 設定」輸入 Claude 金鑰。"
+                return "這把金鑰是 OpenAI 相容閘道的金鑰，不會傳給 Anthropic。請到「AI 助手設定」輸入 Claude 金鑰。"
     return None
 
 

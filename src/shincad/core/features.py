@@ -208,6 +208,12 @@ class FeatureType:
     ``produces_geometry`` is False for feature types that only record data
     (e.g. a sketch); their build never sees shape combination and a
     successful build keeps the current shape unchanged.
+
+    ``description`` (zh-TW) explains what the type builds and how its
+    parameters place geometry; it is shown to the LLM with the schema.
+    ``tool_schema`` optionally replaces ``schema`` in LLM tool definitions when
+    the parameters need more structure spelled out than validation checks
+    (validation always uses ``schema``).
     """
 
     name: str
@@ -215,6 +221,12 @@ class FeatureType:
     schema: dict
     build: Callable[[BuildContext], Any]
     produces_geometry: bool = True
+    description: str = ""
+    tool_schema: dict | None = None
+
+    def documented_schema(self) -> dict:
+        """The schema to show the LLM: ``tool_schema`` when given, else ``schema``."""
+        return self.tool_schema if self.tool_schema is not None else self.schema
 
 
 _REGISTRY: dict[str, FeatureType] = {}

@@ -20,7 +20,9 @@ from shincad.core.params import ParameterError
 from shincad.core.schema import SchemaError, apply_defaults, validate
 from shincad.kernel.errors import KernelError
 from shincad.kernel.extrude import extrude_faces, intersection_volume
-from shincad.sketch.model import Sketch
+from shincad.kernel.volume import measure_volume
+from shincad.sketch.model import CONSTRAINT_SPECS, Sketch
+from shincad.sketch.plane import SketchPlane
 from shincad.sketch.profiles import sketch_to_faces
 
 __all__ = ["register_sketch_features"]
@@ -50,6 +52,199 @@ _NEEDED_KEYS: dict[str, tuple[str, ...]] = {
     "through_all_both": (),
 }
 
+_VEC3 = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+_ID = {"type": "string", "minLength": 1}
+_PLANE_NAMES = ("top", "front", "right")
+
+
+def _closed_object(properties: dict) -> dict:
+    """An object holding exactly ``properties``, all of them required."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+_ENTITY_PROPERTIES: dict[str, dict] = {
+    "x": {"type": "number"},
+    "y": {"type": "number"},
+    "p1": _ID,
+    "p2": _ID,
+    "center": _ID,
+    "radius": {"type": "number", "exclusiveMinimum": 0},
+    "start": _ID,
+    "end": _ID,
+    "construction": {"type": "boolean"},
+}
+# The keys of each kind: Sketch.from_dict requires all of them and no others.
+_ENTITY_KEYS: dict[str, tuple[str, ...]] = {
+    "point": ("x", "y"),
+    "line": ("p1", "p2", "construction"),
+    "circle": ("center", "radius", "construction"),
+    "arc": ("center", "start", "end", "construction"),
+}
+
+
+def _entity_schema() -> dict:
+    branches = [
+        _closed_object(
+            {
+                "kind": {"type": "string", "enum": [kind]},
+                "id": _ID,
+                **{key: _ENTITY_PROPERTIES[key] for key in keys},
+            }
+        )
+        for kind, keys in _ENTITY_KEYS.items()
+    ]
+    return {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": list(_ENTITY_KEYS)},
+            "id": _ID,
+            **_ENTITY_PROPERTIES,
+        },
+        "required": ["kind", "id"],
+        "additionalProperties": False,
+        "anyOf": branches,
+    }
+
+
+def _plane_schema() -> dict:
+    name = {"type": "string", "enum": list(_PLANE_NAMES)}
+    trio = {"origin": _VEC3, "x_dir": _VEC3, "y_dir": _VEC3}
+    branches = [_closed_object({"name": name}), _closed_object(dict(trio))]
+    # A stored standard plane carries the name and its exact vectors together.
+    for plane_name in _PLANE_NAMES:
+        stored = SketchPlane.named(plane_name).to_dict()
+        branches.append(_closed_object({key: {"enum": [value]} for key, value in stored.items()}))
+    return {
+        "type": "object",
+        "description": (
+            "草圖平面，二選一：(1) 標準平面只給 {\"name\": \"top\"|\"front\"|\"right\"}；"
+            "(2) 偏移或傾斜的平面給 origin、x_dir、y_dir 三個 3D 向量（三個都要給，不要給 name）。"
+            "top＝XY 平面（草圖 x→世界 X、草圖 y→世界 Y，法向 +Z）；"
+            "front＝XZ 平面（草圖 x→世界 X、草圖 y→世界 Z，法向 −Y）；"
+            "right＝YZ 平面（草圖 x→世界 Y、草圖 y→世界 Z，法向 +X）。"
+            "x_dir 與 y_dir 不可為零向量且須正交（誤差 1e-9 內），法向＝x_dir × y_dir。"
+            "例如高度 40 的水平面：{\"origin\": [0, 0, 40], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}。"
+            "讀回的標準平面同時帶 name 與三向量（兩者必須完全一致），可原樣寫回。"
+        ),
+        "properties": {"name": name, **trio},
+        "additionalProperties": False,
+        "anyOf": branches,
+    }
+
+
+def _constraint_value_schema(spec) -> dict:
+    if not spec.value_required:
+        return {"type": "null"}
+    schema: dict = {"type": "number"}
+    if spec.value_min is not None:
+        schema["exclusiveMinimum" if spec.min_exclusive else "minimum"] = spec.value_min
+    if spec.value_max is not None:
+        schema["exclusiveMaximum" if spec.max_exclusive else "maximum"] = spec.value_max
+    return schema
+
+
+def _constraint_rule(name: str, spec) -> str:
+    """One line of the description: reference forms and value of a constraint type."""
+    refs = " 或 ".join(
+        "[" + ", ".join("|".join(sorted(kinds)) for kinds in signature) + "]"
+        for signature in spec.signatures
+    )
+    if not spec.value_required:
+        value = "value 給 null"
+    else:
+        bounds = []
+        if spec.value_min is not None:
+            bounds.append(f"{'>' if spec.min_exclusive else '≥'} {spec.value_min:g}")
+        if spec.value_max is not None:
+            bounds.append(f"{'<' if spec.max_exclusive else '≤'} {spec.value_max:g}")
+        unit = "度" if name == "angle" else "mm"
+        value = f"value 是數值 {' 且 '.join(bounds)}（{unit}）"
+    return f"{name}（{spec.label}）：refs {refs}；{value}"
+
+
+def _constraints_schema() -> dict:
+    # Types that share a reference count and a value range share one branch.
+    groups: list[tuple[dict, dict, list[str]]] = []
+    for name, spec in CONSTRAINT_SPECS.items():
+        counts = [len(signature) for signature in spec.signatures]
+        refs = {"type": "array", "minItems": min(counts), "maxItems": max(counts)}
+        value = _constraint_value_schema(spec)
+        for group_refs, group_value, names in groups:
+            if group_refs == refs and group_value == value:
+                names.append(name)
+                break
+        else:
+            groups.append((refs, value, [name]))
+    item = _closed_object(
+        {
+            "id": _ID,
+            "type": {"type": "string", "enum": list(CONSTRAINT_SPECS)},
+            "refs": {"type": "array", "items": _ID},
+            "value": {"type": ["number", "null"]},
+        }
+    )
+    item["anyOf"] = [
+        {"properties": {"type": {"enum": names}, "refs": refs, "value": value}}
+        for refs, value, names in groups
+    ]
+    description = (
+        "幾何約束清單，每筆 {id, type, refs, value} 四個鍵都必填；不需要約束時整個清單給 []。"
+        "建構特徵時不會重新求解約束，所以點座標本身就必須正確。"
+        "refs 是圖元 id（依下列順序與圖元種類；同一筆內不可重複，不能指向另一個約束），"
+        "同一組圖元不可重複加同一種約束。長度與距離單位 mm，角度單位為度。各型別：\n"
+        + "\n".join(_constraint_rule(name, spec) for name, spec in CONSTRAINT_SPECS.items())
+    )
+    return {"type": "array", "description": description, "items": item}
+
+
+# Documentation only (FeatureType.tool_schema): validation stays with
+# Sketch.from_dict, whose messages the build reports.
+_SKETCH_DATA_SCHEMA = {
+    "type": "object",
+    "description": (
+        "草圖資料（6 個鍵都必填，不可有其他鍵）。範例（上視面 100×60 矩形）："
+        '{"version": 1, "name": "草圖", "plane": {"name": "top"}, "entities": ['
+        '{"kind": "point", "id": "p1", "x": 0, "y": 0}, {"kind": "point", "id": "p2", "x": 100, "y": 0}, '
+        '{"kind": "point", "id": "p3", "x": 100, "y": 60}, {"kind": "point", "id": "p4", "x": 0, "y": 60}, '
+        '{"kind": "line", "id": "l1", "p1": "p1", "p2": "p2", "construction": false}, '
+        '{"kind": "line", "id": "l2", "p1": "p2", "p2": "p3", "construction": false}, '
+        '{"kind": "line", "id": "l3", "p1": "p3", "p2": "p4", "construction": false}, '
+        '{"kind": "line", "id": "l4", "p1": "p4", "p2": "p1", "construction": false}], '
+        '"constraints": [], "counters": {}}。'
+        "圓：先放圓心點，再放 "
+        '{"kind": "circle", "id": "c1", "center": "p5", "radius": 10, "construction": false}。'
+        "封閉的線段迴圈、圓或線＋弧迴圈才會成為輪廓；輪廓內的封閉迴圈成為孔。"
+    ),
+    "properties": {
+        "version": {"type": "integer", "enum": [1], "description": "固定為 1"},
+        "name": {"type": "string", "minLength": 1, "description": "草圖名稱"},
+        "plane": _plane_schema(),
+        "entities": {
+            "type": "array",
+            "description": (
+                "圖元清單（草圖 2D 座標，mm）。每種 kind 的鍵全部必填，且不可有其他鍵："
+                "point {kind, id, x, y}（點沒有 construction）；line {kind, id, p1, p2, construction}；"
+                "circle {kind, id, center, radius, construction}；"
+                "arc {kind, id, center, start, end, construction}（由 start 逆時針到 end，"
+                "start 與 end 到 center 的距離須相等，容差 1e-6 mm，座標請給足夠的小數位）。"
+                "p1/p2/center/start/end 是 point 的 id，同一圖元的兩端點不可是同一個點；"
+                "圖元與約束的 id 在草圖內不可重複。"
+                "construction 一般給 false；true 的圖元是輔助線，不構成輪廓。"
+            ),
+            "items": _entity_schema(),
+        },
+        "constraints": _constraints_schema(),
+        "counters": {"type": "object", "description": "id 計數器：新草圖給 {}，讀回的值原樣寫回"},
+    },
+    "required": ["version", "name", "plane", "entities", "constraints", "counters"],
+    "additionalProperties": False,
+}
+
 _SKETCH_SCHEMA = {
     "type": "object",
     "properties": {"sketch": {"type": "object"}},
@@ -57,17 +252,35 @@ _SKETCH_SCHEMA = {
     "additionalProperties": False,
 }
 
+_SKETCH_TOOL_SCHEMA = {**_SKETCH_SCHEMA, "properties": {"sketch": _SKETCH_DATA_SCHEMA}}
+
+_DEPTH_TEXT = "數值（mm）或引用零件參數的運算式字串，必須為正"
+
 _EXTRUDE_SCHEMA = {
     "type": "object",
     "properties": {
-        "sketch": {"type": "string"},
-        "mode": {"type": "string", "enum": ["add", "cut"], "default": "add"},
-        "end": {"type": "string", "enum": list(_END_CHOICES), "default": "blind"},
+        "sketch": {"type": "string", "description": "要拉伸的草圖特徵 id（必須排在本特徵之前）"},
+        "mode": {
+            "type": "string",
+            "enum": ["add", "cut"],
+            "default": "add",
+            "description": "add：長出材料並與既有實體聯集；cut：從既有實體切除（需要先有實體）",
+        },
+        "end": {
+            "type": "string",
+            "enum": list(_END_CHOICES),
+            "default": "blind",
+            "description": (
+                "終止條件：blind＝從草圖平面沿法向拉 depth；symmetric＝總長 depth、平面兩側各一半；"
+                "two_sided＝法向 depth、反向 depth2；through_all＝沿法向貫穿整個既有實體；"
+                "through_all_both＝往兩側都貫穿（打通孔最穩）。through_all* 需要先有實體。"
+            ),
+        },
         # depth/depth2 are unconstrained at schema level because unused
         # params must not fail here; the build validates values by end type.
-        "depth": {},
-        "depth2": {},
-        "reverse": {"type": "boolean", "default": False},
+        "depth": {"description": "blind/symmetric/two_sided 的深度；" + _DEPTH_TEXT},
+        "depth2": {"description": "two_sided 反方向的深度；" + _DEPTH_TEXT},
+        "reverse": {"type": "boolean", "default": False, "description": "true 時拉伸方向反轉（沿 −法向）"},
     },
     "required": ["sketch"],
     "additionalProperties": False,
@@ -247,20 +460,31 @@ def _cut_checked(
         raise FeatureError(
             f"特徵 {name!r} 切除沒有移除任何材料（刀具沒有碰到實體）"
         )
-    before = body.Volume()
     try:
         result = cut(body, tool, keep_small_solids=True)
     except KernelError as exc:
         raise FeatureError(f"特徵 {name!r} 切除失敗：{exc}") from None
-    after = result.Volume()
-    if not math.isfinite(after) or after <= _MISSED_CUT_VOLUME:
+    try:
+        before = measure_volume(body)
+        after = measure_volume(result)
+    except KernelError as exc:
+        raise FeatureError(f"特徵 {name!r} 切除檢查失敗：{exc}") from None
+    if after.value <= _MISSED_CUT_VOLUME:
         raise FeatureError(f"特徵 {name!r} 切除後沒有剩餘實體")
+    # Shape.Volume() is off by up to 1e-3 on curved trimmed faces, so the
+    # volumes come from measure_volume together with their error estimates.
+    slack = max(_MISSED_CUT_VOLUME, _VOLUME_NOISE_REL * before.value) + 10.0 * (
+        before.error + after.error
+    )
+    if after.value > before.value + slack:
+        raise FeatureError(
+            f"特徵 {name!r} 切除後體積反而變大"
+            f"（{before.value:.6g} → {after.value:.6g} mm³），為避免產生錯誤的實體已中止"
+        )
     # The kernel can report a whole tangent tool as shared material although
-    # the cut removes nothing. Only an unchanged volume is conclusive: on curved
-    # faces the integration error can exceed the amount really removed, so the
-    # drop is not compared with ``claimed``. A smaller claim cannot be checked.
-    noise = max(_MISSED_CUT_VOLUME, _VOLUME_NOISE_REL * before)
-    if claimed > 2.0 * noise and abs(before - after) <= noise:
+    # the cut removes nothing. Only an unchanged volume is conclusive; a
+    # smaller claim cannot be checked against the measured drop.
+    if claimed > 2.0 * slack and abs(before.value - after.value) <= slack:
         raise FeatureError(
             f"特徵 {name!r} 切除沒有移除任何材料（切除前後的實體體積沒有改變）"
         )
@@ -273,6 +497,10 @@ _SKETCH = FeatureType(
     schema=_SKETCH_SCHEMA,
     build=_build_sketch,
     produces_geometry=False,
+    tool_schema=_SKETCH_TOOL_SCHEMA,
+    description=(
+        "在平面上畫 2D 草圖（只存資料，不產生實體）；之後用 extrude 引用它的特徵 id 拉伸或切除。"
+    ),
 )
 
 _EXTRUDE = FeatureType(
@@ -280,6 +508,10 @@ _EXTRUDE = FeatureType(
     label="拉伸",
     schema=_EXTRUDE_SCHEMA,
     build=_build_extrude,
+    description=(
+        "把先前草圖特徵的所有封閉輪廓沿草圖平面法向拉伸（top +Z、front −Y、right +X）；"
+        "mode=cut 用來挖孔或切槽。"
+    ),
 )
 
 

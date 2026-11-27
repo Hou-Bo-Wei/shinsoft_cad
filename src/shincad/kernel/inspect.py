@@ -5,6 +5,7 @@ from __future__ import annotations
 import cadquery
 
 from shincad.kernel.errors import KernelError
+from shincad.kernel.volume import measure_volume
 
 
 def shape_summary(shape: cadquery.Shape) -> dict:
@@ -25,17 +26,19 @@ def shape_summary(shape: cadquery.Shape) -> dict:
         raise KernelError("頂點（Vertex）沒有體積或面積，無法做幾何摘要")
 
     solids = shape.Solids()
-    volume = sum((float(s.Volume()) for s in solids), 0.0)
+    # Shape.Volume() is off by up to 1e-3 on B-spline trimmed faces
+    solid_volumes = [measure_volume(s).value for s in solids]
+    volume = sum(solid_volumes, 0.0)
     bb = shape.BoundingBox()
     if solids:
         # A compound with solids and stray faces/edges has no meaningful
         # volumetric center; use only the solids for the center of mass.
         centers: list[cadquery.Vector] = []
         weights: list[float] = []
-        for solid in solids:
+        for solid, solid_volume in zip(solids, solid_volumes):
             center = solid.Center()
             centers.append(center)
-            weights.append(float(solid.Volume()))
+            weights.append(solid_volume)
         total = sum(weights)
         if total > 0.0:
             com = cadquery.Vector(

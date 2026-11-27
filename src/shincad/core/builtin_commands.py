@@ -327,12 +327,14 @@ def _builtin_specs() -> list[CommandSpec]:
             label="新增特徵",
             schema=_feature_add_schema,
             handler=_cmd_feature_add,
+            feature_type_variants=True,
         ),
         CommandSpec(
             name="feature_edit",
             description=(
                 "編輯既有特徵的參數或名稱。參數 part_id：零件 id；feature_id：特徵 id；"
-                "params：要合併的參數（鍵覆蓋，值 null 表示刪除該鍵）；name：新的特徵名稱（可省略）。回傳同 feature_add。"
+                "params：要合併的參數（鍵與值的格式同該特徵型別新增時的參數；鍵覆蓋，值 null 表示刪除該鍵，"
+                "巢狀物件如 sketch 會整個取代）；name：新的特徵名稱（可省略）。回傳同 feature_add。"
             ),
             label="編輯特徵",
             schema=_schema(

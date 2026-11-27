@@ -12,6 +12,14 @@
 - pytest 偶爾印 `Windows fatal exception: code 0x8001010d`（Qt/COM 雜訊，退出碼 0）。
 - exe 839 MB：CadQuery 會連帶載入 casadi/numba/llvmlite/scipy/nlopt；M1 完成後評估改直接用 OCP 或擋掉。
 
+## M2-4v（3D 視圖取景與裁切，獨立審核發現的既有問題）
+- `Scene.render_to_png` 不會依輸出尺寸重新取景（直式匯出時水平方向超出畫面：600×800 的 NDC 約 1.17，400×900 約 1.98）。裁切範圍已改為依輸出尺寸重算、匯出後還原。
+- 對已掛在視窗上的 Scene 呼叫 `render_to_png` 之後，renderer 失去視窗，再繪製原視窗會當機（access violation；M0 條目「搶走 renderer」的加重版；做匯出圖片或 VLM 截圖前必修）。
+- 裁切取捨（接受）：模型在相機前方時，near 下限是「far 的 1%」與「模型最近深度」取小者，因此比 far 的 1% 更貼近相機、且比模型更近的基準物件會被裁掉。
+- 相機在模型包圍盒外、但盒面比 far 的 0.1% 更近時，near 跟著盒面走，深度精度下降，隱藏邊或面會透出。凹形零件的盒面附近可能沒有實際幾何也會觸發：100 mm 的 L 形件、相機在盒面外 0.01 mm 俯視，800×600 約 1,200 px 錯誤（距離 0.1 mm 時為 0）。若要修，需在「模型永不裁切」與深度精度之間重新取捨。
+- 相機在模型包圍盒內（含邊界）時，比 far 的 0.1% 更近的表面仍會被裁掉（下限與 VTK 內建相同）。
+- `reset_clipping_range` 每次滑鼠移動都執行；大量包圍盒跨越視錐側面且無法略過時仍逐一做多邊形裁切，刻意構造的最壞情況 500 個約 43 ms、2000 個約 148 ms（一般排列 2000 個約 7 ms）。
+
 ## M1-1（params / schema）
 - `schema.py`：關鍵字值型別錯誤（`enum: 5`、`required: 5`、`properties: 5`、`minLength: "x"`、`minItems: None`、`type: [["number"]]`）會漏出 `TypeError`，應逐一檢查並丟 `SchemaError`（含 path）。
 - `params.py`：`set()/__init__/from_dict` 沒攔截 `RecursionError`（只有 evaluate 有）；深度上限 64 與加入順序相關（evaluate_all 與 evaluate 結果可能不一致）；`_FUNCTION_NAMES` 未使用、`starred_args` 死碼、`round` 特例繞過 `_FUNCTIONS`；`True/None/if/lambda` 可當參數名卻永遠無法引用（用 `keyword.iskeyword` 拒絕）。
@@ -82,3 +90,9 @@
 - 非串流 `chat()` 收到 204 要等滿 `timeout_read`；`stream()` 的未知參數延遲到第一次 `next()` 才丟 `TypeError`；非串流接受 `finish_reason == "tool_calls"` 卻沒有 tool_calls（串流會拒絕）。
 - SSE：單獨 CR 結尾的行、多行 `data:` 事件不合併（OpenAI/LiteLLM 實務上不會送）。
 - 測試缺口：HTTPS 成功路徑、JSON 訊息／串流錯誤路徑的「先遮蔽再截斷」、`_chunked_chunks` 結尾 CRLF 檢查、`quote(key)` 與非 ASCII 金鑰。
+
+## 布林檢查與 AI 助理收尾（2026-11-27）
+- `kernel/booleans.py` 的結果檢查（體積恆等式 + 兩個重疊量估計 + 未清理／fuzzy 重試）與 `kernel/volume.py` 的自適應體積量測合計約 600 行，行為有測試支撐但偏複雜；若之後要簡化，要先確認 `Shape.Volume()` 在 B-spline 修剪面上的 1e-3 誤差仍存在（`tests/kernel/test_volume.py`）。`extrude._check_union_bounds` 只檢查上下界，沒有逐一比對。
+- 助理請求失敗／取消時，已套用的變更刻意保留（同一個 undo 步驟，可一次復原）；沒有「失敗即自動復原整個請求」的選項，若產品要這種行為需新增並讓 GUI 提示。
+- `bounded_state_text` 超長時只是丟掉特徵參數、再硬截字串（不保證仍是合法 JSON）；500+ 特徵的文件需要更好的分頁摘要。
+- 助理的錯誤訊息遮蔽只處理 Anthropic 形式的 key 與已註冊的金鑰；其他供應商的 key 格式（本地 LiteLLM）不會被遮蔽。

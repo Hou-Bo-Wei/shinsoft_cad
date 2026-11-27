@@ -4,10 +4,46 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import LlmResponseError
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999, which JSON cannot carry back
+        raise ValueError("number is out of range")
+    return value
+
+
+def _load_strict(text: str) -> Any:
+    """``json.loads`` that refuses NaN, Infinity and numbers that overflow to them."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def _replayable_arguments(text: str) -> str:
+    """Tool arguments as a server accepts them on replay.
+
+    A valid JSON object is kept byte for byte. Anything else is wrapped in
+    ``{"INVALID_JSON": ...}``, as on the Claude path: replaying it verbatim can
+    make the server reject every later request of the conversation.
+    """
+    if not (text or "").strip():
+        return "{}"
+    try:
+        text.encode("utf-8")
+        if isinstance(_load_strict(text), dict):
+            return text
+    except (ValueError, TypeError, RecursionError):
+        pass
+    sendable = text.encode("utf-8", "replace").decode("utf-8")
+    return json.dumps({"INVALID_JSON": sendable}, ensure_ascii=False)
 
 
 @dataclass(frozen=True)
@@ -29,7 +65,7 @@ class ToolCall:
         if not text.strip():
             text = "{}"
         try:
-            value = json.loads(text)
+            value = _load_strict(text)
         except (ValueError, TypeError, RecursionError) as exc:
             raise LlmResponseError(
                 f"工具 {self.name!r} 的參數不是合法 JSON：{exc}（內容前 200 字：{text[:200]}）"
@@ -115,7 +151,7 @@ def assistant_message(
             {
                 "id": call.id,
                 "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments_json},
+                "function": {"name": call.name, "arguments": _replayable_arguments(call.arguments_json)},
             }
             for call in tool_calls
         ]

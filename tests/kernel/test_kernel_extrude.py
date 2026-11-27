@@ -598,8 +598,10 @@ class TestIntersectionFailure:
         from shincad.kernel.extrude import intersection_volume
         from shincad.kernel.primitives import make_box
 
+        import shincad.kernel.volume as volume_module
+
         a = make_box(10.0, 10.0, 10.0)
-        monkeypatch.setattr(cadquery.Solid, "Volume", lambda self, *a: float("nan"))
+        monkeypatch.setattr(volume_module, "_integrate", lambda shape: float("nan"))
         with pytest.raises(KernelError, match="體積"):
             intersection_volume(a, a)
 
