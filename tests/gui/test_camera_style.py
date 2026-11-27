@@ -61,6 +61,47 @@ def flip(iren, x, y_top, ctrl=0, shift=0):
     iren.SetEventInformationFlipY(int(x), int(y_top), ctrl, shift)
 
 
+def press_char(iren, ch):
+    """Deliver a keycode like QVTKRenderWindowInteractor.keyPressEvent."""
+    iren.SetEventInformationFlipY(W // 2, H // 2, 0, 0, ch)
+    iren.KeyPressEvent()
+    iren.CharEvent()
+
+
+def test_builtin_char_keys_do_nothing():
+    """VTK builtin char commands must be swallowed: 'r' must not ResetCamera,
+    'w' must not flip the representation to wireframe, 'e'/'q' must not fire
+    ExitEvent, and ``user_manipulated`` must stay untouched. The app owns
+    keys through Qt shortcuts, not through the VTK style."""
+    iren, style, renderer, camera = make_offscreen_view()
+    # An actor is required: ResetCamera is a no-op on an empty renderer, so
+    # only with geometry does the builtin 'r' actually move the camera.
+    cube = vtk.vtkCubeSource()
+    cube.SetXLength(40.0)
+    cube.SetYLength(40.0)
+    cube.SetZLength(40.0)
+    cube.SetCenter(5.0, 6.0, 7.0)
+    cube.Update()
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputConnection(cube.GetOutputPort())
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    renderer.AddActor(actor)
+    renderer.GetRenderWindow().Render()
+    exits = []
+    iren.AddObserver("ExitEvent", lambda o, e: exits.append(True))
+    before = cam_state(camera)
+    press_char(iren, "r")
+    assert cam_state(camera) == before, "builtin 'r' must not reset the camera"
+    press_char(iren, "w")
+    assert actor.GetProperty().GetRepresentation() == 2, (
+        "builtin 'w' must not change the representation")
+    for ch in ("e", "q", "f", "3"):
+        press_char(iren, ch)
+    assert exits == [], "builtin 'e'/'q' must not fire ExitEvent"
+    assert not style.user_manipulated
+
+
 def cursor_focal_point(renderer, camera, x_pix, y_bottom):
     """Analytic focal-plane world point under a bottom-origin pixel."""
     renderer.GetRenderWindow().Render()
@@ -370,10 +411,19 @@ def test_wheel_zoom_updates_clipping_range(notches, backward):
     after_pixels = (np.abs(_window_pixels(window).astype(int) - baseline.astype(int)) > 8).any(axis=2).sum()
     assert after_pixels > 50, "model must stay visible after zooming"
     near, far = camera.GetClippingRange()
-    camera_distance = math.dist(
-        tuple(camera.GetPosition()), tuple(camera.GetFocalPoint())
+    assert 0.0 < near < far
+    # The cube must be rendered: directly compare against a camera that clips
+    # everything, instead of assuming the camera distance is bracketed (the
+    # camera may legitimately sit inside datum/near geometry depth range).
+    saved = camera.GetClippingRange()
+    camera.SetClippingRange(0.0, 1e-6)
+    window.Render()
+    clipped_pixels = (np.abs(_window_pixels(window).astype(int) - baseline.astype(int)) > 8).any(axis=2).sum()
+    camera.SetClippingRange(*saved)
+    window.Render()
+    assert abs(int(clipped_pixels) - int(after_pixels)) > 50, (
+        "clipping range actually clips the cube: zeroing it must blank the view"
     )
-    assert near < camera_distance < far
 
 
 def test_wheel_zoom_parallel_keeps_projection_and_scale():

@@ -8,6 +8,8 @@ import vtk
 
 #: Default half extent of the datum geometry (models are tiny at app start).
 DEFAULT_HALF_EXTENT = 50.0
+#: Radius of the origin sphere as a share of the extent it is sized from.
+ORIGIN_RADIUS_RATIO = 0.018
 
 ORIGIN_COLOR = (1.0, 0.90, 0.30)
 AXIS_COLORS = {
@@ -72,6 +74,7 @@ class DatumDisplay:
     def __init__(self, renderer: vtk.vtkRenderer, half_extent: float = DEFAULT_HALF_EXTENT) -> None:
         self._renderer = renderer
         self._half_extent = float(half_extent)
+        self._marker_extent: float | None = None
         self._visible = {"origin": True, "axes": True, "planes": True}
         self._groups: dict[str, list] = {"origin": [], "axes": [], "planes": []}
         self._build()
@@ -89,11 +92,16 @@ class DatumDisplay:
 
     def _build(self) -> None:
         half = self._half_extent
+        # A rebuild replaces every actor: leftover entries from previous
+        # sizes would be dead handles (hidden ghosts holding stale geometry
+        # in all_actors/group_actors), so the group lists start empty here.
+        self._groups = {"origin": [], "axes": [], "planes": []}
 
         sphere = vtk.vtkSphereSource()
         sphere.SetThetaResolution(24)
         sphere.SetPhiResolution(16)
-        sphere.SetRadius(0.03 * half)
+        marker_basis = half if self._marker_extent is None else min(half, self._marker_extent)
+        sphere.SetRadius(ORIGIN_RADIUS_RATIO * marker_basis)
         sphere.Update()
 
         origin_actor = vtk.vtkActor()
@@ -145,7 +153,7 @@ class DatumDisplay:
             fill_props = fill_actor.GetProperty()
             fill_props.SetColor(fill_color[0], fill_color[1], fill_color[2])
             fill_props.SetLighting(False)
-            fill_props.SetOpacity(0.18)
+            fill_props.SetOpacity(0.07)
             fill_actor.SetUseBounds(0)
             fill_actor.SetPickable(False)
             fill_actor.SetVisibility(self._visible["planes"])
@@ -157,7 +165,8 @@ class DatumDisplay:
             border_props = border_actor.GetProperty()
             border_props.SetColor(border_color[0], border_color[1], border_color[2])
             border_props.SetLighting(False)
-            border_props.SetLineWidth(1.5)
+            border_props.SetLineWidth(1.0)
+            border_props.SetOpacity(0.55)
             border_actor.SetUseBounds(0)
             border_actor.SetPickable(False)
             border_actor.SetVisibility(self._visible["planes"])
@@ -197,15 +206,26 @@ class DatumDisplay:
             actors.extend(self._groups[kind])
         return actors
 
-    def set_size(self, half_extent: float) -> None:
-        """Rebuild the datum geometry for a new half extent."""
+    def set_size(self, half_extent: float, marker_extent: float | None = None) -> None:
+        """Rebuild the datum geometry for a new half extent.
+
+        ``marker_extent`` is the size of the model (``None``: no model). The
+        origin sphere is sized from it when it is smaller than
+        ``half_extent``, so it does not swallow a small part.
+        """
         value = float(half_extent)
         if not (math.isfinite(value) and value > 0.0):
             raise ValueError(
                 f"half_extent must be a finite positive number, got {half_extent!r}"
             )
-        if value == self._half_extent:
+        marker = None if marker_extent is None else float(marker_extent)
+        if marker is not None and not (math.isfinite(marker) and marker > 0.0):
+            raise ValueError(
+                f"marker_extent must be a finite positive number, got {marker_extent!r}"
+            )
+        if value == self._half_extent and marker == self._marker_extent:
             return
         self._half_extent = value
+        self._marker_extent = marker
         self._remove_from_renderer()
         self._build()

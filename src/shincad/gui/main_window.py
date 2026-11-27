@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
+    QDialog,
     QDockWidget,
     QLabel,
     QMainWindow,
@@ -90,6 +91,11 @@ class MainWindow(QMainWindow):
             action.setChecked(True)
             self.datum_actions[kind] = action
 
+        tools_menu = self.menuBar().addMenu("工具")
+        self.ai_settings_action = self._add_enabled(
+            tools_menu, "AI 助手設定…", self.open_ai_settings
+        )
+
         help_menu = self.menuBar().addMenu("說明")
         self._add_enabled(help_menu, "關於", self._about)
 
@@ -132,6 +138,15 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.viewport.finalize()
         super().closeEvent(event)
+
+    def open_ai_settings(self) -> None:
+        # Imported on first use: showing the main window does not need the LLM package.
+        from shincad.gui.ai_settings_dialog import AiSettingsDialog
+
+        dialog = AiSettingsDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.statusBar().showMessage("AI 助手設定已儲存", 5000)
+        dialog.deleteLater()
 
     def _about(self) -> None:
         from PySide6.QtWidgets import QMessageBox

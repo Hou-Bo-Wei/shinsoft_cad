@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import threading
 from collections.abc import Callable
 
 from shincad.gui.scene import Scene
 from shincad.kernel.primitives import make_box
 
 import shincad.sketch  # noqa: F401  (registers the sketch/extrude feature types)
+
+_SDK_PRELOAD_DELAY_MS = 200
 
 
 def show_demo_box(scene: Scene) -> None:
@@ -173,6 +176,21 @@ def run_selftest() -> int:
     return 1
 
 
+def _preload_llm_sdk() -> None:
+    """Start importing the Claude SDK on a background thread; nothing is sent.
+
+    Even ``import shincad.llm`` is slow, so it too happens on that thread; the
+    daemon flag keeps a quick exit from waiting for it.
+    """
+
+    def run() -> None:
+        from shincad.llm import ClaudeClient
+
+        ClaudeClient.preload_sdk()
+
+    threading.Thread(target=run, name="shincad-llm-preload", daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="shincad")
     parser.add_argument("--screenshot", metavar="PATH", help="render demo box to PNG and exit")
@@ -189,11 +207,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SCREENSHOT OK {args.screenshot}")
         return 0
 
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from shincad.gui.main_window import MainWindow
+    from shincad.gui.qt_translation import install_qt_translations
 
-    app = QApplication(argv or [])
+    # Reusing an existing instance lets a caller set up the application first.
+    app = QApplication.instance() or QApplication(argv or [])
+    install_qt_translations(app)
     window = MainWindow()
     window.show()
+    # Importing the SDK takes seconds, so the first request should not have to do it.
+    # Waiting until the window has painted keeps the import out of the way of start-up.
+    QTimer.singleShot(_SDK_PRELOAD_DELAY_MS, _preload_llm_sdk)
     return app.exec()

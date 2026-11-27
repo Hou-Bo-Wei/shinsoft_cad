@@ -8,9 +8,28 @@ import numpy as np
 import vtk
 from vtkmodules.util import numpy_support
 
-from shincad.gui.camera import apply_standard_view
+from shincad.gui.camera import (
+    MAX_PARALLEL_SCALE,
+    MIN_CAMERA_DISTANCE,
+    MIN_PARALLEL_SCALE,
+    _camera_frame,
+    apply_standard_view,
+    reset_clipping_range,
+)
 from shincad.gui.datum import DEFAULT_HALF_EXTENT, DatumDisplay
 from shincad.kernel.mesh import tessellate
+
+# Target fill of the window half-extent used when framing the model: the
+# most extreme projected model point lands at exactly this NDC magnitude.
+FRAMING_FILL = 0.80
+# In parallel projection the camera distance does not change the framing; it
+# is kept at least this multiple of the model's half depth so that no part of
+# the model ends up behind the camera.
+FRAMING_OUTSIDE_FACTOR = 1.05
+
+
+def _dot(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 def to_polydata(vertices: np.ndarray, triangles: np.ndarray) -> vtk.vtkPolyData:
@@ -68,9 +87,21 @@ class Scene:
         bounds = self.model_bounds()
         if bounds is None:
             self.datum.set_size(DEFAULT_HALF_EXTENT)
+            # The datum may just have shrunk (e.g. after clear()) while the
+            # range computed for the larger geometry is still set.
+            self.refresh_clipping_range()
             return
         extent = max(abs(value) for value in bounds)
-        self.datum.set_size(max(10.0, 1.2 * extent))
+        largest_side = max(bounds[2 * axis + 1] - bounds[2 * axis] for axis in range(3))
+        # The floor keeps the planes readable around tiny/degenerate models; an
+        # all-zero extent would otherwise hand 0 to the VTK scale and raise.
+        # The origin marker follows the model's own size instead: sized from
+        # the floored planes it would swallow a sub-millimetre part.
+        self.datum.set_size(
+            max(10.0, 1.1 * extent),
+            marker_extent=1.1 * largest_side if largest_side > 0.0 else None,
+        )
+        self.refresh_clipping_range()
 
     def show_shape(
         self,
@@ -138,13 +169,84 @@ class Scene:
     def set_view(self, name: str) -> None:
         """Apply a standard view direction and fit the model to the window."""
         apply_standard_view(self.renderer.GetActiveCamera(), name)
-        self.renderer.ResetCamera()
-        self.renderer.ResetCameraClippingRange()
+        self._frame_camera()
+        self.refresh_clipping_range()
 
     def fit(self) -> None:
         """Zoom to contents, keeping the current view direction."""
-        self.renderer.ResetCamera()
-        self.renderer.ResetCameraClippingRange()
+        self._frame_camera()
+        self.refresh_clipping_range()
+
+    def refresh_clipping_range(self) -> None:
+        """Recompute the near/far planes (see ``camera.reset_clipping_range``)."""
+        reset_clipping_range(self.renderer)
+
+    def _frame_camera(self) -> None:
+        """Frame the model so its projected bounds fill ``FRAMING_FILL`` of
+        the smaller window dimension.
+
+        The closed-form solution keeps the camera direction and view-up:
+        the focal point moves to the bounds center, then the distance
+        (perspective) or parallel scale (orthographic) is solved from the
+        most extreme bounds-corner projection. Deterministic for identical
+        inputs, unlike the iterative VTK ``ResetCamera``.
+        """
+        bounds = self.model_bounds()
+        if bounds is None:
+            return
+        camera = self.renderer.GetActiveCamera()
+        pos, _, view_dir, right, up, aspect, tan_half = _camera_frame(camera, self.renderer)
+        center = tuple(
+            (bounds[2 * axis] + bounds[2 * axis + 1]) / 2.0 for axis in range(3)
+        )
+        # Projections of the 8 bounds corners onto the (right, up) frame and
+        # the view direction; one loop serves both projection branches.
+        xrs: list[float] = []
+        yrs: list[float] = []
+        zrs: list[float] = []
+        for sx in (-0.5, 0.5):
+            for sy in (-0.5, 0.5):
+                for sz in (-0.5, 0.5):
+                    offset = (
+                        sx * (bounds[1] - bounds[0]),
+                        sy * (bounds[3] - bounds[2]),
+                        sz * (bounds[5] - bounds[4]),
+                    )
+                    xrs.append(_dot(offset, right))
+                    yrs.append(_dot(offset, up))
+                    zrs.append(_dot(offset, view_dir))
+        max_xr = max(abs(value) for value in xrs)
+        max_yr = max(abs(value) for value in yrs)
+        if camera.GetParallelProjection():
+            scale = max(max_yr, max_xr / aspect) / FRAMING_FILL
+            scale = min(MAX_PARALLEL_SCALE, max(MIN_PARALLEL_SCALE, scale))
+            camera.SetParallelScale(scale)
+            # Keep the whole model in front of the camera.
+            distance = math.dist(pos, center)
+            if zrs:
+                outside = -min(zrs) * FRAMING_OUTSIDE_FACTOR
+                if outside > distance:
+                    distance = outside
+        else:
+            # Per-corner required distance so that corner k satisfies
+            # |ndc_k| == FILL for the binding axis; the camera must be far
+            # enough for all of them. The floor is the same minimal distance
+            # the interactive zoom clamps honor, so tiny models frame fully
+            # instead of stopping at 1.0.
+            limit = FRAMING_FILL * tan_half
+            required = MIN_CAMERA_DISTANCE
+            for xr, yr, zr in zip(xrs, yrs, zrs):
+                if abs(xr) / (aspect * limit) - zr > required:
+                    required = abs(xr) / (aspect * limit) - zr
+                if abs(yr) / limit - zr > required:
+                    required = abs(yr) / limit - zr
+            distance = required
+        camera.SetFocalPoint(*center)
+        camera.SetPosition(
+            center[0] - view_dir[0] * distance,
+            center[1] - view_dir[1] * distance,
+            center[2] - view_dir[2] * distance,
+        )
 
     def reset_camera_iso(self) -> None:
         """Isometric camera with Z up (SolidWorks-like iso view)."""
@@ -156,6 +258,11 @@ class Scene:
         window.SetOffScreenRendering(1)
         window.SetSize(int(size[0]), int(size[1]))
         window.AddRenderer(self.renderer)
+        # The view volume depends on the aspect ratio, so the near/far planes
+        # are recomputed for this window and handed back afterwards.
+        camera = self.renderer.GetActiveCamera()
+        previous_range = camera.GetClippingRange()
+        self.refresh_clipping_range()
         window.Render()
 
         grabber = vtk.vtkWindowToImageFilter()
@@ -166,3 +273,4 @@ class Scene:
         writer.SetFileName(str(path))
         writer.SetInputConnection(grabber.GetOutputPort())
         writer.Write()
+        camera.SetClippingRange(*previous_range)

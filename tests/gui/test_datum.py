@@ -45,6 +45,15 @@ def _fill_key(color) -> tuple:
     return tuple(round(value, 4) for value in color)
 
 
+def _is_fill(actor) -> bool:
+    """Fill actor: polydata has polygon cells (border has only lines)."""
+    return actor.GetMapper().GetInput().GetPolys().GetNumberOfCells() > 0
+
+
+def _is_border(actor) -> bool:
+    return actor.GetMapper().GetInput().GetLines().GetNumberOfCells() > 0
+
+
 @pytest.fixture
 def datum():
     import vtk
@@ -113,11 +122,7 @@ def test_all_actors_use_bounds_off_and_not_pickable(datum):
 
 def test_plane_fill_geometry(datum):
     display, _ = datum
-    fills = [
-        actor
-        for actor in display.group_actors("planes")
-        if _props(actor).GetOpacity() < 0.99
-    ]
+    fills = [actor for actor in display.group_actors("planes") if _is_fill(actor)]
     assert len(fills) == 3
     polydata = fills[0].GetMapper().GetInput()
     assert polydata.GetNumberOfPoints() == 4
@@ -126,11 +131,7 @@ def test_plane_fill_geometry(datum):
 
 def test_plane_fill_spans_correct_axis(datum):
     display, _ = datum
-    fills = [
-        actor
-        for actor in display.group_actors("planes")
-        if _props(actor).GetOpacity() < 0.99
-    ]
+    fills = [actor for actor in display.group_actors("planes") if _is_fill(actor)]
     # Order of construction: top, front, right.
     fixed_axis = {"top": 2, "front": 1, "right": 0}
     for fill_actor, (kind, axis) in zip(fills, fixed_axis.items()):
@@ -149,16 +150,12 @@ def test_plane_fill_spans_correct_axis(datum):
 
 def test_plane_border_has_four_line_cells(datum):
     display, _ = datum
-    borders = [
-        actor
-        for actor in display.group_actors("planes")
-        if _props(actor).GetOpacity() > 0.99
-    ]
+    borders = [actor for actor in display.group_actors("planes") if _is_border(actor)]
     assert len(borders) == 3
     for border_actor in borders:
         polydata = border_actor.GetMapper().GetInput()
         assert polydata.GetNumberOfCells() == 4
-        assert _props(border_actor).GetLineWidth() == pytest.approx(1.5)
+        assert _props(border_actor).GetLineWidth() == pytest.approx(1.0)
 
 
 def test_axes_colors_and_geometry(datum):
@@ -188,7 +185,7 @@ def test_origin_sphere_geometry_and_color(datum):
     display, _ = datum
     origin_actor = display.group_actors("origin")[0]
     bounds = origin_actor.GetMapper().GetInput().GetBounds()
-    radius = 0.03 * display.half_extent
+    radius = 0.018 * display.half_extent
     assert (bounds[1] - bounds[0]) == pytest.approx(2 * radius, rel=2e-2)
     assert (bounds[3] - bounds[2]) == pytest.approx(2 * radius, rel=2e-2)
     assert (bounds[5] - bounds[4]) == pytest.approx(2 * radius, rel=2e-2)
@@ -198,19 +195,19 @@ def test_origin_sphere_geometry_and_color(datum):
 
 def test_plane_fill_and_border_colors(datum):
     display, _ = datum
-    fills = [a for a in display.group_actors("planes") if _props(a).GetOpacity() < 0.99]
-    borders = [a for a in display.group_actors("planes") if _props(a).GetOpacity() > 0.99]
+    fills = [a for a in display.group_actors("planes") if _is_fill(a)]
+    borders = [a for a in display.group_actors("planes") if _is_border(a)]
     for actor, kind in zip(fills, ("top", "front", "right")):
         fill_color, border_color = PLANE_COLORS[kind]
         got_fill = [int(round(255 * c)) for c in _props(actor).GetColor()]
         want_fill = [int(round(255 * c)) for c in fill_color]
         assert got_fill == want_fill
-        assert _props(actor).GetOpacity() == pytest.approx(0.18)
+        assert _props(actor).GetOpacity() == pytest.approx(0.07)
         border_actor = borders[("top", "front", "right").index(kind)]
         got_border = [int(round(255 * c)) for c in _props(border_actor).GetColor()]
         want_border = [int(round(255 * c)) for c in border_color]
         assert got_border == want_border
-        assert _props(border_actor).GetOpacity() == pytest.approx(1.0)
+        assert _props(border_actor).GetOpacity() == pytest.approx(0.55)
 
 
 def test_visibility_survives_set_size(datum):
@@ -222,6 +219,27 @@ def test_visibility_survives_set_size(datum):
     assert display.is_visible("origin") is False
     assert display.is_visible("axes") is True
     assert display.half_extent == 80.0
+
+
+def test_rebuild_leaves_no_dead_handles(datum):
+    """set_size() rebuilds: the new actor lists replace the old ones."""
+    display, renderer = datum
+    display.set_visible("axes", False)
+    display.set_size(80.0)
+    display.set_size(40.0)
+    assert len(display.all_actors()) == 10
+    assert len(_renderer_actors(renderer)) == 10
+    for kind, count in (("origin", 1), ("axes", 3), ("planes", 6)):
+        group = display.group_actors(kind)
+        assert len(group) == count
+        for actor in group:
+            assert actor.GetVisibility() == (kind != "axes")
+    # Only live actors are in the renderer.
+    for actor in _renderer_actors(renderer):
+        assert any(actor is live for live in display.all_actors())
+    # The new geometry really is the new size (axes reach 1.25 * 40 = 50).
+    axes_end = display.group_actors("axes")[0].GetMapper().GetInput().GetPoints().GetPoint(1)
+    assert max(axes_end) == pytest.approx(1.25 * 40.0)
 
 
 def test_default_half_extent():
@@ -243,7 +261,7 @@ def test_scene_model_bounds_after_box():
     scene = Scene()
     scene.show_shape(make_box(100, 60, 40))
     assert scene.model_bounds() == (0.0, 100.0, 0.0, 60.0, 0.0, 40.0)
-    assert scene.datum.half_extent == pytest.approx(120.0)
+    assert scene.datum.half_extent == pytest.approx(110.0)
 
 
 def test_scene_clear_restores_default_datum_size():
@@ -253,7 +271,30 @@ def test_scene_clear_restores_default_datum_size():
     assert scene.model_bounds() is None
     assert scene.datum.half_extent == 50.0
     scene.show_shape(make_box(5, 5, 5))
-    assert scene.datum.half_extent == 10.0
+    assert scene.datum.half_extent == pytest.approx(10.0)
+
+
+def test_zero_extent_shape_does_not_raise():
+    """A degenerate shape has an all-zero bounds; set_size must clamp to the
+    lower bound instead of feeding 0 into the VTK scale and raising."""
+    scene = Scene()
+    import vtk
+
+    poly = vtk.vtkPolyData()
+    points = vtk.vtkPoints()
+    for point in ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)):
+        points.InsertNextPoint(*point)
+    poly.SetPoints(points)
+
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    scene.renderer.AddActor(actor)
+    scene._actors.append(actor)
+
+    scene.update_datum_size()
+    assert scene.datum.half_extent == pytest.approx(10.0)
 
 
 def test_scene_clear_removes_only_model_actors():

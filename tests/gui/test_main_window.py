@@ -80,7 +80,7 @@ def test_main_window_shell(qapp):
         assert tree.topLevelItem(0).text(0) == "零件1"
 
         menubar = window.menuBar()
-        assert [action.text() for action in menubar.actions()] == ["檔案", "編輯", "檢視", "說明"]
+        assert [action.text() for action in menubar.actions()] == ["檔案", "編輯", "檢視", "工具", "說明"]
 
         state: dict[str, bool] = {}
         for menu_action in menubar.actions():
