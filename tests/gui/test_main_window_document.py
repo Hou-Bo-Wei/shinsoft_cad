@@ -90,7 +90,7 @@ def test_edit_actions_follow_history_and_show_labels(window, qapp):
 def test_insert_actions_need_a_selected_sketch(window):
     controller = window.controller
     assert not window.extrude_boss_action.isEnabled() and not window.extrude_cut_action.isEnabled()
-    assert not window.sketch_action.isEnabled()  # wave 3 placeholder
+    assert window.sketch_action.isEnabled()  # 插入 → 草圖 needs no selection (it asks for a plane)
     sketch_id = add_sketch(controller)
     assert not window.extrude_boss_action.isEnabled()  # nothing selected yet
     window.feature_tree.select_feature(sketch_id)

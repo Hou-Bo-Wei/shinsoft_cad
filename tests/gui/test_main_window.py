@@ -20,8 +20,8 @@ from PySide6.QtWidgets import QApplication, QDockWidget  # noqa: E402
 from shincad.gui.main_window import MainWindow  # noqa: E402
 from shincad.kernel.primitives import make_box  # noqa: E402
 
-DISABLED_ACTIONS = ("復原", "重做", "草圖", "伸長填料", "伸長除料", "刪除特徵")
-ENABLED_ACTIONS = ("新建", "開啟…", "儲存", "另存新檔…", "匯出…", "適合視窗", "等角視圖", "離開", "關於")
+DISABLED_ACTIONS = ("復原", "重做", "伸長填料", "伸長除料", "刪除特徵")
+ENABLED_ACTIONS = ("新建", "開啟…", "儲存", "另存新檔…", "匯出…", "草圖", "適合視窗", "等角視圖", "離開", "關於")
 
 VIEW_SHORTCUTS = {
     "front": "Ctrl+1",
@@ -73,7 +73,9 @@ def test_main_window_shell(qapp):
             "特徵樹",
             "屬性",
             "對話助手",
+            "草圖",  # sketch mode panel, hidden until a sketch is opened
         }
+        assert window.sketch_editor.dock.isHidden() and window.sketch_editor.toolbar.isHidden()
         assert window.dockWidgetArea(tree_dock) == Qt.DockWidgetArea.LeftDockWidgetArea
         assert window.dockWidgetArea(props_dock) == Qt.DockWidgetArea.RightDockWidgetArea
         assert window.dockWidgetArea(chat_dock) == Qt.DockWidgetArea.RightDockWidgetArea

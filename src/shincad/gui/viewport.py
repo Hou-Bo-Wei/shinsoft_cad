@@ -51,6 +51,28 @@ class ViewportWidget(QWidget):
         # Otherwise typing 'i' in the viewport switches the triad off.
         self._axes_marker.KeyPressActivationOff()
 
+    @property
+    def input_widget(self) -> QWidget:
+        """The embedded VTK widget that receives the mouse and keyboard events."""
+        return self._vtk_widget
+
+    @property
+    def camera_held(self) -> bool:
+        """True while the camera is app/user controlled (resizes then keep it where it is)."""
+        return self._style.user_manipulated
+
+    @camera_held.setter
+    def camera_held(self, value: bool) -> None:
+        self._style.user_manipulated = value
+
+    def frame_bounds(self, bounds: tuple[float, float, float, float, float, float]) -> None:
+        """Isometric view fitted to ``bounds`` (for content that is not a model shape)."""
+        self.scene.set_view("iso")
+        self.scene.renderer.ResetCamera(*bounds)
+        self.scene.refresh_clipping_range()
+        self._style.user_manipulated = False
+        self.render()
+
     def show_shape(self, shape) -> None:  # type: ignore[no-untyped-def]
         self.scene.show_shape(shape)
         self.scene.reset_camera_iso()

@@ -52,7 +52,7 @@ def test_empty_document_tree_shows_part_and_datums(qapp):
 def test_features_listed_with_type_labels(setup):
     _, tree, sketch_id, extrude_id = setup
     labels = tree.labels()
-    assert labels[5:] == ["底板草圖（草圖）", "拉伸1（拉伸）"]
+    assert labels[5:] == ["底板草圖（草圖）", "拉伸1（伸長填料）"]  # GUI shows the SolidWorks term
     assert tree.item_for_feature(sketch_id) is not None
 
 
@@ -134,12 +134,28 @@ def test_rename_via_dialog(setup, monkeypatch):
 
 def test_edit_action_and_double_click_request_editing(setup):
     controller, tree, sketch_id, extrude_id = setup
-    requested = []
+    requested, sketch_requested = [], []
     tree.edit_requested.connect(requested.append)
+    tree.edit_sketch_requested.connect(sketch_requested.append)
     _menu_actions(tree, extrude_id)["編輯"].trigger()
-    tree.itemDoubleClicked.emit(tree.item_for_feature(sketch_id), 0)
+    tree.itemDoubleClicked.emit(tree.item_for_feature(extrude_id), 0)
     tree.itemDoubleClicked.emit(tree.topLevelItem(0).child(0), 0)  # datum: ignored
-    assert requested == [extrude_id, sketch_id]
+    assert requested == [extrude_id, extrude_id]
+    assert sketch_requested == []
+    # a sketch opens the sketch editor instead (double-click and the 編輯草圖 menu entry)
+    tree.itemDoubleClicked.emit(tree.item_for_feature(sketch_id), 0)
+    _menu_actions(tree, sketch_id)["編輯草圖"].trigger()
+    assert sketch_requested == [sketch_id, sketch_id]
+    assert "編輯草圖" not in _menu_actions(tree, extrude_id)
+
+
+def test_extrude_type_label_follows_the_mode(setup):
+    controller, tree, sketch_id, _ = setup
+    assert ft.type_label("extrude", {"mode": "cut"}) == "伸長除料"
+    assert ft.type_label("extrude", {}) == "伸長填料"
+    assert ft.type_label("sketch") == "草圖"
+    cut = add_extrude(controller, sketch_id, depth=1, mode="cut")
+    assert tree.item_for_feature(cut).text(0).endswith("（伸長除料）")
 
 
 def test_delete_via_menu_and_delete_key(setup, qapp):

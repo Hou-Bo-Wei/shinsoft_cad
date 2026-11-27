@@ -38,7 +38,15 @@ def _ask_name(parent: QWidget, current: str) -> str | None:
     return text if ok else None
 
 
-def type_label(type_name: str) -> str:
+#: SolidWorks (Traditional Chinese) terms for the two kinds of extrude. The engine's
+#: own feature type label is the generic 拉伸; the GUI shows the mode-specific term.
+EXTRUDE_LABELS = {"add": "伸長填料", "cut": "伸長除料"}
+
+
+def type_label(type_name: str, params: dict | None = None) -> str:
+    """Display label of a feature type (extrudes depend on their ``mode``)."""
+    if type_name == "extrude":
+        return EXTRUDE_LABELS.get((params or {}).get("mode", "add"), EXTRUDE_LABELS["add"])
     try:
         return get_feature_type(type_name).label
     except KeyError:
@@ -58,6 +66,8 @@ class FeatureTree(QTreeWidget):
     selection_changed = Signal()
     #: User asked to edit a feature (menu or double-click); argument is the feature id.
     edit_requested = Signal(str)
+    #: User asked to edit a sketch feature's geometry (double-click or menu); the feature id.
+    edit_sketch_requested = Signal(str)
 
     def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -105,7 +115,7 @@ class FeatureTree(QTreeWidget):
         marker.setForeground(0, _GREY)
 
     def _add_feature(self, root: QTreeWidgetItem, part, feature) -> None:  # type: ignore[no-untyped-def]
-        label = type_label(feature.type)
+        label = type_label(feature.type, feature.params)
         text = f"{feature.name}（{label}）"
         status = part.statuses.get(feature.id)
         state = status.state if status is not None else "ok"
@@ -220,8 +230,14 @@ class FeatureTree(QTreeWidget):
         super().keyPressEvent(event)
 
     def _on_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
-        if item.data(0, KIND_ROLE) == KIND_FEATURE:
-            self.edit_requested.emit(item.data(0, VALUE_ROLE))
+        if item.data(0, KIND_ROLE) != KIND_FEATURE:
+            return
+        feature_id = item.data(0, VALUE_ROLE)
+        part = self.controller.part
+        if part is not None and part.find(feature_id).type == "sketch":
+            self.edit_sketch_requested.emit(feature_id)
+        else:
+            self.edit_requested.emit(feature_id)
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
         item = self.itemAt(pos)
@@ -246,6 +262,8 @@ class FeatureTree(QTreeWidget):
         feature_id = item.data(0, VALUE_ROLE)
         index = part.index_of(feature_id)
         feature = part.features[index]
+        if feature.type == "sketch":
+            menu.addAction("編輯草圖", lambda: self.edit_sketch_requested.emit(feature_id))
         menu.addAction("編輯", lambda: self.edit_requested.emit(feature_id))
         menu.addAction("重新命名", lambda: self._rename_interactively(feature_id))
         menu.addAction("刪除", lambda: self.act_delete(feature_id))

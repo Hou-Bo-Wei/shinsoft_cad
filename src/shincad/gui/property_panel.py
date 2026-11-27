@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from shincad.core.features import get_feature_type
 from shincad.gui.document_controller import DocumentController
+from shincad.gui.feature_tree import type_label
 
 _UNSET = object()
 
@@ -222,7 +223,7 @@ class PropertyPanel(QWidget):
         self._original = {}
         self._original_name = ""
         self._build_form(type_name, dict(initial or {}), "")
-        self.title_label.setText(f"新增特徵：{get_feature_type(type_name).label}")
+        self.title_label.setText(f"新增特徵：{type_label(type_name, initial)}")
         self.apply_button.setText("確定")
         self._show_buttons(is_sketch=False)
         self.error_label.setText("")
@@ -419,7 +420,19 @@ class PropertyPanel(QWidget):
         payload: dict = {"part_id": self.controller.part_id, "type": self._type_name, "params": params}
         if self._name_text():
             payload["name"] = self._name_text()
+        elif self._type_name == "extrude":
+            payload["name"] = self._default_extrude_name(params)
         return payload
+
+    def _default_extrude_name(self, params: dict) -> str:
+        """伸長填料N / 伸長除料N, counting extrudes of the same mode."""
+        mode = params.get("mode", "add")
+        part = self.controller.part
+        same = sum(
+            1 for f in (part.features if part is not None else [])
+            if f.type == "extrude" and f.params.get("mode", "add") == mode
+        )
+        return f"{type_label('extrude', params)}{same + 1}"
 
     def _edit_payload(self) -> dict | None:
         """feature_edit parameters holding only what the form changed; None when nothing did."""

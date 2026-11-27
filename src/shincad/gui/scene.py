@@ -64,6 +64,8 @@ class Scene:
         self.renderer.GradientBackgroundOn()
         self._actors: list = []
         self.datum = DatumDisplay(self.renderer)
+        self._dimmed = False
+        self._dim_opacity = 0.22
 
     def model_bounds(self) -> tuple[float, float, float, float, float, float] | None:
         """Bounds of the currently shown model actors (None when empty)."""
@@ -155,6 +157,8 @@ class Scene:
         edge_actor.GetProperty().SetLineWidth(edge_line_width)
         self.renderer.AddActor(edge_actor)
         self._actors.append(edge_actor)
+        if self._dimmed:
+            self.set_dimmed(True, self._dim_opacity)
         self.update_datum_size()
 
     def clear(self) -> None:
@@ -162,6 +166,14 @@ class Scene:
             self.renderer.RemoveActor(actor)
         self._actors.clear()
         self.update_datum_size()
+
+    def set_dimmed(self, dimmed: bool, opacity: float = 0.22) -> None:
+        """Fade the model (sketch mode keeps it visible but out of the way)."""
+        self._dimmed = dimmed
+        self._dim_opacity = opacity
+        for actor in self._actors:
+            actor.GetProperty().SetOpacity(opacity if dimmed else 1.0)
+            actor.SetPickable(not dimmed)
 
     def actor_count(self) -> int:
         return len(self._actors)

@@ -25,6 +25,7 @@ from shincad.gui.feature_tree import FeatureTree
 from shincad.gui.file_ui import FileUi
 from shincad.gui.param_table import ParamTable
 from shincad.gui.property_panel import PropertyPanel
+from shincad.gui.sketch.editor import SketchEditor
 from shincad.gui.viewport import ViewportWidget
 from shincad.gui.viewport_sync import ViewportSync
 
@@ -57,6 +58,7 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_toolbar()
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
+        self.sketch_editor = SketchEditor(self)
         self._connect_signals()
         self.statusBar().showMessage("就緒")
         self._refresh_state()
@@ -89,7 +91,7 @@ class MainWindow(QMainWindow):
         self.delete_action = self._add_enabled(edit_menu, "刪除特徵", self._delete_selected)
 
         view_menu = self.menuBar().addMenu("檢視")
-        fit_action = self._add_enabled(view_menu, "適合視窗", self.viewport.fit_all)
+        fit_action = self._add_enabled(view_menu, "適合視窗", self._fit_all)
         fit_action.setShortcut("F")
         standard_menu = view_menu.addMenu("標準視角")
         self.standard_view_actions: dict[str, QAction] = {}
@@ -118,8 +120,7 @@ class MainWindow(QMainWindow):
             self.datum_actions[kind] = action
 
         insert_menu = self.menuBar().addMenu("插入")
-        self.sketch_action = self._add_enabled(insert_menu, "草圖", lambda: None)
-        self.sketch_action.setEnabled(False)  # wave 3: sketch editor
+        self.sketch_action = self._add_enabled(insert_menu, "草圖", lambda: self.sketch_editor.insert_sketch())
         self.extrude_boss_action = self._add_enabled(
             insert_menu, "伸長填料", lambda: self.insert_extrude("add")
         )
@@ -179,12 +180,43 @@ class MainWindow(QMainWindow):
         self.feature_tree.selection_changed.connect(self._refresh_state)
         self.feature_tree.edit_requested.connect(self.edit_feature)
         self.property_panel.feature_created.connect(self.feature_tree.select_feature)
+        self.property_panel.set_sketch_editing_enabled(True)
+        self.property_panel.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
+        self.feature_tree.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
+        self.feature_tree.selection_changed.connect(self._sync_selected_sketch)
+        self.sketch_editor.mode_changed.connect(self._refresh_state)
 
     # -- document-driven UI state --------------------------------------------------------
+
+    def _fit_all(self) -> None:
+        if self.sketch_editor.active:
+            self.sketch_editor.fit_view()
+        else:
+            self.viewport.fit_all()
+
+    def _sync_selected_sketch(self) -> None:
+        selected = self.feature_tree.selected_feature()
+        sketch_id = selected.id if selected is not None and selected.type == "sketch" else None
+        self.viewport_sync.set_selected_sketch(sketch_id)
 
     def _refresh_state(self) -> None:
         controller = self.controller
         self.setWindowTitle(controller.window_title())
+        if self.sketch_editor.active:
+            # The document is frozen while a sketch is open: only the sketch tools work.
+            for action in (
+                self.new_action, self.open_action, self.save_action, self.save_as_action,
+                self.export_action, self.undo_action, self.redo_action, self.delete_action,
+                self.extrude_boss_action, self.extrude_cut_action, self.sketch_action,
+            ):
+                action.setEnabled(False)
+            self.tree_dock.setEnabled(False)
+            self.props_dock.setEnabled(False)
+            return
+        for action in (self.new_action, self.open_action, self.save_action, self.save_as_action, self.sketch_action):
+            action.setEnabled(True)
+        self.tree_dock.setEnabled(True)
+        self.props_dock.setEnabled(True)
         self.undo_action.setText(controller.undo_text())
         self.undo_action.setEnabled(controller.session.can_undo)
         self.redo_action.setText(controller.redo_text())
@@ -235,6 +267,9 @@ class MainWindow(QMainWindow):
             self.feature_tree.act_delete(feature_id)
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if not self.sketch_editor.request_close():
+            event.ignore()
+            return
         if not self.file_ui.confirm_discard():
             event.ignore()
             return
