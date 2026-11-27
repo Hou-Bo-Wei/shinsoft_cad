@@ -170,6 +170,7 @@ def test_delete_via_menu_and_delete_key(setup, qapp):
     assert len(controller.part.features) == 1
 
 
-def test_context_menu_for_datum_items_is_empty(setup):
+def test_context_menu_for_datum_items_only_offers_hide_and_show(setup):
     _, tree, *_ = setup
-    assert tree.build_context_menu(tree.topLevelItem(0).child(1)).actions() == []
+    actions = tree.build_context_menu(tree.topLevelItem(0).child(1)).actions()
+    assert [a.text() for a in actions] == ["隱藏"]

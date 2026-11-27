@@ -262,6 +262,30 @@ def _cmd_rollback_set(document: "Document", params: dict) -> dict:
     return _summary_result(part)
 
 
+#: Fixed items of the datum display; reference planes/axes are addressed by feature id.
+DATUM_ITEMS = ("origin", "top", "front", "right", "axes", "reference")
+_DATUM_ITEM_TEXT = (
+    "origin＝原點；top／front／right＝上視／前視／右視基準面；axes＝座標軸標記；"
+    "reference＝所有參考幾何（基準面與基準軸）；或單一基準面／基準軸特徵的 id"
+)
+
+
+def _cmd_datum_visibility_set(document: "Document", params: dict) -> dict:
+    item = params["item"]
+    if item not in DATUM_ITEMS:
+        known = any(
+            f.id == item and f.type in ("ref_plane", "ref_axis")
+            for part in document.parts
+            for f in part.features
+        )
+        if not known:
+            raise CommandError(
+                f"找不到可顯示或隱藏的項目 '{item}'（可用：{'、'.join(DATUM_ITEMS)}，或基準面／基準軸特徵 id）"
+            )
+    document.set_hidden(item, not params["visible"])
+    return {"item": item, "visible": params["visible"]}
+
+
 # ---------------------------------------------------------------------------
 # specs
 
@@ -426,6 +450,22 @@ def _builtin_specs() -> list[CommandSpec]:
                 name={"type": "string", "minLength": 1, "description": "參數名稱"},
             ),
             handler=_cmd_param_delete,
+        ),
+        CommandSpec(
+            name="datum_visibility_set",
+            description=(
+                "顯示或隱藏基準幾何（不影響模型、不進復原記錄，會隨文件儲存）。"
+                "參數 item：" + _DATUM_ITEM_TEXT + "；visible：true 顯示、false 隱藏。"
+            ),
+            label="顯示／隱藏基準",
+            schema=_schema(
+                "item",
+                "visible",
+                item={"type": "string", "minLength": 1, "description": _DATUM_ITEM_TEXT},
+                visible={"type": "boolean", "description": "true 顯示、false 隱藏"},
+            ),
+            handler=_cmd_datum_visibility_set,
+            view_only=True,
         ),
     ]
 

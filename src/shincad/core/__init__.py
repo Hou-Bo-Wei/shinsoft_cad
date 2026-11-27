@@ -1,5 +1,7 @@
 """ShinCAD core: document, commands, undo, feature tree, parameters, save/load."""
 
 from shincad.core.feature_types import register_builtin_features
+from shincad.core.reference_features import register_reference_features
 
 register_builtin_features()
+register_reference_features()

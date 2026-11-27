@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -16,13 +16,16 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from shincad.core.features import get_feature_type
+from shincad.core.reference_features import describe_reference
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import type_label
+from shincad.gui.selection import SelectionModel, reference_from_pick
 
 _UNSET = object()
 
@@ -44,9 +47,27 @@ KEY_LABELS = {
     "radius": "半徑 (mm)",
     "height": "高度 (mm)",
     "axis": "軸向",
+    "base": "基準",
+    "offset": "偏移距離 (mm)",
+    "flip": "反向",
+    "edge": "邊",
+    "points": "點（兩個）",
+    "face": "圓柱／圓錐面",
+    "planes": "平面（兩個）",
+    "axis": "旋轉軸",
+    "angle": "角度 (°)",
 }
 VALUE_LABELS = {
-    "mode": {"add": "填料", "cut": "除料"},
+    "mode": {
+        "add": "填料",
+        "cut": "除料",
+        "edge": "直線邊",
+        "points": "兩點",
+        "surface": "圓柱／圓錐面",
+        "planes": "兩平面交線",
+        "offset": "偏移距離",
+        "angle": "角度",
+    },
     "end": {
         "blind": "指定深度",
         "symmetric": "兩側對稱",
@@ -62,6 +83,32 @@ END_DEPTH_FIELDS = {
     "two_sided": {"depth", "depth2"},
 }
 DEPTH_KEYS = ("depth", "depth2")
+# Fields that only matter for some "mode" choices of a feature type.
+MODE_FIELDS = {
+    "ref_axis": {"edge": {"edge"}, "points": {"points"}, "surface": {"face"}, "planes": {"planes"}},
+    "ref_plane": {"offset": {"offset"}, "angle": {"axis", "angle"}},
+}
+
+
+@dataclass(frozen=True)
+class RefSpec:
+    """What a reference field accepts: reference kinds and how many of them."""
+
+    accepts: tuple[str, ...]
+    count: int = 1  # 1: the value is one reference dict; more: a list of exactly ``count``
+    hint: str = "在 3D 視圖或特徵樹選取"
+
+
+_PLANE_KINDS = ("datum", "face", "plane_feature")
+#: Selection-box fields by (feature type, parameter). Later features add their own entries.
+REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
+    ("ref_plane", "base"): RefSpec(_PLANE_KINDS, hint="選取基準面或實體的平面"),
+    ("ref_plane", "axis"): RefSpec(("edge", "axis_feature"), hint="選取旋轉軸（直線邊或基準軸）"),
+    ("ref_axis", "edge"): RefSpec(("edge", "axis_feature"), hint="選取一條直線邊"),
+    ("ref_axis", "points"): RefSpec(("vertex",), count=2, hint="依序選取兩個頂點"),
+    ("ref_axis", "face"): RefSpec(("face",), hint="選取圓柱面或圓錐面"),
+    ("ref_axis", "planes"): RefSpec(_PLANE_KINDS, count=2, hint="選取兩個平面"),
+}
 
 
 def _format_number(value: Any) -> str:
@@ -100,6 +147,74 @@ def sketch_summary(sketch: Any) -> str:
     return f"平面：{plane_text}；圖元 {len(entities)} 個；約束 {len(constraints)} 個"
 
 
+class ReferenceBox(QWidget):
+    """SolidWorks-style selection box: click it, then pick in the 3D view or the tree.
+
+    Holds persistent references (``core.reference_features`` dicts), one or
+    ``spec.count`` of them. While it is *active* the property panel feeds it
+    from the selection.
+    """
+
+    activated = Signal(object)
+    value_changed = Signal()
+
+    ACTIVE_STYLE = "QLineEdit { border: 2px solid #2d7de0; background: #eaf3ff; }"
+
+    def __init__(self, spec: RefSpec, describe, parent: QWidget | None = None) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(parent)
+        self.spec = spec
+        self._describe = describe
+        self._refs: list[dict] = []
+        self.active = False
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.edit = QLineEdit()
+        self.edit.setReadOnly(True)
+        self.edit.setPlaceholderText(spec.hint)
+        self.edit.installEventFilter(self)
+        layout.addWidget(self.edit, 1)
+        self.clear_button = QToolButton()
+        self.clear_button.setText("×")
+        self.clear_button.setToolTip("清除")
+        self.clear_button.clicked.connect(lambda: self.set_value(None))
+        layout.addWidget(self.clear_button)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
+        if obj is self.edit and event.type() == QEvent.Type.MouseButtonPress:
+            self.activated.emit(self)
+        return False
+
+    def value(self) -> Any:
+        """One reference dict (count 1), a list (count > 1), or None when empty."""
+        if not self._refs:
+            return None
+        return self._refs[0] if self.spec.count == 1 else list(self._refs)
+
+    def set_value(self, value: Any) -> None:
+        if value is None:
+            refs: list[dict] = []
+        elif isinstance(value, dict):
+            refs = [value]
+        else:
+            refs = [r for r in value if isinstance(r, dict)]
+        refs = refs[-self.spec.count:]
+        if refs == self._refs:
+            return
+        self._refs = refs
+        self.edit.setText("、".join(self._describe(r) for r in refs))
+        self.value_changed.emit()
+
+    def accept(self, refs: list[dict]) -> None:
+        """Take the references that fit (newest last) from the current selection."""
+        fitting = [r for r in refs if r.get("kind") in self.spec.accepts]
+        if fitting:
+            self.set_value(fitting)
+
+    def set_active(self, active: bool) -> None:
+        self.active = active
+        self.edit.setStyleSheet(self.ACTIVE_STYLE if active else "")
+
+
 @dataclass
 class _Field:
     key: str
@@ -129,6 +244,8 @@ class PropertyPanel(QWidget):
         self._fields: dict[str, _Field] = {}
         self._hidden: set[str] = set()
         self._busy = False
+        self._selection: SelectionModel | None = None
+        self._active_box: ReferenceBox | None = None
 
         layout = QVBoxLayout(self)
         self.title_label = QLabel(IDLE_HINT)
@@ -171,6 +288,21 @@ class PropertyPanel(QWidget):
     @property
     def feature_id(self) -> str | None:
         return self._feature_id
+
+    def set_selection_model(self, selection: SelectionModel) -> None:
+        """Let reference fields take their values from the 3D / tree selection."""
+        self._selection = selection
+        selection.changed.connect(self._on_selection_changed)
+
+    def reference_box(self, key: str) -> ReferenceBox:
+        """The selection box of parameter ``key`` (tests and tooling)."""
+        widget = self._fields[key].widget
+        assert isinstance(widget, ReferenceBox)
+        return widget
+
+    def activate_reference(self, key: str) -> None:
+        """Make the box of ``key`` the one the next selection fills."""
+        self._activate_box(self.reference_box(key))
 
     def set_sketch_editing_enabled(self, enabled: bool) -> None:
         """Wave 3 hook: enables the 編輯草圖 button for sketch features."""
@@ -223,6 +355,7 @@ class PropertyPanel(QWidget):
         self._original = {}
         self._original_name = ""
         self._build_form(type_name, dict(initial or {}), "")
+        self._fill_from_selection()
         self.title_label.setText(f"新增特徵：{type_label(type_name, initial)}")
         self.apply_button.setText("確定")
         self._show_buttons(is_sketch=False)
@@ -290,6 +423,7 @@ class PropertyPanel(QWidget):
         self.edit_sketch_button.setEnabled(is_sketch and self._sketch_editing_enabled)
 
     def _clear_form(self) -> None:
+        self._active_box = None
         self._fields = {}
         self._hidden = set()
         while self._form.rowCount():
@@ -323,6 +457,12 @@ class PropertyPanel(QWidget):
         default = prop.get("default", _UNSET)
         if key == "sketch" and type_name == "sketch":
             return self._summary_field(key, sketch_summary(value if value is not _UNSET else None))
+        if key == "face_ref" and type_name == "sketch":
+            text = "—" if value is _UNSET else self._describe(value)
+            return self._summary_field(key, f"建立在：{text}")
+        spec = REFERENCE_FIELDS.get((type_name, key))
+        if spec is not None:
+            return self._reference_box_field(key, spec, value)
         if key == "sketch" and "string" in types:
             return self._reference_field(key, value if value is not _UNSET else "")
         if "enum" in prop:
@@ -338,6 +478,60 @@ class PropertyPanel(QWidget):
             return field
         summary = json.dumps(value, ensure_ascii=False) if value is not _UNSET else ""
         return self._summary_field(key, summary[:120] + ("…" if len(summary) > 120 else ""))
+
+    def _describe(self, ref: Any) -> str:
+        """zh-TW text of a reference, with feature names instead of ids."""
+        part = self.controller.part
+
+        def name_of(feature_id: str) -> str:
+            if part is not None:
+                for feature in part.features:
+                    if feature.id == feature_id:
+                        return feature.name
+            return feature_id
+
+        return describe_reference(ref, name_of)
+
+    def _reference_box_field(self, key: str, spec: RefSpec, value: Any) -> _Field:
+        box = ReferenceBox(spec, self._describe)
+        if value is not _UNSET:
+            box.set_value(value)
+        box.activated.connect(self._activate_box)
+        return _Field(
+            key, box, lambda: _UNSET if box.value() is None else box.value(), box.set_value
+        )
+
+    def _activate_box(self, box: ReferenceBox) -> None:
+        if self._active_box is not None and self._active_box is not box:
+            self._active_box.set_active(False)
+        self._active_box = box
+        box.set_active(True)
+        # whatever is selected right now already counts
+        self._on_selection_changed()
+
+    def _fill_from_selection(self) -> None:
+        """New features start with the current selection in their first fitting boxes."""
+        for field in self._fields.values():
+            if isinstance(field.widget, ReferenceBox) and field.widget.value() is None:
+                self._take_selection(field.widget)
+
+    def _take_selection(self, box: ReferenceBox) -> None:
+        part = self.controller.part
+        if self._selection is None or part is None:
+            return
+        found: list[dict] = []
+        for pick in self._selection.items():
+            try:
+                ref = reference_from_pick(pick, part.shape)
+            except Exception:  # noqa: BLE001  (a pick that cannot become a reference is skipped)
+                ref = None
+            if ref is not None:
+                found.append(ref)
+        box.accept(found)
+
+    def _on_selection_changed(self) -> None:
+        if self._active_box is not None:
+            self._take_selection(self._active_box)
 
     @staticmethod
     def _summary_field(key: str, text: str) -> _Field:
@@ -390,6 +584,18 @@ class PropertyPanel(QWidget):
         return _Field(key, combo, lambda: combo.currentData() if combo.currentIndex() >= 0 else _UNSET, write)
 
     def _update_visibility(self) -> None:
+        mode_field = self._fields.get("mode")
+        by_mode = MODE_FIELDS.get(self._type_name or "")
+        if mode_field is not None and by_mode is not None and mode_field.read() in by_mode:
+            needed_keys = by_mode[mode_field.read()]
+            for key in set().union(*by_mode.values()):
+                field = self._fields.get(key)
+                if field is not None:
+                    if key in needed_keys:
+                        self._hidden.discard(key)
+                    else:
+                        self._hidden.add(key)
+                    self._form.setRowVisible(field.widget, key in needed_keys)
         end_field = self._fields.get("end")
         if end_field is None:
             return

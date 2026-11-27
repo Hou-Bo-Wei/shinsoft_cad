@@ -89,10 +89,19 @@ def test_schemas_describe_units_planes_and_sketch_and_extrude_formats() -> None:
     assert data["properties"]["entities"]["items"]["properties"]["kind"]["enum"] == ["point", "line", "circle", "arc"]
 
 
-def test_no_face_or_edge_selection_is_offered() -> None:
-    # No command consumes a selector yet, so no tool may pretend to.
-    text = json.dumps(build_toolset().tools, ensure_ascii=False).lower()
-    assert "selector" not in text
+def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
+    # Only features that resolve face/edge references (reference geometry and
+    # sketches on faces) may mention selectors; no other tool pretends to.
+    toolset = build_toolset()
+    consumers = {"feature_add__ref_plane", "feature_add__ref_axis", "feature_add__sketch", "feature_edit"}
+    for tool in toolset.tools:
+        name = tool["function"]["name"]
+        text = json.dumps(tool, ensure_ascii=False).lower()
+        if name in consumers or name.startswith("feature_edit"):
+            continue
+        assert "selector" not in text, name
+    ref_plane = json.dumps(_tool(toolset, "feature_add__ref_plane"), ensure_ascii=False)
+    assert "selector" in ref_plane and "offset" in ref_plane
 
 
 def test_file_commands_are_never_exposed() -> None:

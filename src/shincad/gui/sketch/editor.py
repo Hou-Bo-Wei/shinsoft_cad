@@ -24,7 +24,9 @@ from shincad.gui.sketch.render import SketchRenderer
 from shincad.gui.sketch.panel import SketchPanel
 from shincad.gui.sketch.tools import Pointer, Tool, edit_dimension, make_tool
 from shincad.gui.sketch.workspace import SketchWorkspace
+from shincad.kernel import references as refs
 from shincad.sketch.errors import SketchError
+from shincad.sketch.features import effective_sketch_data
 from shincad.sketch.model import Sketch
 from shincad.sketch.plane import SketchPlane
 
@@ -76,6 +78,8 @@ class SketchEditor(QObject):
         self.ws: SketchWorkspace | None = None
         self.tool: Tool | None = None
         self.feature_id: str | None = None
+        #: Reference of the face or reference plane the sketch lives on (None: a datum plane).
+        self.face_ref: dict | None = None
         self.renderer: SketchRenderer | None = None
         self.projector: PlaneProjector | None = None
         self.last_pos: tuple[float, float] | None = None
@@ -85,6 +89,7 @@ class SketchEditor(QObject):
         self.confirm_discard = self._confirm_discard_dialog
         self._saved_camera: dict | None = None
         self._saved_planes_visible = True
+        self._saved_reference_visible = True
         self._left_down = False
         self._ignore_release = False
         self._camera_key: tuple | None = None
@@ -172,10 +177,21 @@ class SketchEditor(QObject):
     # -- entering and leaving ----------------------------------------------------------------
 
     def insert_sketch(self) -> bool:
-        """插入 → 草圖: use the selected datum plane or ask which one."""
+        """插入 → 草圖: on the selected planar face, reference plane or datum plane, else ask."""
         if self.active:
             return False
-        plane = self.window.feature_tree.selected_plane()  # type: ignore[attr-defined]
+        if self.controller.part is None:
+            self._message("文件中沒有零件，無法建立草圖")
+            return False
+        selection = self.window.selection  # type: ignore[attr-defined]
+        face = selection.first("face")
+        if face is not None:
+            return self.begin_on_face(face.index)
+        ref_plane = selection.first("ref_plane")
+        if ref_plane is not None:
+            return self.begin_on_reference_plane(ref_plane.key)
+        datum = selection.first("datum_plane")
+        plane = datum.key if datum is not None else self.window.feature_tree.selected_plane()  # type: ignore[attr-defined]
         if plane is None:
             plane = self.ask_plane()
         if plane is None:
@@ -193,6 +209,39 @@ class SketchEditor(QObject):
         except SketchError as exc:
             self._message(str(exc))
             return False
+        self.face_ref = None
+        return self._begin(sketch, None)
+
+    def begin_on_face(self, face_index: int) -> bool:
+        """Sketch on planar face ``face_index`` of the displayed shape (plane follows the face)."""
+        part = self.controller.part
+        if self.active or part is None or part.shape is None:
+            return False
+        try:
+            frame = refs.face_plane_frame(part.shape, face_index)
+            face_ref = {"kind": "face", "selector": refs.face_reference(part.shape, face_index)}
+        except refs.StaleReferenceError as exc:
+            self._message(f"{exc}，無法在其上建立草圖")
+            return False
+        return self._begin_on_frame(frame, face_ref)
+
+    def begin_on_reference_plane(self, feature_id: str) -> bool:
+        """Sketch on the reference plane feature ``feature_id``."""
+        part = self.controller.part
+        data = part.resolved.get(feature_id) if part is not None else None
+        if self.active or data is None or data.get("kind") != "plane":
+            self._message("這個基準面目前無法使用（建構失敗或已被抑制）")
+            return False
+        frame = refs.PlaneFrame(tuple(data["origin"]), tuple(data["x_dir"]), tuple(data["y_dir"]))  # type: ignore[arg-type]
+        return self._begin_on_frame(frame, {"kind": "plane_feature", "feature": feature_id})
+
+    def _begin_on_frame(self, frame: "refs.PlaneFrame", face_ref: dict) -> bool:
+        try:
+            sketch = Sketch(SketchPlane(frame.origin, frame.x_dir, frame.y_dir))
+        except SketchError as exc:
+            self._message(str(exc))
+            return False
+        self.face_ref = face_ref
         return self._begin(sketch, None)
 
     def begin_edit(self, feature_id: str) -> bool:
@@ -206,10 +255,12 @@ class SketchEditor(QObject):
         if feature.type != "sketch":
             return False
         try:
-            sketch = Sketch.from_dict(feature.params["sketch"])
+            data = effective_sketch_data(feature.params, part.resolved.get(feature_id))
+            sketch = Sketch.from_dict(data)
         except Exception as exc:  # noqa: BLE001  (corrupt stored data must not crash the UI)
             self._message(f"無法開啟草圖：{exc}")
             return False
+        self.face_ref = feature.params.get("face_ref")
         return self._begin(sketch, feature_id)
 
     def _begin(self, sketch: Sketch, feature_id: str | None) -> bool:
@@ -222,7 +273,9 @@ class SketchEditor(QObject):
         self.renderer = SketchRenderer(scene.renderer, plane)
         self._saved_camera = self._read_camera()
         self._saved_planes_visible = self.viewport.is_datum_visible("planes")
+        self._saved_reference_visible = self.viewport.is_datum_visible("reference")
         self.viewport.set_datum_visible("planes", False)
+        self.viewport.set_datum_visible("reference", False)
         scene.set_dimmed(True)
         self.window.viewport_sync.set_hidden_sketch(feature_id)  # type: ignore[attr-defined]
         self._enter_plane_view(sketch)
@@ -237,7 +290,8 @@ class SketchEditor(QObject):
         self._set_ui_active(True)
         self.mode_changed.emit(True)
         self.window.statusBar().showMessage(  # type: ignore[attr-defined]
-            f"草圖：{PLANE_LABELS.get(self.plane_name or '', '自訂平面')}", 5000
+            f"草圖：{'模型面／基準面' if self.face_ref else PLANE_LABELS.get(self.plane_name or '', '自訂平面')}",
+            5000,
         )
         self.refresh()
         return True
@@ -256,9 +310,11 @@ class SketchEditor(QObject):
         self.ws = None
         self.tool = None
         self.feature_id = None
+        self.face_ref = None
         self._left_down = False
         scene.set_dimmed(False)
         self.viewport.set_datum_visible("planes", self._saved_planes_visible)
+        self.viewport.set_datum_visible("reference", self._saved_reference_visible)
         self._restore_camera()
         if frame_sketch is not None and scene.model_bounds() is None:
             self._frame_sketch_in_3d(frame_sketch)
@@ -580,12 +636,17 @@ class SketchEditor(QObject):
                 self._end()
                 self._message("草圖是空的，已取消")
                 return True
+            params: dict = {"sketch": data}
+            if self.face_ref is not None:
+                params["face_ref"] = self.face_ref
             result = self.controller.execute_checked(
-                "feature_add", {"part_id": part_id, "type": "sketch", "params": {"sketch": data}}
+                "feature_add", {"part_id": part_id, "type": "sketch", "params": params}
             )
         else:
-            feature = self.controller.part.find(self.feature_id)  # type: ignore[union-attr]
-            if feature.params.get("sketch") == data:
+            part = self.controller.part
+            feature = part.find(self.feature_id)  # type: ignore[union-attr]
+            stored = effective_sketch_data(feature.params, part.resolved.get(self.feature_id))  # type: ignore[union-attr]
+            if stored == data:
                 self._end()
                 self._message("草圖沒有變更")
                 return True

@@ -97,6 +97,8 @@ class Part:
         self.rollback: int | None = None
         self.shape: cadquery.Shape | None = None
         self.statuses: dict[str, FeatureStatus] = {}
+        # data of the last rebuild's non-geometry features, keyed by feature id
+        self.resolved: dict[str, dict] = {}
 
     def _check_feature_id_unique(self, feature: Feature) -> None:
         for existing in self.features:
@@ -132,6 +134,7 @@ class Part:
         current: cadquery.Shape | None = None
         statuses: dict[str, FeatureStatus] = {}
         upstream: dict[str, Feature] = {}
+        resolved: dict[str, dict] = {}
 
         # per-feature failure messages, only kept for the callers that follow
         built_failure: dict[int, str] = {}
@@ -178,7 +181,7 @@ class Part:
                 feature_copy = replace(feature, params=copy.deepcopy(feature.params))
                 record = replace(feature, params=copy.deepcopy(feature.params))
                 context = BuildContext(
-                    self.params, feature_copy, current, upstream, make_explainer(index)
+                    self.params, feature_copy, current, upstream, make_explainer(index), resolved
                 )
                 built: Any = feature_type.build(context)
             except FeatureError as exc:
@@ -192,10 +195,13 @@ class Part:
                     fail(index, "特徵未回傳有效的實體")
                     continue
                 current = built
+            elif isinstance(built, dict):
+                resolved[feature.id] = built
             statuses[feature.id] = FeatureStatus(state="ok")
             upstream[feature.id] = record
         self.shape = current
         self.statuses = statuses
+        self.resolved = resolved
         return RebuildResult(shape=current, statuses=dict(statuses))
 
     def find(self, feature_id: str) -> Feature:
@@ -329,6 +335,10 @@ class Document:
         self.parts: list[Part] = []
         self._counters = _Counters()
         self._listeners: list[Callable[[Document], None]] = []
+        self._view_listeners: list[Callable[[Document], None]] = []
+        # Display state saved with the file but outside the undo history:
+        # ``{"hidden": [datum token or reference feature id, ...]}``.
+        self.view: dict[str, Any] = {"hidden": []}
 
     def _all_ids(self) -> set[str]:
         ids: set[str] = set()
@@ -398,14 +408,59 @@ class Document:
         """Rebuild every part, keyed by part id."""
         return {part.id: part.rebuild() for part in self.parts}
 
-    def to_dict(self) -> dict[str, Any]:
-        """JSON-safe dict; counters survive roundtrips so ids never repeat."""
+    def to_dict(self, *, with_view: bool = False) -> dict[str, Any]:
+        """JSON-safe dict; counters survive roundtrips so ids never repeat.
+
+        ``view`` (what is shown or hidden) is only included for the project
+        file: undo snapshots leave it out, so it is not part of the history.
+        """
         self._bump_counters_to_cover_existing_ids()
-        return {
+        data: dict[str, Any] = {
             "name": self.name,
             "counters": dict(self._counters.by_prefix),
             "parts": [part.to_dict() for part in self.parts],
         }
+        if with_view and self.view["hidden"]:
+            data["view"] = copy.deepcopy(self.view)
+        return data
+
+    # -- display state (not undoable) -----------------------------------------
+
+    def is_hidden(self, item: str) -> bool:
+        """True when ``item`` (datum token or reference feature id) is hidden."""
+        return item in self.view["hidden"]
+
+    def set_hidden(self, item: str, hidden: bool) -> bool:
+        """Show or hide ``item``; returns True when the state changed."""
+        current = self.view["hidden"]
+        if hidden == (item in current):
+            return False
+        if hidden:
+            current.append(item)
+        else:
+            current.remove(item)
+        return True
+
+    def add_view_listener(self, cb: Callable[[Document], None]) -> None:
+        """Register a listener for display-state changes (``notify_view``)."""
+        self._view_listeners.append(cb)
+
+    def notify_view(self) -> None:
+        """Tell the view listeners the shown/hidden state changed."""
+        for listener in list(self._view_listeners):
+            try:
+                listener(self)
+            except Exception:
+                _logger.exception("document view listener raised: %r", listener)
+
+    @staticmethod
+    def _view_from_dict(raw: Any) -> dict[str, Any]:
+        hidden: list[str] = []
+        if isinstance(raw, dict) and isinstance(raw.get("hidden"), list):
+            for item in raw["hidden"]:
+                if isinstance(item, str) and item and item not in hidden:
+                    hidden.append(item)
+        return {"hidden": hidden}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Document":
@@ -433,6 +488,7 @@ class Document:
             _ensure_unique_id("part", {p.id: p for p in document.parts}, part.id)
             document.parts.append(part)
         document._bump_counters_to_cover_existing_ids()
+        document.view = cls._view_from_dict(d.get("view"))
         return document
 
     def load_state(self, d: dict[str, Any]) -> None:
@@ -441,6 +497,7 @@ class Document:
         self.name = replacement.name
         self.parts = replacement.parts
         self._counters = replacement._counters
+        # the display state is not part of snapshots; ``self.view`` stays
 
     def add_listener(self, cb: Callable[[Document], None]) -> None:
         """Register a change listener; listener exceptions are logged, not fatal."""

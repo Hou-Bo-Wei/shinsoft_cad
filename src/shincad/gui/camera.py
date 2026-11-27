@@ -626,6 +626,8 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         super().__init__()
         self.on_left_click: Callable[[float, float], None] | None = None
         self.on_right_click: Callable[[float, float], None] | None = None
+        #: ``f(x, y)`` (y from the top) while the mouse moves with no camera drag.
+        self.on_hover: Callable[[float, float], None] | None = None
         self._drag_mode: str | None = None
         self._last_pos: tuple[int, int] | None = None
         # Press positions are tracked per button so mixed presses (e.g.
@@ -695,8 +697,16 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self._last_pos = None
         self._press_pos.pop("middle", None)
 
+    def control_down(self) -> bool:
+        """True while Ctrl is held (for click callbacks)."""
+        return bool(self._interactor is not None and self._interactor.GetControlKey())
+
     def _on_mouse_move(self, obj: vtk.vtkObject, event: str) -> None:
-        if self._drag_mode is None or self._renderer is None:
+        if self._drag_mode is None:
+            if self.on_hover is not None and self._interactor is not None and not self._press_pos:
+                self.on_hover(self._interactor.GetEventPosition()[0], _event_y_top(self._interactor))
+            return
+        if self._renderer is None:
             return
         ex, ey = self._interactor.GetEventPosition()  # type: ignore[union-attr]
         dx = ex - self._last_pos[0]

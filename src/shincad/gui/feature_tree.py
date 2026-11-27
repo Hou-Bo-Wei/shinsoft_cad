@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QKeyEvent
+from PySide6.QtCore import QPoint, QPointF, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QInputDialog, QMenu, QStyle, QTreeWidget, QTreeWidgetItem, QWidget
 
 from shincad.core.features import get_feature_type
@@ -31,6 +31,52 @@ _GREY = QBrush(QColor(140, 140, 140))
 _RED = QBrush(QColor(200, 30, 30))
 
 Key = tuple[str, str]
+
+#: Reference geometry feature types: they can be shown and hidden like the datum items.
+REFERENCE_TYPES = ("ref_plane", "ref_axis")
+
+_ICON_SIZE = 16
+_PLANE_COLORS = {"top": (60, 110, 200), "front": (40, 150, 70), "right": (210, 120, 30)}
+_REF_COLORS = {"ref_plane": (30, 140, 150), "ref_axis": (150, 60, 190)}
+
+
+def blank_icon() -> QIcon:
+    """Transparent icon: keeps feature rows aligned with the datum rows that have icons."""
+    pixmap = QPixmap(_ICON_SIZE, _ICON_SIZE)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    return QIcon(pixmap)
+
+
+def datum_icon(kind: str, name: str = "", hidden: bool = False) -> QIcon:
+    """Small drawn icon of a datum item; grey when the item is hidden."""
+    pixmap = QPixmap(_ICON_SIZE, _ICON_SIZE)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if hidden:
+        rgb = (170, 170, 170)
+    elif kind in ("plane", "ref_plane"):
+        rgb = _PLANE_COLORS.get(name, _REF_COLORS["ref_plane"])
+    elif kind == "origin":
+        rgb = (200, 170, 20)
+    else:
+        rgb = _REF_COLORS["ref_axis"]
+    color = QColor(*rgb)
+    painter.setPen(QPen(color, 1.5))
+    if kind in ("plane", "ref_plane"):
+        fill = QColor(*rgb, 70)
+        painter.setBrush(fill)
+        painter.drawPolygon(QPolygonF([QPointF(3, 12), QPointF(10, 12), QPointF(14, 4), QPointF(7, 4)]))
+    elif kind == "origin":
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(8, 8), 3.5, 3.5)
+    else:
+        pen = QPen(color, 1.5)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(2, 13), QPointF(14, 3))
+    painter.end()
+    return QIcon(pixmap)
 
 
 def _ask_name(parent: QWidget, current: str) -> str | None:
@@ -78,6 +124,7 @@ class FeatureTree(QTreeWidget):
         self.currentItemChanged.connect(lambda *_: self.selection_changed.emit())
         self.itemDoubleClicked.connect(self._on_double_clicked)
         controller.changed.connect(self.refresh)
+        controller.view_changed.connect(self.refresh)
         self.refresh()
 
     # -- content -------------------------------------------------------------------
@@ -99,10 +146,15 @@ class FeatureTree(QTreeWidget):
     def _fill(self, part) -> None:  # type: ignore[no-untyped-def]
         root = QTreeWidgetItem(self, [part.name])
         root.setData(0, KIND_ROLE, KIND_PART)
+        document = self.controller.document
         for kind, value, text in DATUM_ITEMS:
             item = QTreeWidgetItem(root, [text])
             item.setData(0, KIND_ROLE, kind)
             item.setData(0, VALUE_ROLE, value)
+            hidden = document.is_hidden(value or "origin")
+            item.setIcon(0, datum_icon(kind, value, hidden))
+            if hidden:
+                item.setForeground(0, _GREY)
         for index, feature in enumerate(part.features):
             if part.rollback is not None and index == part.rollback:
                 self._add_rollback_marker(root)
@@ -125,6 +177,12 @@ class FeatureTree(QTreeWidget):
         item = QTreeWidgetItem(root, [text])
         item.setData(0, KIND_ROLE, KIND_FEATURE)
         item.setData(0, VALUE_ROLE, feature.id)
+        item.setIcon(0, blank_icon())
+        if feature.type in REFERENCE_TYPES:
+            hidden = self.feature_hidden(feature.id)
+            item.setIcon(0, datum_icon(feature.type, "", hidden))
+            if hidden:
+                item.setForeground(0, _GREY)
         if state in ("suppressed", "rolled_back"):
             item.setForeground(0, _GREY)
         elif state == "error":
@@ -132,6 +190,11 @@ class FeatureTree(QTreeWidget):
             item.setForeground(0, _RED)
             tooltip = f"重建失敗：{status.message}"
         item.setToolTip(0, tooltip)
+
+    def feature_hidden(self, feature_id: str) -> bool:
+        """True when a reference plane/axis is hidden (itself or with all reference geometry)."""
+        document = self.controller.document
+        return document.is_hidden(feature_id) or document.is_hidden("reference")
 
     def _items(self) -> list[QTreeWidgetItem]:
         root = self.topLevelItem(0)
@@ -151,6 +214,13 @@ class FeatureTree(QTreeWidget):
     def selected_feature_id(self) -> str | None:
         key = _key_of(self.currentItem())
         return key[1] if key is not None and key[0] == KIND_FEATURE else None
+
+    def item_for_key(self, key: Key) -> QTreeWidgetItem | None:
+        """Tree item of ``(kind, value)`` (datum item or feature), else None."""
+        return next((i for i in self._items() if _key_of(i) == key), None)
+
+    def selected_key(self) -> Key | None:
+        return _key_of(self.currentItem())
 
     def selected_plane(self) -> str | None:
         """Name of the selected datum plane ("top" / "front" / "right"), else None."""
@@ -207,6 +277,10 @@ class FeatureTree(QTreeWidget):
     def act_rollback_end(self) -> bool:
         return self._run("rollback_set", index=None)
 
+    def act_set_visible(self, item: str, visible: bool) -> bool:
+        """Show or hide a datum item ("origin", a plane name) or a reference feature id."""
+        return self.controller.execute("datum_visibility_set", {"item": item, "visible": visible}).ok
+
     def act_rename(self, feature_id: str, name: str) -> bool:
         return self._run("feature_edit", feature_id=feature_id, name=name)
 
@@ -257,6 +331,11 @@ class FeatureTree(QTreeWidget):
             menu.addAction("回溯到最後", self.act_rollback_end)
             return menu
         part = self.controller.part
+        if kind in (KIND_PLANE, KIND_ORIGIN):
+            token = item.data(0, VALUE_ROLE) or "origin"
+            hidden = self.controller.document.is_hidden(token)
+            menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_visible(token, hidden))
+            return menu
         if kind != KIND_FEATURE or part is None:
             return menu
         feature_id = item.data(0, VALUE_ROLE)
@@ -265,6 +344,9 @@ class FeatureTree(QTreeWidget):
         if feature.type == "sketch":
             menu.addAction("編輯草圖", lambda: self.edit_sketch_requested.emit(feature_id))
         menu.addAction("編輯", lambda: self.edit_requested.emit(feature_id))
+        if feature.type in REFERENCE_TYPES:
+            hidden = self.controller.document.is_hidden(feature_id)
+            menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_visible(feature_id, hidden))
         menu.addAction("重新命名", lambda: self._rename_interactively(feature_id))
         menu.addAction("刪除", lambda: self.act_delete(feature_id))
         suppress_text = "解除抑制" if feature.suppressed else "抑制"

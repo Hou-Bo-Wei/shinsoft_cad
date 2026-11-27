@@ -27,6 +27,8 @@ class DocumentController(QObject):
 
     #: The document content changed (command, undo/redo, new/open).
     changed = Signal()
+    #: What is shown or hidden changed (``datum_visibility_set``); not an undoable edit.
+    view_changed = Signal()
     #: A different Document object is now active (new/open).
     replaced = Signal()
     #: Title, dirty flag, path or undo/redo availability changed.
@@ -58,11 +60,13 @@ class DocumentController(QObject):
         self.session = Session(document)
         self.path = path
         document.add_listener(self._on_document_notify)
-        self._saved_state = document.to_dict()
+        document.add_view_listener(self._on_document_view)
+        self._saved_state = document.to_dict(with_view=True)
 
     def _announce_replacement(self) -> None:
         self.replaced.emit()
         self.changed.emit()
+        self.view_changed.emit()
         self.state_changed.emit()
 
     def new(self) -> None:
@@ -85,7 +89,7 @@ class DocumentController(QObject):
             target = target.with_suffix(FILE_EXTENSION)
         save_document(self.document, target)
         self.path = target
-        self._saved_state = self.document.to_dict()
+        self._saved_state = self.document.to_dict(with_view=True)
         self.state_changed.emit()
         return target
 
@@ -107,7 +111,7 @@ class DocumentController(QObject):
 
     @property
     def is_dirty(self) -> bool:
-        return self.document.to_dict() != self._saved_state
+        return self.document.to_dict(with_view=True) != self._saved_state
 
     @property
     def display_name(self) -> str:
@@ -175,6 +179,10 @@ class DocumentController(QObject):
     def redo_text(self) -> str:
         label = self.session.redo_label
         return f"重做 {label}" if label else "重做"
+
+    def _on_document_view(self, _document: Document) -> None:
+        self.view_changed.emit()
+        self.state_changed.emit()
 
     def _on_document_notify(self, _document: Document) -> None:
         self.changed.emit()

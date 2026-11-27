@@ -57,6 +57,11 @@ class ViewportWidget(QWidget):
         return self._vtk_widget
 
     @property
+    def interaction_style(self) -> CadInteractorStyle:
+        """The mouse style (its ``on_left_click`` / ``on_hover`` callbacks drive 3D picking)."""
+        return self._style
+
+    @property
     def camera_held(self) -> bool:
         """True while the camera is app/user controlled (resizes then keep it where it is)."""
         return self._style.user_manipulated
@@ -147,11 +152,14 @@ class ViewportWidget(QWidget):
             self._axes_marker.EnabledOff()
         self.render()
 
-    DATUM_KINDS = ("origin", "planes", "axes")
+    DATUM_KINDS = ("origin", "planes", "axes", "reference")
 
     def set_datum_visible(self, kind: str, visible: bool) -> None:
-        """Toggle one datum display group and redraw."""
-        self.scene.datum.set_visible(kind, visible)
+        """Toggle one datum display group ("reference": all reference geometry) and redraw."""
+        if kind == "reference":
+            self.scene.reference.set_master_visible(visible)
+        else:
+            self.scene.datum.set_visible(kind, visible)
         # Visibility changes alter which actors the near/far planes must
         # cover, so they are recomputed before drawing.
         self.scene.refresh_clipping_range()
@@ -159,6 +167,8 @@ class ViewportWidget(QWidget):
 
     def is_datum_visible(self, kind: str) -> bool:
         """Visibility flag of one datum display group."""
+        if kind == "reference":
+            return self.scene.reference.master_visible
         return self.scene.datum.is_visible(kind)
 
     def render(self) -> None:

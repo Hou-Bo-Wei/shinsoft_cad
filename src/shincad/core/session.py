@@ -197,6 +197,9 @@ class Session:
                 ok=False,
                 message=f"指令 {spec.name!r} 的 handler 回傳 {type(data).__name__}，必須是物件（object）",
             )
+        if spec.view_only:
+            self.document.notify_view()
+            return CommandResult(ok=True, data=data)
         try:
             self.document.rebuild_all()
             warnings = self._collect_warnings()

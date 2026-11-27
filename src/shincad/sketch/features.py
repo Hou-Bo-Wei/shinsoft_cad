@@ -17,6 +17,7 @@ import cadquery
 
 from shincad.core.features import BuildContext, FeatureError, FeatureType, register_feature_type
 from shincad.core.params import ParameterError
+from shincad.core.reference_features import PLANE_REF_TEXT, resolve_plane_ref
 from shincad.core.schema import SchemaError, apply_defaults, validate
 from shincad.kernel.errors import KernelError
 from shincad.kernel.extrude import extrude_faces, intersection_volume
@@ -245,14 +246,27 @@ _SKETCH_DATA_SCHEMA = {
     "additionalProperties": False,
 }
 
+_FACE_REF_TEXT = (
+    "選填。把草圖建立在實體的面或基準面上，並讓它隨上游尺寸變動：給一個平面參照，"
+    "重建時會重新找出該平面，草圖的 plane 以找到的平面為準（所以 sketch.plane 只需寫目前的位置）。"
+    "草圖的 x_dir／y_dir 依平面決定，面的法向朝實體外側；在面上拉伸時填料用預設方向，"
+    "除料要設 reverse=true（朝實體內切）。" + PLANE_REF_TEXT
+)
+
 _SKETCH_SCHEMA = {
     "type": "object",
-    "properties": {"sketch": {"type": "object"}},
+    "properties": {"sketch": {"type": "object"}, "face_ref": {"type": "object"}},
     "required": ["sketch"],
     "additionalProperties": False,
 }
 
-_SKETCH_TOOL_SCHEMA = {**_SKETCH_SCHEMA, "properties": {"sketch": _SKETCH_DATA_SCHEMA}}
+_SKETCH_TOOL_SCHEMA = {
+    **_SKETCH_SCHEMA,
+    "properties": {
+        "sketch": _SKETCH_DATA_SCHEMA,
+        "face_ref": {"type": "object", "description": _FACE_REF_TEXT},
+    },
+}
 
 _DEPTH_TEXT = "數值（mm）或引用零件參數的運算式字串，必須為正"
 
@@ -295,19 +309,40 @@ def _apply_schema(ctx: BuildContext, schema: dict) -> BuildContext:
     except SchemaError as exc:
         raise FeatureError(f"特徵 {ctx.feature.name!r} 的參數不符合規格：{exc}") from None
     replaced = dataclasses.replace(ctx.feature, params=applied)
-    return BuildContext(
-        ctx.table, replaced, ctx.shape, ctx.upstream, ctx.unavailable_reason
-    )
+    return ctx.with_feature(replaced)
 
 
-def _build_sketch(ctx: BuildContext) -> None:
-    """Validate sketch data only; constraints are not re-solved here."""
+def _build_sketch(ctx: BuildContext) -> dict | None:
+    """Validate sketch data only; constraints are not re-solved here.
+
+    A sketch with a ``face_ref`` resolves its plane against the solid built so
+    far and returns it as resolved data (``{"plane": {...}}``); later features
+    use that plane instead of the stored one.
+    """
     ctx = _apply_schema(ctx, _SKETCH_SCHEMA)
     try:
         Sketch.from_dict(ctx.feature.params["sketch"])
     except Exception as exc:
         raise FeatureError(f"特徵 {ctx.feature.name!r} 的草圖資料無法解析：{exc}") from None
-    return None
+    face_ref = ctx.feature.params.get("face_ref")
+    if face_ref is None:
+        return None
+    frame = resolve_plane_ref(ctx, face_ref, "草圖的 face_ref")
+    return {
+        "plane": {
+            "origin": list(frame.origin),
+            "x_dir": list(frame.x_dir),
+            "y_dir": list(frame.y_dir),
+        }
+    }
+
+
+def effective_sketch_data(record_params: dict, resolved: dict | None) -> dict:
+    """Stored sketch dict with the plane replaced by the resolved one, when there is one."""
+    data = record_params["sketch"]
+    if resolved and isinstance(resolved.get("plane"), dict):
+        data = {**data, "plane": resolved["plane"]}
+    return data
 
 
 def _upstream_sketch(ctx: BuildContext):
@@ -322,10 +357,18 @@ def _upstream_sketch(ctx: BuildContext):
     return record
 
 
+def _upstream_sketch_model(ctx: BuildContext, record) -> Sketch:
+    """The upstream sketch on its current (resolved) plane."""
+    resolved = ctx.upstream_resolved(record.id) if "face_ref" in record.params else None
+    return Sketch.from_dict(effective_sketch_data(record.params, resolved))
+
+
 def _profile_faces(ctx: BuildContext, record) -> list[cadquery.Face]:
     """Extract closed faces from the upstream sketch record."""
     try:
-        sketch = Sketch.from_dict(record.params["sketch"])
+        sketch = _upstream_sketch_model(ctx, record)
+    except FeatureError:
+        raise
     except Exception as exc:
         raise FeatureError(
             f"特徵 {ctx.feature.name!r} 的上游草圖 {record.name!r} 資料無法解析：{exc}"
@@ -394,13 +437,7 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
 
     trimmed = {key: params[key] for key in ("sketch", "mode", "end", "reverse") if key in params}
     trimmed.update({key: params[key] for key in needed})
-    ctx = BuildContext(
-        ctx.table,
-        dataclasses.replace(ctx.feature, params=trimmed),
-        ctx.shape,
-        ctx.upstream,
-        ctx.unavailable_reason,
-    )
+    ctx = ctx.with_feature(dataclasses.replace(ctx.feature, params=trimmed))
 
     if end in _THROUGH_ENDS and (ctx.shape is None or not ctx.shape.Solids()):
         raise FeatureError(f"特徵 {name!r} 的 end 為 {end} 需要先有實體")
@@ -409,7 +446,7 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
     faces = _profile_faces(ctx, sketch_record)
 
     try:
-        direction = Sketch.from_dict(sketch_record.params["sketch"]).plane.normal
+        direction = _upstream_sketch_model(ctx, sketch_record).plane.normal
     except FeatureError:
         raise
     except Exception as exc:

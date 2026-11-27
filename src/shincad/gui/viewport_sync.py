@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import logging
 
+import numpy as np
+
 from shincad.gui.document_controller import DocumentController
-from shincad.gui.sketch.render import SketchWireDisplay
+from shincad.gui.reference_display import RefAxisItem, RefPlaneItem
+from shincad.gui.sketch.render import SketchWireDisplay, sketch_wire_polylines
 from shincad.gui.viewport import ViewportWidget
+from shincad.sketch.features import effective_sketch_data
 
 _logger = logging.getLogger("shincad.gui")
 
@@ -25,8 +29,11 @@ class ViewportSync:
         self.wires = SketchWireDisplay(viewport.scene.renderer)
         self._selected_sketch: str | None = None
         self._hidden_sketch: str | None = None
+        #: Called after every redraw of the shape (the 3D picker refreshes itself here).
+        self.after_update: list = []
         controller.replaced.connect(self._reset)
         controller.changed.connect(self.update)
+        controller.view_changed.connect(self.apply_view)
         self.update()
 
     # -- sketch wires -------------------------------------------------------------------
@@ -36,16 +43,25 @@ class ViewportSync:
         if feature_id != self._selected_sketch:
             self._selected_sketch = feature_id
             self.refresh_wires()
+            self._notify_after_update()
             self.viewport.render()
 
     def set_hidden_sketch(self, feature_id: str | None) -> None:
         """The sketch being edited is drawn by the editor, not as a wire."""
         self._hidden_sketch = feature_id
         self.refresh_wires()
+        self._notify_after_update()
 
     def wire_sketch_ids(self) -> list[str]:
         """Feature ids of the sketches currently drawn as wires."""
         return [feature_id for feature_id, _, _ in self._wire_entries()]
+
+    def wire_polylines(self) -> dict[str, list[np.ndarray]]:
+        """3D polylines of the sketches drawn as wires, by feature id (for picking)."""
+        return {
+            feature_id: [np.asarray(p, dtype=float) for p in sketch_wire_polylines(data)]
+            for feature_id, data, _ in self._wire_entries()
+        }
 
     def _wire_entries(self) -> list[tuple[str, dict, bool]]:
         part = self.controller.part
@@ -64,6 +80,7 @@ class ViewportSync:
                 continue
             data = feature.params.get("sketch")
             if isinstance(data, dict):
+                data = effective_sketch_data(feature.params, part.resolved.get(feature.id))
                 entries.append((feature.id, data, highlighted))
         return entries
 
@@ -84,4 +101,43 @@ class ViewportSync:
             shape = None
         self._had_shape = shape is not None
         self.refresh_wires()
+        self.apply_view(render=False)
         self.viewport.render()
+
+    def _notify_after_update(self) -> None:
+        for callback in self.after_update:
+            callback()
+
+    # -- datum and reference geometry ---------------------------------------------------
+
+    def apply_view(self, *, render: bool = True) -> None:
+        """Show the standard datum items and the reference geometry as the document says."""
+        controller = self.controller
+        document = controller.document
+        scene = self.viewport.scene
+        for name in ("top", "front", "right"):
+            scene.datum.set_plane_visible(name, not document.is_hidden(name))
+        scene.datum.set_visible("origin", not document.is_hidden("origin"))
+        scene.datum.set_visible("axes", not document.is_hidden("axes"))
+        planes: list[RefPlaneItem] = []
+        axes: list[RefAxisItem] = []
+        part = controller.part
+        if part is not None and not document.is_hidden("reference"):
+            for feature in part.features:
+                data = part.resolved.get(feature.id)
+                if data is None or document.is_hidden(feature.id):
+                    continue
+                if feature.type == "ref_plane" and data.get("kind") == "plane":
+                    planes.append(
+                        RefPlaneItem(feature.id, tuple(data["origin"]), tuple(data["x_dir"]), tuple(data["y_dir"]))
+                    )
+                elif feature.type == "ref_axis" and data.get("kind") == "axis":
+                    axes.append(RefAxisItem(feature.id, tuple(data["origin"]), tuple(data["direction"])))
+        bounds = scene.model_bounds()
+        center = (0.0, 0.0, 0.0)
+        if bounds is not None:
+            center = tuple((bounds[2 * i] + bounds[2 * i + 1]) / 2.0 for i in range(3))  # type: ignore[assignment]
+        scene.reference.set_items(planes, axes, center, scene.datum.half_extent)
+        self._notify_after_update()
+        if render:
+            self.viewport.render()

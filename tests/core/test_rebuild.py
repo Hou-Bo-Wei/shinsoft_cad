@@ -526,7 +526,7 @@ def test_rebuild_statuses_order_matches_features():
 def test_registry_has_only_builtin_types_after_all_tests():
     # sketch/extrude are official built-ins from shincad.sketch (registered on
     # package import), so the check still guards only against leftover test types.
-    assert set(features._REGISTRY) == {"box", "cylinder", "sketch", "extrude"}
+    assert set(features._REGISTRY) == {"box", "cylinder", "sketch", "extrude", "ref_plane", "ref_axis"}
 
 
 # ---------------------------------------------------------------------------

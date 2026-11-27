@@ -3,7 +3,8 @@
 A selector spec is a plain-JSON dict::
 
     {"filters": [<filter>, ...],     # applied in order to the candidate set
-     "pick": "all",                  # optional, default "all"
+     "pick": "all",                  # optional, default "all"; also {"nth": n}
+                                     # or {"nearest": [x, y, z]} (closest centre)
      "expect": {"min": 1, "max": 2}, # optional count check on the final result
      "allow_empty": False}           # optional, default False
 
@@ -257,9 +258,13 @@ def _check_pick(value: object, context: str) -> object:
     if isinstance(value, str) and value in _PICK_STRINGS:
         return value
     if isinstance(value, dict):
-        unknown = set(value) - {"nth"}
+        unknown = set(value) - {"nth", "nearest"}
         if unknown:
             _fail(f"{context} 含未知的鍵：{_format_keys(unknown)}")
+        if "nearest" in value:
+            if len(value) != 1:
+                _fail(f"{context} 的 nearest 不可與其他鍵並用")
+            return _check_point(value["nearest"], f"{context} 的 nearest")
         if "nth" not in value:
             _fail(f"{context} dict 必須剛好是 {{\"nth\": n}}")
         nth = value["nth"]
@@ -799,6 +804,12 @@ def _pick(
         else:
             winners = [i for i in ordered if values[i] <= best + tol]
         return winners[:1]
+    if isinstance(pick, dict) and "nearest" in pick:
+        # the candidate whose centre is closest to the stored point; equal
+        # distances resolve to the lowest index
+        by = ctx.face_by_index if kind == "face" else ctx.edge_by_index
+        target = tuple(float(c) for c in pick["nearest"])
+        return [min(ordered, key=lambda i: (math.dist(by[i].center, target), i))]
     # the raw spec value arrives here: str forms are covered above, so only
     # {"nth": n} (validated earlier) can remain
     nth = pick["nth"] if isinstance(pick, dict) else pick

@@ -63,6 +63,9 @@ class CommandSpec:
     ``touches_files``: the command reads or writes the file system; such
     commands are never offered to the LLM (``tool_schemas`` skips them).
 
+    ``view_only``: the command only changes display state (``Document.view``):
+    no rebuild, no undo entry, ``Document.notify_view`` instead of ``notify``.
+
     ``feature_type_variants``: the schema has a ``type`` property naming a
     feature type and a ``params`` object holding that type's parameters. Tool
     generators may then publish one variant per feature type, with ``type``
@@ -76,6 +79,7 @@ class CommandSpec:
     handler: Callable[["Document", dict], dict | None]
     touches_files: bool = False
     feature_type_variants: bool = False
+    view_only: bool = False
 
     def get_schema(self) -> dict:
         """Resolve the schema; callables are invoked lazily."""

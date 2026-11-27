@@ -77,6 +77,9 @@ class DatumDisplay:
         self._marker_extent: float | None = None
         self._visible = {"origin": True, "axes": True, "planes": True}
         self._groups: dict[str, list] = {"origin": [], "axes": [], "planes": []}
+        # Per-plane switches on top of the "planes" group flag (document view state).
+        self._plane_hidden: set[str] = set()
+        self._plane_actors: dict[str, list] = {}
         self._build()
 
     @property
@@ -96,6 +99,7 @@ class DatumDisplay:
         # sizes would be dead handles (hidden ghosts holding stale geometry
         # in all_actors/group_actors), so the group lists start empty here.
         self._groups = {"origin": [], "axes": [], "planes": []}
+        self._plane_actors = {kind: [] for kind in _PLANE_ORDER}
 
         sphere = vtk.vtkSphereSource()
         sphere.SetThetaResolution(24)
@@ -156,8 +160,9 @@ class DatumDisplay:
             fill_props.SetOpacity(0.07)
             fill_actor.SetUseBounds(0)
             fill_actor.SetPickable(False)
-            fill_actor.SetVisibility(self._visible["planes"])
+            fill_actor.SetVisibility(self._plane_shown(kind))
             self._groups["planes"].append(fill_actor)
+            self._plane_actors[kind].append(fill_actor)
             self._renderer.AddActor(fill_actor)
 
             border_actor = vtk.vtkActor()
@@ -169,8 +174,9 @@ class DatumDisplay:
             border_props.SetOpacity(0.55)
             border_actor.SetUseBounds(0)
             border_actor.SetPickable(False)
-            border_actor.SetVisibility(self._visible["planes"])
+            border_actor.SetVisibility(self._plane_shown(kind))
             self._groups["planes"].append(border_actor)
+            self._plane_actors[kind].append(border_actor)
             self._renderer.AddActor(border_actor)
 
     def _remove_from_renderer(self) -> None:
@@ -178,14 +184,42 @@ class DatumDisplay:
             for actor in actors:
                 self._renderer.RemoveActor(actor)
 
+    def _plane_shown(self, name: str) -> bool:
+        return self._visible["planes"] and name not in self._plane_hidden
+
     def set_visible(self, kind: str, visible: bool) -> bool:
         """Toggle a datum group; returns the new visibility state."""
         if kind not in _GROUP_ORDER:
             raise ValueError(f"unknown datum kind: {kind!r}")
         self._visible[kind] = bool(visible)
-        for actor in self._groups[kind]:
-            actor.SetVisibility(visible)
+        if kind == "planes":
+            for name in _PLANE_ORDER:
+                for actor in self._plane_actors[name]:
+                    actor.SetVisibility(self._plane_shown(name))
+        else:
+            for actor in self._groups[kind]:
+                actor.SetVisibility(visible)
         return self._visible[kind]
+
+    def set_plane_visible(self, name: str, visible: bool) -> None:
+        """Show or hide one standard plane (it still needs the "planes" group on)."""
+        if name not in _PLANE_ORDER:
+            raise ValueError(f"unknown datum plane: {name!r}")
+        if visible:
+            self._plane_hidden.discard(name)
+        else:
+            self._plane_hidden.add(name)
+        for actor in self._plane_actors[name]:
+            actor.SetVisibility(self._plane_shown(name))
+
+    def is_plane_visible(self, name: str) -> bool:
+        """Per-plane switch only (the group flag is ``is_visible("planes")``)."""
+        return name not in self._plane_hidden
+
+    def plane_corners(self, name: str) -> list[tuple[float, float, float]]:
+        """The four corners of a standard plane, in loop order."""
+        corners = [_plane_point(name, i, self._half_extent) for i in range(4)]
+        return [corners[0], corners[1], corners[3], corners[2]]
 
     def is_visible(self, kind: str) -> bool:
         """Visibility flag of one datum group."""

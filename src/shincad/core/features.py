@@ -122,6 +122,7 @@ class BuildContext:
         shape: cadquery.Shape | None,
         upstream: Mapping[str, Feature] | None = None,
         unavailable_reason: Callable[[str], str] | None = None,
+        resolved: Mapping[str, dict] | None = None,
     ) -> None:
         self.table = params
         self.feature = feature
@@ -133,6 +134,24 @@ class BuildContext:
             else _UpstreamRecords(upstream or {})
         )
         self.unavailable_reason = unavailable_reason
+        # data computed by earlier non-geometry features (resolved sketch planes,
+        # reference planes and axes), keyed by feature id
+        self._resolved: Mapping[str, dict] = resolved if resolved is not None else {}
+
+    def with_feature(self, feature: Feature) -> "BuildContext":
+        """A context for ``feature`` (e.g. with defaults applied) sharing everything else."""
+        return BuildContext(
+            self.table, feature, self.shape, self.upstream, self.unavailable_reason, self._resolved
+        )
+
+    def upstream_resolved(self, feature_id: str) -> dict:
+        """Deep copy of the data an earlier non-geometry feature resolved.
+
+        ``FeatureError`` when the feature is missing or produced no data.
+        """
+        if feature_id not in self._resolved or feature_id not in self.upstream:
+            raise FeatureError(self._missing_message(feature_id))
+        return copy.deepcopy(self._resolved[feature_id])
 
     def upstream_feature(self, feature_id: str) -> Feature:
         """Return a deep copy of the successful earlier feature with ``feature_id``."""
@@ -207,7 +226,10 @@ class FeatureType:
 
     ``produces_geometry`` is False for feature types that only record data
     (e.g. a sketch); their build never sees shape combination and a
-    successful build keeps the current shape unchanged.
+    successful build keeps the current shape unchanged. Such a build may
+    return a JSON-style ``dict``: it becomes the feature's *resolved data*
+    (``Part.resolved``, ``BuildContext.upstream_resolved``), e.g. the plane a
+    face sketch ended up on or the position of a reference plane.
 
     ``description`` (zh-TW) explains what the type builds and how its
     parameters place geometry; it is shown to the LLM with the schema.

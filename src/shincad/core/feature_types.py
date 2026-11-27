@@ -49,9 +49,7 @@ def _build_context(ctx: BuildContext, schema: dict) -> BuildContext:
     except SchemaError as exc:
         raise FeatureError(f"特徵 {ctx.feature.name!r} 的參數不符合規格：{exc}") from None
     replaced = dataclasses.replace(ctx.feature, params=applied)
-    return BuildContext(
-        ctx.table, replaced, ctx.shape, ctx.upstream, ctx.unavailable_reason
-    )
+    return ctx.with_feature(replaced)
 
 
 def _mode(ctx: BuildContext) -> str:

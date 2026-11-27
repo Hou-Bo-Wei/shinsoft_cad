@@ -285,6 +285,19 @@ class SketchRenderer:
             actor.GetTextProperty().SetColor(*color)
 
 
+def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:
+    """3D polylines of every line, circle and arc of stored sketch ``data`` (``[]`` if invalid)."""
+    try:
+        sketch = Sketch.from_dict(data)
+    except Exception:  # noqa: BLE001  (a broken sketch must not break the view)
+        return []
+    polylines = []
+    for entity_id, entity in sketch.entities.items():
+        if isinstance(entity, (Line, Circle, Arc)):
+            polylines.append([sketch.plane.to_3d(x, y) for x, y in entity_polyline(sketch, entity_id)])
+    return polylines
+
+
 class SketchWireDisplay:
     """Stored sketches shown as wire geometry in the 3D view."""
 
@@ -298,15 +311,7 @@ class SketchWireDisplay:
         normal: list[list[tuple[float, float, float]]] = []
         highlighted: list[list[tuple[float, float, float]]] = []
         for data, is_selected in sketches:
-            try:
-                sketch = Sketch.from_dict(data)
-            except Exception:  # noqa: BLE001  (a broken sketch must not break the view)
-                continue
-            target = highlighted if is_selected else normal
-            for entity_id, entity in sketch.entities.items():
-                if isinstance(entity, (Line, Circle, Arc)):
-                    polyline = entity_polyline(sketch, entity_id)
-                    target.append([sketch.plane.to_3d(x, y) for x, y in polyline])
+            (highlighted if is_selected else normal).extend(sketch_wire_polylines(data))
         self.normal.set_data(normal)
         self.selected.set_data(highlighted)
 

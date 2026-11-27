@@ -23,13 +23,28 @@ from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import FeatureTree
 from shincad.gui.file_ui import FileUi
+from shincad.gui.model_picker import ModelPicker
 from shincad.gui.param_table import ParamTable
 from shincad.gui.property_panel import PropertyPanel
+from shincad.gui.selection import SelectionModel
+from shincad.gui.selection_sync import SelectionTreeSync
 from shincad.gui.sketch.editor import SketchEditor
 from shincad.gui.viewport import ViewportWidget
 from shincad.gui.viewport_sync import ViewportSync
 
 DEFAULT_EXTRUDE_DEPTH = 10
+DEFAULT_REFERENCE_OFFSET = 10
+DEFAULT_REFERENCE_ANGLE = 45
+
+#: View > 顯示/隱藏 items: (datum token of ``datum_visibility_set``, menu text).
+VISIBILITY_ITEMS = (
+    ("top", "上視基準面"),
+    ("front", "前視基準面"),
+    ("right", "右視基準面"),
+    ("origin", "原點"),
+    ("axes", "座標軸（模型空間）"),
+    ("reference", "所有參考幾何"),
+)
 
 # Ctrl+N shortcuts for the seven standard views, in table order.
 VIEW_SHORTCUTS = {
@@ -53,11 +68,16 @@ class MainWindow(QMainWindow):
         self.file_ui = FileUi(self, self.controller)
         self.file_ui.notify = lambda text: self.statusBar().showMessage(text, 5000)
         self._rebuild_error_shown = False
+        self.selection = SelectionModel(self)
         self._build_central()
         self._build_docks()
         self._build_menus()
         self._build_toolbar()
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
+        self.picker = ModelPicker(self.viewport, self.selection, self.viewport_sync)
+        self.viewport_sync.after_update.append(self.picker.refresh)
+        self.picker.refresh()
+        self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         self.sketch_editor = SketchEditor(self)
         self._connect_signals()
         self.statusBar().showMessage("就緒")
@@ -103,21 +123,19 @@ class MainWindow(QMainWindow):
             self.standard_view_actions[name] = action
         self._add_enabled(view_menu, "等角視圖", self.viewport.iso_view)
 
-        self.datum_actions: dict[str, QAction] = {}
-        datum_labels = (
-            ("origin", "顯示原點"),
-            ("planes", "顯示基準面"),
-            ("axes", "顯示座標軸（模型空間）"),
-        )
-        for kind, label in datum_labels:
+        # What is shown is document state (saved with the file, not undoable): the
+        # actions run ``datum_visibility_set`` and follow ``controller.view_changed``.
+        self.visibility_menu = view_menu.addMenu("顯示/隱藏")
+        self.visibility_actions: dict[str, QAction] = {}
+        for token, label in VISIBILITY_ITEMS:
             action = self._add_enabled(
-                view_menu,
+                self.visibility_menu,
                 label,
-                lambda checked=False, k=kind: self.viewport.set_datum_visible(k, checked),
+                lambda checked=False, t=token: self.set_item_visible(t, checked),
             )
             action.setCheckable(True)
             action.setChecked(True)
-            self.datum_actions[kind] = action
+            self.visibility_actions[token] = action
 
         insert_menu = self.menuBar().addMenu("插入")
         self.sketch_action = self._add_enabled(insert_menu, "草圖", lambda: self.sketch_editor.insert_sketch())
@@ -127,6 +145,9 @@ class MainWindow(QMainWindow):
         self.extrude_cut_action = self._add_enabled(
             insert_menu, "伸長除料", lambda: self.insert_extrude("cut")
         )
+        reference_menu = insert_menu.addMenu("參考幾何")
+        self.ref_plane_action = self._add_enabled(reference_menu, "基準面…", self.insert_reference_plane)
+        self.ref_axis_action = self._add_enabled(reference_menu, "基準軸…", self.insert_reference_axis)
 
         tools_menu = self.menuBar().addMenu("工具")
         self.ai_settings_action = self._add_enabled(
@@ -154,6 +175,7 @@ class MainWindow(QMainWindow):
         self.tree_dock = self._add_dock("特徵樹", self.feature_tree, Qt.DockWidgetArea.LeftDockWidgetArea)
 
         self.property_panel = PropertyPanel(self.controller)
+        self.property_panel.set_selection_model(self.selection)
         self.param_table = ParamTable(self.controller)
         self.props_tabs = QTabWidget()
         self.props_tabs.addTab(self.property_panel, "屬性")
@@ -185,6 +207,9 @@ class MainWindow(QMainWindow):
         self.feature_tree.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
         self.feature_tree.selection_changed.connect(self._sync_selected_sketch)
         self.sketch_editor.mode_changed.connect(self._refresh_state)
+        self.sketch_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
+        self.controller.view_changed.connect(self._sync_visibility_actions)
+        self._sync_visibility_actions()
 
     # -- document-driven UI state --------------------------------------------------------
 
@@ -193,6 +218,18 @@ class MainWindow(QMainWindow):
             self.sketch_editor.fit_view()
         else:
             self.viewport.fit_all()
+
+    def set_item_visible(self, token: str, visible: bool) -> bool:
+        """Show or hide a datum item through the ``datum_visibility_set`` command."""
+        result = self.controller.execute("datum_visibility_set", {"item": token, "visible": visible})
+        if not result.ok:
+            self._sync_visibility_actions()
+        return result.ok
+
+    def _sync_visibility_actions(self) -> None:
+        document = self.controller.document
+        for token, action in self.visibility_actions.items():
+            action.setChecked(not document.is_hidden(token))
 
     def _sync_selected_sketch(self) -> None:
         selected = self.feature_tree.selected_feature()
@@ -208,12 +245,16 @@ class MainWindow(QMainWindow):
                 self.new_action, self.open_action, self.save_action, self.save_as_action,
                 self.export_action, self.undo_action, self.redo_action, self.delete_action,
                 self.extrude_boss_action, self.extrude_cut_action, self.sketch_action,
+                self.ref_plane_action, self.ref_axis_action,
             ):
                 action.setEnabled(False)
             self.tree_dock.setEnabled(False)
             self.props_dock.setEnabled(False)
             return
-        for action in (self.new_action, self.open_action, self.save_action, self.save_as_action, self.sketch_action):
+        for action in (
+            self.new_action, self.open_action, self.save_action, self.save_as_action,
+            self.sketch_action, self.ref_plane_action, self.ref_axis_action,
+        ):
             action.setEnabled(True)
         self.tree_dock.setEnabled(True)
         self.props_dock.setEnabled(True)
@@ -252,10 +293,49 @@ class MainWindow(QMainWindow):
         selected = self.feature_tree.selected_feature()
         if selected is None or selected.type != "sketch":
             return False
-        opened = self.property_panel.new_feature(
-            "extrude",
-            {"sketch": selected.id, "mode": mode, "end": "blind", "depth": DEFAULT_EXTRUDE_DEPTH},
-        )
+        initial = {"sketch": selected.id, "mode": mode, "end": "blind", "depth": DEFAULT_EXTRUDE_DEPTH}
+        if mode == "cut" and "face_ref" in selected.params:
+            # a sketch on a face has its normal pointing out of the solid: cut into it
+            initial["reverse"] = True
+        opened = self.property_panel.new_feature("extrude", initial)
+        if opened:
+            self.props_tabs.setCurrentWidget(self.property_panel)
+            self.props_dock.raise_()
+        return opened
+
+    def insert_reference_plane(self) -> bool:
+        """插入 → 參考幾何 → 基準面: the form takes the current selection as its base."""
+        kinds = [p.kind for p in self.selection.items()]
+        plane_like = any(k in ("face", "datum_plane", "ref_plane") for k in kinds)
+        if plane_like and any(k in ("edge", "ref_axis") for k in kinds):
+            # a plane plus a line: tilt the plane about the line
+            return self._open_new_feature("ref_plane", {"mode": "angle", "angle": DEFAULT_REFERENCE_ANGLE})
+        return self._open_new_feature("ref_plane", {"offset": DEFAULT_REFERENCE_OFFSET})
+
+    def insert_reference_axis(self) -> bool:
+        """插入 → 參考幾何 → 基準軸: the mode follows what is selected."""
+        picks = self.selection.items()
+        kinds = [p.kind for p in picks]
+        mode = "edge"
+        if kinds.count("vertex") >= 2:
+            mode = "points"
+        elif kinds and kinds[-1] == "face" and self._is_round_face(picks[-1].index):
+            mode = "surface"
+        elif sum(k in ("face", "datum_plane", "ref_plane") for k in kinds) >= 2:
+            mode = "planes"
+        return self._open_new_feature("ref_axis", {"mode": mode})
+
+    def _is_round_face(self, index: int) -> bool:
+        part = self.controller.part
+        if part is None or part.shape is None:
+            return False
+        try:
+            return part.shape.Faces()[index].geomType() in ("CYLINDER", "CONE")
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _open_new_feature(self, type_name: str, initial: dict) -> bool:
+        opened = self.property_panel.new_feature(type_name, initial)
         if opened:
             self.props_tabs.setCurrentWidget(self.property_panel)
             self.props_dock.raise_()

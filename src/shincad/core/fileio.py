@@ -60,7 +60,7 @@ def _payload(document: Document) -> dict[str, Any]:
         "format": FORMAT_NAME,
         "version": FORMAT_VERSION,
         "app_version": shincad.__version__,
-        "document": document.to_dict(),
+        "document": document.to_dict(with_view=True),
     }
 
 

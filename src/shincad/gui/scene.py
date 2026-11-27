@@ -17,6 +17,7 @@ from shincad.gui.camera import (
     reset_clipping_range,
 )
 from shincad.gui.datum import DEFAULT_HALF_EXTENT, DatumDisplay
+from shincad.gui.reference_display import ReferenceDisplay
 from shincad.kernel.mesh import tessellate
 
 # Target fill of the window half-extent used when framing the model: the
@@ -64,6 +65,7 @@ class Scene:
         self.renderer.GradientBackgroundOn()
         self._actors: list = []
         self.datum = DatumDisplay(self.renderer)
+        self.reference = ReferenceDisplay(self.renderer)
         self._dimmed = False
         self._dim_opacity = 0.22
 
