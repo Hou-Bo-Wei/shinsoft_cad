@@ -10,10 +10,42 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QMenu, QTabWidget, QToolButton, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QMenu, QScrollArea, QTabWidget, QToolButton, QWidget
 
 ICON_PX = 32
 SETTINGS_KEY = "commandManager/showText"
+#: Height reserved for the slim horizontal scroll bar of a page that is wider than the window.
+SCROLL_PX = 10
+SCROLL_STYLE = (
+    "QScrollBar:horizontal { height: 8px; background: transparent; margin: 0; }"
+    "QScrollBar::handle:horizontal { background: #b8b8b8; border-radius: 4px; min-width: 30px; }"
+    "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
+    "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }"
+)
+
+
+class CommandGroup:
+    """Several related commands behind one button with a drop-down (SolidWorks 「直線 ▾」).
+
+    The button shows the member used last (the first one at the start); clicking it runs that
+    member, the arrow opens the list of all of them.
+    """
+
+    def __init__(self, *actions: QAction) -> None:
+        self.actions: tuple[QAction, ...] = tuple(actions)
+
+
+class _RibbonScroll(QScrollArea):
+    """A page of buttons: too wide for the window it scrolls sideways, the wheel included."""
+
+    def wheelEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        bar = self.horizontalScrollBar()
+        if bar.maximum() > 0:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            bar.setValue(bar.value() - delta)
+            event.accept()
+        else:
+            super().wheelEvent(event)
 
 
 class CommandManager(QWidget):
@@ -28,6 +60,7 @@ class CommandManager(QWidget):
         self._show_text = self._read_show_text()
         self._pages: dict[str, QWidget] = {}
         self._buttons: dict[str, list[QToolButton]] = {}
+        self._groups: dict[QToolButton, CommandGroup] = {}
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget(self)
@@ -47,8 +80,8 @@ class CommandManager(QWidget):
 
     # -- building ---------------------------------------------------------------------------
 
-    def add_tab(self, name: str, items: list[QAction | None]) -> None:
-        """Add a tab; ``None`` entries are separators."""
+    def add_tab(self, name: str, items: list[QAction | CommandGroup | None]) -> None:
+        """Add a tab; ``None`` entries are separators, a :class:`CommandGroup` is a button with a drop-down."""
         page = QWidget()
         page.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         page.customContextMenuRequested.connect(lambda pos, p=page: self._show_context_menu(p.mapTo(self, pos)))
@@ -63,8 +96,13 @@ class CommandManager(QWidget):
                 line.setFrameShadow(QFrame.Shadow.Sunken)
                 row.addWidget(line)
                 continue
+            if isinstance(item, CommandGroup) and len(item.actions) == 1:
+                item = item.actions[0]
             button = QToolButton()
-            button.setDefaultAction(item)
+            if isinstance(item, CommandGroup):
+                self._make_group_button(button, item)
+            else:
+                button.setDefaultAction(item)
             button.setIconSize(QSize(ICON_PX, ICON_PX))
             button.setAutoRaise(True)
             button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -74,10 +112,28 @@ class CommandManager(QWidget):
             row.addWidget(button)
             buttons.append(button)
         row.addStretch(1)
-        self.tabs.addTab(page, name)
-        self._pages[name] = page
+        # A page wider than the window scrolls instead of widening the window.
+        scroll = _RibbonScroll()
+        scroll.setWidget(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet(SCROLL_STYLE)
+        self.tabs.addTab(scroll, name)
+        self._pages[name] = scroll
         self._buttons[name] = buttons
         self._apply_text_mode()
+
+    def _make_group_button(self, button: QToolButton, group: CommandGroup) -> None:
+        menu = QMenu(button)
+        for action in group.actions:
+            menu.addAction(action)
+        menu.triggered.connect(button.setDefaultAction)
+        button.setMenu(menu)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        button.setDefaultAction(group.actions[0])
+        self._groups[button] = group
 
     # -- tabs -------------------------------------------------------------------------------------
 
@@ -98,10 +154,29 @@ class CommandManager(QWidget):
         return list(self._buttons.get(tab, []))
 
     def button_for(self, action: QAction) -> QToolButton | None:
+        """The button that runs ``action`` (for a member of a drop-down group: the group's button)."""
         for buttons in self._buttons.values():
             for button in buttons:
-                if button.defaultAction() is action:
+                group = self._groups.get(button)
+                if button.defaultAction() is action or (group is not None and action in group.actions):
                     return button
+        return None
+
+    def actions_in(self, tab: str) -> list[QAction]:
+        """Every command of a tab, drop-down members included, in order."""
+        out: list[QAction] = []
+        for button in self._buttons.get(tab, []):
+            group = self._groups.get(button)
+            if group is not None:
+                out.extend(group.actions)
+            else:
+                out.append(button.defaultAction())
+        return out
+
+    def group_of(self, action: QAction) -> CommandGroup | None:
+        for group in self._groups.values():
+            if action in group.actions:
+                return group
         return None
 
     # -- text under icons ----------------------------------------------------------------------------
@@ -135,7 +210,7 @@ class CommandManager(QWidget):
             for button in buttons:
                 button.setToolButtonStyle(style)
                 button.setMinimumWidth(ICON_PX + 12)
-        self.tabs.setFixedHeight(height + self.tabs.tabBar().sizeHint().height())
+        self.tabs.setFixedHeight(height + SCROLL_PX + self.tabs.tabBar().sizeHint().height())
 
     def _show_context_menu(self, pos: QPoint) -> None:
         menu = QMenu(self)

@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SCREENSHOT OK {args.screenshot}")
         return 0
 
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QSettings, QTimer
     from PySide6.QtWidgets import QApplication
 
     from shincad.gui.main_window import MainWindow
@@ -216,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     # Reusing an existing instance lets a caller set up the application first.
     app = QApplication.instance() or QApplication(argv or [])
     install_qt_translations(app)
-    window = MainWindow()
+    window = MainWindow(QSettings("ShinSoft", "ShinCAD"))
     window.show()
     # Importing the SDK takes seconds, so the first request should not have to do it.
     # Waiting until the window has painted keeps the import out of the way of start-up.

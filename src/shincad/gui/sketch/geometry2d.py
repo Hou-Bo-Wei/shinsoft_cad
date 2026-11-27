@@ -165,15 +165,44 @@ def pick(sketch: Sketch, pos: Vec2, tol: float, kinds: tuple[str, ...] | None = 
 
 @dataclass(frozen=True)
 class Snap:
-    """A snap target: an existing point, or the (not yet materialised) sketch origin."""
+    """A snap target.
 
-    kind: str  # "point" | "origin"
+    ``kind``: ``point`` (an existing point), ``origin`` (the sketch origin, not yet a point),
+    ``midpoint`` / ``edge`` (the middle of / a spot on entity ``entity_id``; a new point gets a
+    midpoint / point-on constraint) or ``grid`` (a grid crossing: a free position).
+    """
+
+    kind: str
     xy: Vec2
     point_id: str | None = None
+    entity_id: str | None = None
 
 
-def snap_point(sketch: Sketch, pos: Vec2, tol: float, exclude: frozenset[str] = frozenset()) -> Snap | None:
-    """Nearest existing point (or the origin) within ``tol`` of ``pos``."""
+def closest_point_on(sketch: Sketch, entity_id: str, pos: Vec2) -> Vec2:
+    """The point of a line, circle or arc nearest to ``pos``."""
+    from shincad.sketch import curves as cv
+    from shincad.sketch.ops import curve_of
+
+    curve = curve_of(sketch, entity_id)
+    assert curve is not None
+    return cv.point_at(curve, cv.closest_param(curve, pos))
+
+
+def snap_point(
+    sketch: Sketch,
+    pos: Vec2,
+    tol: float,
+    exclude: frozenset[str] = frozenset(),
+    *,
+    midpoints: bool = False,
+    edges: bool = False,
+    skip_entities: frozenset[str] = frozenset(),
+) -> Snap | None:
+    """Nearest existing point (or the origin) within ``tol`` of ``pos``.
+
+    With ``midpoints`` / ``edges`` a line's middle, then any spot on a line, circle or arc, is
+    offered when no point is near enough (``skip_entities`` are left out of those two).
+    """
     best: tuple[float, Snap] | None = None
     origin_present = False
     for point in sketch.points:
@@ -188,6 +217,26 @@ def snap_point(sketch: Sketch, pos: Vec2, tol: float, exclude: frozenset[str] = 
         distance = dist(pos, (0.0, 0.0))
         if distance <= tol and (best is None or distance < best[0]):
             best = (distance, Snap("origin", (0.0, 0.0), None))
+    if best is not None:
+        return best[1]
+    if midpoints:
+        for line in sketch.lines:
+            if line.id in skip_entities:
+                continue
+            a, b = xy(sketch, line.p1), xy(sketch, line.p2)
+            mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+            distance = dist(pos, mid)
+            if distance <= tol and (best is None or distance < best[0]):
+                best = (distance, Snap("midpoint", mid, None, line.id))
+        if best is not None:
+            return best[1]
+    if edges:
+        for entity_id, entity in sketch.entities.items():
+            if isinstance(entity, Point) or entity_id in skip_entities:
+                continue
+            distance = entity_distance(sketch, entity_id, pos)
+            if distance <= tol and (best is None or distance < best[0]):
+                best = (distance, Snap("edge", closest_point_on(sketch, entity_id, pos), None, entity_id))
     return best[1] if best else None
 
 
@@ -202,3 +251,13 @@ def axis_inference(start: Vec2, end: Vec2, tolerance_deg: float = AXIS_TOLERANCE
     if angle >= 90.0 - tolerance_deg:
         return "vertical"
     return None
+
+
+def nice_grid_spacing(mm_per_px: float, min_px: float = 22.0) -> float:
+    """A 1-2-5 grid step (mm) that is at least ``min_px`` pixels wide at the current zoom."""
+    target = max(mm_per_px * min_px, 1e-9)
+    magnitude = 10.0 ** math.floor(math.log10(target))
+    for factor in (1.0, 2.0, 5.0, 10.0):
+        if magnitude * factor >= target:
+            return magnitude * factor
+    return magnitude * 10.0

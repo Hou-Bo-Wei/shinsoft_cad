@@ -321,8 +321,12 @@ class ReferenceBox(QWidget):
         self._describe = describe
         self._refs: list[dict] = []
         self.active = False
-        layout = QHBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
+        layout = QHBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
+        outer.addLayout(layout)
         self.edit = QLineEdit()
         self.edit.setReadOnly(True)
         self.edit.setPlaceholderText(spec.hint)
@@ -333,6 +337,28 @@ class ReferenceBox(QWidget):
         self.clear_button.setToolTip("清除")
         self.clear_button.clicked.connect(lambda: self.set_value(None))
         layout.addWidget(self.clear_button)
+        # What does not fit the box is repeated here, wrapped, so a long name is never cut off.
+        self.detail = QLabel("")
+        self.detail.setWordWrap(True)
+        self.detail.setStyleSheet("color: #555; font-size: 11px;")
+        self.detail.setVisible(False)
+        outer.addWidget(self.detail)
+
+    def _show_text(self, text: str) -> None:
+        self.edit.setText(text)
+        self.edit.setToolTip(text)
+        self.edit.setCursorPosition(0)
+        self.detail.setText(text)
+        self._update_detail()
+
+    def _update_detail(self) -> None:
+        text = self.detail.text()
+        room = max(self.edit.width() - 16, 80)
+        self.detail.setVisible(bool(text) and self.edit.fontMetrics().horizontalAdvance(text) > room)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().resizeEvent(event)
+        self._update_detail()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # type: ignore[override]
         if obj is self.edit and event.type() == QEvent.Type.MouseButtonPress:
@@ -357,7 +383,7 @@ class ReferenceBox(QWidget):
         if refs == self._refs:
             return
         self._refs = refs
-        self.edit.setText("、".join(self._describe(r) for r in refs))
+        self._show_text("、".join(self._describe(r) for r in refs))
         self.value_changed.emit()
 
     def accept(self, refs: list[dict]) -> None:

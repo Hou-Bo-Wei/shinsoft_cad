@@ -253,7 +253,8 @@ def test_origin_and_datum_planes_are_pickable_on_an_empty_part(window, mouse, qa
     mouse.click((0, 0, 0))
     assert window.selection.items() == [Pick("origin")]
     corners = scene.datum.plane_corners("top")
-    on_border = tuple((np.array(corners[0]) + np.array(corners[1])) / 2)
+    # a quarter along the edge: the middle of an edge is shared with the border of another datum plane
+    on_border = tuple(np.array(corners[0]) * 0.75 + np.array(corners[1]) * 0.25)
     mouse.click(on_border)
     assert window.selection.items() == [Pick("datum_plane", key="top")]
     # selecting a datum plane selects its tree item, and the other way round

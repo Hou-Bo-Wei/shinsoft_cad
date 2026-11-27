@@ -7,17 +7,23 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from shincad.gui.icons import icon
+from shincad.gui.sketch.tools import Option, Tool
 from shincad.sketch.model import CONSTRAINT_SPECS
 
 HINT_NO_SELECTION = "選取圖元後，可在下方加入限制條件。"
@@ -50,6 +56,10 @@ class SketchPanel(QWidget):
     constraint_chosen = Signal(str, object)
     #: Enter pressed in a property field: (form mode, {key: value}, key of the edited field).
     property_entered = Signal(str, object, str)
+    #: A tool setting was changed: (option key, new value).
+    option_changed = Signal(str, object)
+    #: A tool button was pressed: its key.
+    action_invoked = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +67,22 @@ class SketchPanel(QWidget):
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+
+        self.tool_box = QGroupBox("")
+        tool_layout = QVBoxLayout(self.tool_box)
+        self.prompt_label = QLabel("")
+        self.prompt_label.setWordWrap(True)
+        tool_layout.addWidget(self.prompt_label)
+        self.options_layout = QFormLayout()
+        tool_layout.addLayout(self.options_layout)
+        self.buttons_layout = QVBoxLayout()
+        tool_layout.addLayout(self.buttons_layout)
+        self.tool_box.setVisible(False)
+        layout.addWidget(self.tool_box)
+        self.option_widgets: dict[str, QWidget] = {}
+        self.action_buttons: dict[str, QPushButton] = {}
+        self._tool_key: object = None
+        self._actions_key: object = None
 
         self.form_box = QGroupBox("屬性")
         self.form_layout = QFormLayout(self.form_box)
@@ -84,6 +110,98 @@ class SketchPanel(QWidget):
     def set_evaluator(self, evaluate: Callable[[str], float]) -> None:
         """Function turning field text (numbers or parameter expressions) into a number."""
         self._evaluate = evaluate
+
+    # -- tool settings -------------------------------------------------------------------------
+
+    def set_tool(self, tool: Tool | None) -> None:
+        """Show the guidance, settings and buttons of ``tool`` (None or a tool without any hides the box)."""
+        self._tool_key = tool
+        self._actions_key = None
+        while self.options_layout.rowCount():
+            self.options_layout.removeRow(0)
+        self.option_widgets = {}
+        self._clear_buttons()
+        if tool is None or not (tool.option_defs or tool.prompt or tool.actions()):
+            self.tool_box.setVisible(False)
+            return
+        self.tool_box.setTitle(tool.label)
+        for option in tool.option_defs:
+            widget = self._make_option_widget(option, tool.options.get(option.key, option.default))
+            self.option_widgets[option.key] = widget
+            self.options_layout.addRow(f"{option.label}（{option.unit}）" if option.unit else option.label, widget)
+        self.tool_box.setVisible(True)
+        self.refresh_tool(tool)
+
+    def refresh_tool(self, tool: Tool) -> None:
+        """Update the guidance line and the button row (cheap; called after every tool event)."""
+        if tool is not self._tool_key:
+            return
+        self.prompt_label.setText(tool.prompt)
+        self.prompt_label.setVisible(bool(tool.prompt))
+        actions = tool.actions()
+        if actions == self._actions_key:
+            return
+        self._actions_key = actions
+        self._clear_buttons()
+        for key, label in actions:
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, k=key: self.action_invoked.emit(k))
+            self.buttons_layout.addWidget(button)
+            self.action_buttons[key] = button
+
+    def _clear_buttons(self) -> None:
+        for button in self.action_buttons.values():
+            self.buttons_layout.removeWidget(button)
+            button.hide()  # deleteLater alone leaves it painted until the event loop runs
+            button.setParent(None)
+            button.deleteLater()
+        self.action_buttons = {}
+
+    def _make_option_widget(self, option: Option, value: object) -> QWidget:
+        key = option.key
+        if option.kind == "float":
+            spin = QDoubleSpinBox()
+            spin.setDecimals(3)
+            spin.setRange(option.minimum if option.minimum is not None else -1e6, 1e6)
+            spin.setValue(float(value))  # type: ignore[arg-type]
+            spin.valueChanged.connect(lambda v, k=key: self.option_changed.emit(k, float(v)))
+            return spin
+        if option.kind == "int":
+            box = QSpinBox()
+            box.setRange(int(option.minimum) if option.minimum is not None else 1, 1000)
+            box.setValue(int(value))  # type: ignore[call-overload]
+            box.valueChanged.connect(lambda v, k=key: self.option_changed.emit(k, int(v)))
+            return box
+        if option.kind == "bool":
+            check = QCheckBox()
+            check.setChecked(bool(value))
+            check.toggled.connect(lambda v, k=key: self.option_changed.emit(k, bool(v)))
+            return check
+        combo = QComboBox()
+        for choice, label in option.choices:
+            combo.addItem(label, choice)
+        index = combo.findData(value)
+        combo.setCurrentIndex(max(index, 0))
+        combo.currentIndexChanged.connect(lambda _i, k=key, c=combo: self.option_changed.emit(k, c.currentData()))
+        return combo
+
+    def set_option_value(self, key: str, value: object) -> None:
+        """Show ``value`` in the widget of option ``key`` without announcing a change."""
+        widget = self.option_widgets.get(key)
+        if widget is None:
+            return
+        widget.blockSignals(True)
+        try:
+            if isinstance(widget, QDoubleSpinBox):
+                widget.setValue(float(value))  # type: ignore[arg-type]
+            elif isinstance(widget, QSpinBox):
+                widget.setValue(int(value))  # type: ignore[call-overload]
+            elif isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QComboBox):
+                widget.setCurrentIndex(max(widget.findData(value), 0))
+        finally:
+            widget.blockSignals(False)
 
     # -- property form -----------------------------------------------------------------------
 

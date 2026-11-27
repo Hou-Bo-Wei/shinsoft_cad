@@ -18,6 +18,8 @@ from shincad.gui.sketch import dimensioning
 from collections.abc import Callable
 
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
+from shincad.sketch import curves as cv
+from shincad.sketch import ops
 from shincad.sketch.errors import SketchError
 from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Line, Point, Sketch
 from shincad.sketch.solver import SolveResult, solve_sketch
@@ -75,6 +77,12 @@ class SketchWorkspace:
         self._redo: list[dict] = []
         self._initial = sketch.to_dict()
         self._drag_snapshot: dict | None = None
+        #: Grid display / snapping (view state of the session, not stored with the sketch).
+        self.grid_visible = False
+        self.grid_snap = False
+        self.grid_spacing = 10.0
+        #: Whether the constraint glyphs are drawn in the view.
+        self.show_relations = True
         self.solve(apply=False)
 
     # -- state ----------------------------------------------------------------------------
@@ -213,14 +221,39 @@ class SketchWorkspace:
         return point_id
 
     def _point(self, where: Where) -> str:
-        """The point id for ``where``: reuses a snapped point, else creates one."""
+        """The point id for ``where``: reuses a snapped point, else creates one.
+
+        A midpoint / on-edge snap creates a point that gets the matching constraint.
+        """
         if isinstance(where, Snap):
-            if where.point_id is not None:
+            if where.kind == "point" and where.point_id is not None:
                 return where.point_id
-            return self.ensure_origin()
+            if where.kind == "origin":
+                return self.ensure_origin()
+            point_id = self.sketch.add_point(where.xy[0], where.xy[1])
+            self._bind(point_id, where)
+            return point_id
         return self.sketch.add_point(where[0], where[1])
 
-    def add_line(self, start: Where, end: Where) -> str:
+    def _bind(self, point_id: str, where: Where) -> None:
+        """Tie a point that was just created at a snap position to what it snapped to."""
+        if not isinstance(where, Snap):
+            return
+        try:
+            if where.kind == "point" and where.point_id is not None and where.point_id != point_id:
+                self.sketch.add_constraint("coincident", [point_id, where.point_id])
+            elif where.kind == "origin":
+                origin = self.ensure_origin()
+                if origin != point_id:
+                    self.sketch.add_constraint("coincident", [point_id, origin])
+            elif where.kind == "midpoint" and where.entity_id is not None:
+                self.sketch.add_constraint("midpoint", [point_id, where.entity_id])
+            elif where.kind == "edge" and where.entity_id is not None:
+                self.sketch.add_constraint("point_on", [point_id, where.entity_id])
+        except SketchError:
+            pass  # a duplicate or impossible relation is not worth failing the drawing for
+
+    def add_line(self, start: Where, end: Where, construction: bool = False) -> str:
         """Add a line; snapped ends are shared points; near-axis lines get H/V."""
         start_xy = start.xy if isinstance(start, Snap) else start
         end_xy = end.xy if isinstance(end, Snap) else end
@@ -242,7 +275,7 @@ class SketchWorkspace:
             p2 = self._point(end)
             if p1 == p2:
                 raise SketchError("線段的兩端點不可相同")
-            line_id = self.sketch.add_line(p1, p2)
+            line_id = self.sketch.add_line(p1, p2, construction)
             if axis is not None:
                 self.sketch.add_constraint(axis, [line_id])
         return line_id
@@ -294,8 +327,7 @@ class SketchWorkspace:
                 if not isinstance(where, Snap):
                     continue
                 corner = min(corners, key=lambda pid: dist(corners[pid], xy_))
-                existing = self._point(where)
-                self.sketch.add_constraint("coincident", [corner, existing])
+                self._bind(corner, where)
         return ids.bottom
 
     def add_center_rectangle(self, center: Where, corner: Vec2) -> str:
@@ -538,6 +570,179 @@ class SketchWorkspace:
         self.solve(apply=False)
         return True
 
+    # -- more drawing helpers ---------------------------------------------------------------
+
+    def add_point_entity(self, where: Where) -> str:
+        """A lone point (a snap onto an existing point just returns it)."""
+        with self.transaction(apply=False):
+            return self._point(where)
+
+    def add_arc_three_points(self, start: Where, end: Where, through: Vec2) -> str:
+        """Arc from ``start`` to ``end`` passing ``through``; the centre is a new point."""
+        a = start.xy if isinstance(start, Snap) else start
+        b = end.xy if isinstance(end, Snap) else end
+        found = cv.circumcircle(a, through, b)
+        if found is None:
+            raise SketchError("三點共線，無法畫圓弧")
+        center, _radius = found
+        # counterclockwise from start to end must pass through ``through``
+        ccw_first = cv.cross(cv.sub(a, center), cv.sub(through, center)) > 0.0
+        with self.transaction(apply=False):
+            pa, pb = self._point(start), self._point(end)
+            pc = self.sketch.add_point(center[0], center[1])
+            return self.sketch.add_arc(pc, pa, pb) if ccw_first else self.sketch.add_arc(pc, pb, pa)
+
+    def add_circle_three_points(self, a: Where, b: Where, c: Where) -> str:
+        """Circle through three positions; snapped points get a point-on-circle constraint."""
+        pts = [w.xy if isinstance(w, Snap) else w for w in (a, b, c)]
+        found = cv.circumcircle(*pts)
+        if found is None:
+            raise SketchError("三點共線，無法畫圓")
+        center, radius = found
+        with self.transaction(apply=False):
+            pc = self.sketch.add_point(center[0], center[1])
+            circle = self.sketch.add_circle(pc, radius)
+            for where in (a, b, c):
+                if isinstance(where, Snap) and where.kind in ("point", "origin"):
+                    point_id = self._point(where)
+                    ops._try_add(self.sketch, "point_on", [point_id, circle])
+        return circle
+
+    def add_tangent_arc(self, source: str, point_id: str, end: Where) -> str:
+        end_xy = end.xy if isinstance(end, Snap) else end
+        with self.transaction(apply=False):
+            end_id = self._point(end) if isinstance(end, Snap) and end.kind == "point" else None
+            return ops.add_tangent_arc(self.sketch, source, point_id, end_xy, end_id=end_id)
+
+    def add_slot(self, c1: Where, c2: Where, width: float) -> dict:
+        a = c1.xy if isinstance(c1, Snap) else c1
+        b = c2.xy if isinstance(c2, Snap) else c2
+        with self.transaction(apply=False):
+            id1 = self._point(c1) if isinstance(c1, Snap) and c1.kind in ("point", "origin") else None
+            id2 = self._point(c2) if isinstance(c2, Snap) and c2.kind in ("point", "origin") else None
+            return ops.add_slot(self.sketch, a, b, width, c1_id=id1, c2_id=id2)
+
+    def add_polygon(self, center: Where, radius: float, sides: int, angle: float, circumscribed: bool) -> dict:
+        c = center.xy if isinstance(center, Snap) else center
+        with self.transaction(apply=False):
+            cid = self._point(center) if isinstance(center, Snap) and center.kind in ("point", "origin") else None
+            return ops.add_polygon(self.sketch, c, radius, sides, angle, circumscribed=circumscribed, center_id=cid)
+
+    def add_three_point_rectangle(self, p1: Vec2, p2: Vec2, p3: Vec2) -> list[str]:
+        with self.transaction(apply=False):
+            return ops.add_three_point_rectangle(self.sketch, p1, p2, p3)
+
+    def add_parallelogram(self, p1: Vec2, p2: Vec2, p3: Vec2) -> list[str]:
+        with self.transaction(apply=False):
+            return ops.add_parallelogram(self.sketch, p1, p2, p3)
+
+    # -- editing operations (each one undo step) -----------------------------------------------
+
+    def selected_entities(self) -> list[str]:
+        """Selected ids that are entities (not constraints)."""
+        return [i for i in self.selection if i in self.sketch.entities]
+
+    def trim(self, entity_id: str, pos: Vec2) -> str:
+        with self.transaction(apply=False):
+            what = ops.trim_at(self.sketch, entity_id, pos)
+        self._forget_missing()
+        return what
+
+    def trim_many(self, crossings: list[tuple[str, Vec2]], tol: float) -> int:
+        """Trim each ``(entity id, crossing position)`` in one undo step (power trim); returns how many worked.
+
+        An entity that was split by an earlier trim is found again by its position.
+        """
+        from shincad.gui.sketch.geometry2d import entity_distance, pick
+
+        count = 0
+        with self.transaction(apply=False):
+            for entity_id, pos in crossings:
+                entities = self.sketch.entities
+                if entity_id in entities and not isinstance(entities[entity_id], Point) and entity_distance(
+                    self.sketch, entity_id, pos
+                ) <= tol:
+                    target: str | None = entity_id
+                else:
+                    target = pick(self.sketch, pos, tol, ("line", "circle", "arc"))
+                if target is None:
+                    continue
+                try:
+                    ops.trim_at(self.sketch, target, pos)
+                except SketchError:
+                    continue
+                count += 1
+            if count == 0:
+                raise SketchError("沒有可修剪的線段")
+        self._forget_missing()
+        return count
+
+    def extend(self, entity_id: str, pos: Vec2) -> str:
+        with self.transaction(apply=False):
+            what = ops.extend_at(self.sketch, entity_id, pos)
+        self._forget_missing()
+        return what
+
+    def trim_corner(self, first: tuple[str, Vec2], second: tuple[str, Vec2]) -> str:
+        with self.transaction(apply=False):
+            what = ops.trim_corner(self.sketch, first, second)
+        self._forget_missing()
+        return what
+
+    def offset(self, ids: list[str], distance: float, side: Vec2, **options) -> list[str]:  # type: ignore[no-untyped-def]
+        with self.transaction(apply=False):
+            created = ops.offset_entities(self.sketch, ids, distance, side, **options)
+        return created
+
+    def mirror(self, ids: list[str], axis_id: str) -> list[str]:
+        with self.transaction(apply=False):
+            return ops.mirror_entities(self.sketch, ids, axis_id)
+
+    def fillet(self, point_id: str, radius: float, add_dimension: bool = True) -> str:
+        with self.transaction(apply=False):
+            arc = ops.fillet_corner(self.sketch, point_id, radius, add_dimension=add_dimension)
+        self._forget_missing()
+        return arc
+
+    def chamfer(self, point_id: str, distance: float, distance2: float | None = None, angle: float | None = None) -> str:
+        with self.transaction(apply=False):
+            line = ops.chamfer_corner(self.sketch, point_id, distance, distance2, angle=angle)
+        self._forget_missing()
+        return line
+
+    def pattern_linear(self, ids: list[str], **options) -> list[str]:  # type: ignore[no-untyped-def]
+        with self.transaction(apply=False):
+            return ops.linear_pattern(self.sketch, ids, **options)
+
+    def pattern_circular(self, ids: list[str], center: Vec2, **options) -> list[str]:  # type: ignore[no-untyped-def]
+        with self.transaction(apply=False):
+            return ops.circular_pattern(self.sketch, ids, center, **options)
+
+    def move(self, ids: list[str], dx: float, dy: float, copy: bool = False) -> list[str]:
+        with self.transaction(apply=False):
+            return ops.move_entities(self.sketch, ids, dx, dy, copy=copy)
+
+    def rotate(self, ids: list[str], center: Vec2, degrees: float, copy: bool = False) -> list[str]:
+        with self.transaction(apply=False):
+            return ops.rotate_entities(self.sketch, ids, center, degrees, copy=copy)
+
+    def scale(self, ids: list[str], center: Vec2, factor: float, copy: bool = False) -> list[str]:
+        with self.transaction(apply=False):
+            return ops.scale_entities(self.sketch, ids, center, factor, copy=copy)
+
+    def convert(self, curves: list[tuple]) -> list[str]:
+        """Add projected model / sketch geometry (see ``ops.add_projected_curves``)."""
+        if not curves:
+            raise SketchError("沒有可轉換的圖元")
+        with self.transaction(apply=False):
+            return ops.add_projected_curves(self.sketch, curves)
+
+    def _forget_missing(self) -> None:
+        alive = set(self.sketch.entities) | {c.id for c in self.sketch.constraints}
+        self.selection = [i for i in self.selection if i in alive]
+        if self.hover not in alive:
+            self.hover = None
+
     # -- display --------------------------------------------------------------------------
 
     def labels(self, mm_per_px: float) -> list[Label]:
@@ -546,6 +751,8 @@ class SketchWorkspace:
         stacked: dict[tuple[int, int], int] = {}
         conflicts = self.conflicting
         for constraint in self.sketch.constraints:
+            if not self.show_relations and constraint.type not in dimensioning.VALUE_TYPES:
+                continue
             try:
                 label = self._label(constraint, mm_per_px, stacked, constraint.id in conflicts)
             except (SketchError, dimensioning.DimensionError, AssertionError):

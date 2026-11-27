@@ -19,6 +19,7 @@ from shincad.gui.sketch.geometry2d import (
     arc_polyline,
     axis_inference,
     circle_polyline,
+    entity_polyline,
     dist,
     pick,
     snap_point,
@@ -54,6 +55,21 @@ class Pointer:
 
 
 @dataclass(frozen=True)
+class Option:
+    """One setting of a tool, shown in the sketch panel while the tool is active."""
+
+    key: str
+    label: str
+    #: "float", "int", "bool" or "choice".
+    kind: str
+    default: object
+    unit: str = ""
+    #: For "choice": (value, label) pairs.
+    choices: tuple[tuple[str, str], ...] = ()
+    minimum: float | None = None
+
+
+@dataclass(frozen=True)
 class Hint:
     """Snap indicator: ``kind`` is point, origin, horizontal or vertical."""
 
@@ -68,6 +84,8 @@ class Tool:
 
     name = ""
     label = ""
+    #: Settings shown in the panel (see :class:`Option`).
+    option_defs: tuple[Option, ...] = ()
 
     def __init__(self, ws: SketchWorkspace) -> None:
         self.ws = ws
@@ -75,6 +93,46 @@ class Tool:
         self._press: Pointer | None = None
         self._moved = False
         self._hint: Hint | None = None
+        self.options: dict[str, object] = {o.key: o.default for o in self.option_defs}
+
+    # -- settings, buttons and guidance -----------------------------------------------------
+
+    def set_option(self, key: str, value: object) -> None:
+        spec = next((o for o in self.option_defs if o.key == key), None)
+        if spec is None:
+            raise KeyError(key)
+        if spec.kind == "float":
+            value = float(value)  # type: ignore[arg-type]
+        elif spec.kind == "int":
+            value = int(value)  # type: ignore[call-overload]
+        elif spec.kind == "bool":
+            value = bool(value)
+        elif spec.kind == "choice" and value not in {c[0] for c in spec.choices}:
+            raise ValueError(value)
+        self.options[key] = value
+        self.option_changed(key)
+
+    def option_changed(self, key: str) -> None:
+        """Hook: an option was set."""
+
+    def begin(self) -> None:
+        """Called once when the tool becomes the active one (pick up the current selection, ...)."""
+
+    def actions(self) -> list[tuple[str, str]]:
+        """Buttons for the panel: (key, label)."""
+        return []
+
+    def invoke(self, key: str) -> None:
+        """A panel button was pressed."""
+
+    @property
+    def prompt(self) -> str:
+        """One line telling the user what to do next."""
+        return ""
+
+    def highlight(self) -> list[str]:
+        """Entity ids drawn as selected while the tool works on them."""
+        return []
 
     # -- events -----------------------------------------------------------------------
 
@@ -123,7 +181,10 @@ class Tool:
     # -- helpers ----------------------------------------------------------------------
 
     def _snap(self, p: Pointer) -> Snap | None:
-        snap = snap_point(self.ws.sketch, p.pos, p.tol)
+        snap = snap_point(self.ws.sketch, p.pos, p.tol, midpoints=True, edges=True)
+        if snap is None and self.ws.grid_snap and self.ws.grid_spacing > 0.0:
+            step = self.ws.grid_spacing
+            snap = Snap("grid", (round(p.pos[0] / step) * step, round(p.pos[1] / step) * step))
         self._hint = Hint(snap.kind, snap.xy) if snap is not None else None
         return snap
 
@@ -164,6 +225,8 @@ class LineTool(_TwoStepTool):
 
     name = "line"
     label = "直線"
+    #: The centerline tool draws the same chain as construction lines.
+    construction = False
 
     def __init__(self, ws: SketchWorkspace) -> None:
         super().__init__(ws)
@@ -240,7 +303,7 @@ class LineTool(_TwoStepTool):
         if dist(start, end_xy) < p.tol / 4.0:  # type: ignore[arg-type]
             return
         try:
-            line_id = self.ws.add_line(self.first, where)
+            line_id = self.ws.add_line(self.first, where, self.construction)
         except SketchError as exc:
             self._fail(exc)
             return
@@ -453,8 +516,24 @@ class SelectTool(Tool):
         self._last_solve = -1e9
         self._pending: Pointer | None = None
         self._dim_target: str | None = None
+        #: Corners of the selection box being dragged (None: no box).
+        self._box: tuple[Vec2, Vec2] | None = None
+        self._box_origin: Vec2 | None = None
+
+    @property
+    def box(self) -> tuple[Vec2, Vec2] | None:
+        return self._box
+
+    def preview(self) -> list[list[Vec2]]:
+        if self._box is None:
+            return []
+        (x0, y0), (x1, y1) = self._box
+        return [[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
 
     def cancel(self) -> bool:
+        if self._box is not None:
+            self._box = self._box_origin = None
+            return True
         if self._dragging:
             if self.ws.end_drag():
                 self.ws.undo()
@@ -528,6 +607,8 @@ class SelectTool(Tool):
         self._target = target
         self._origins = {}
         self._grab = p.pos
+        self._box = None
+        self._box_origin = p.pos if target is None and self._dim_target is None else None
         if target is None:
             return
         sketch = self.ws.sketch
@@ -544,6 +625,10 @@ class SelectTool(Tool):
 
     def drag(self, p: Pointer) -> None:
         super().drag(p)
+        if self._box_origin is not None:
+            if self._moved:
+                self._box = (self._box_origin, p.pos)
+            return
         if self._dim_target is not None:
             if not self._moved:
                 return
@@ -580,7 +665,23 @@ class SelectTool(Tool):
         targets = {pid: (origin[0] + dx, origin[1] + dy) for pid, origin in self._origins.items()}
         self.ws.drag(targets)
 
+    def _finish_box(self, p: Pointer) -> None:
+        assert self._box_origin is not None
+        box = (self._box_origin, p.pos)
+        self._box = self._box_origin = None
+        self._press = None
+        self._moved = False
+        hits = box_hits(self.ws.sketch, box)
+        if p.ctrl:
+            self.ws.selection = [*self.ws.selection, *(h for h in hits if h not in self.ws.selection)]
+        else:
+            self.ws.selection = hits
+
     def release(self, p: Pointer) -> None:
+        if self._box is not None:
+            self._finish_box(p)
+            return
+        self._box_origin = None
         if self._dragging:
             if self._dim_target is not None:
                 self.ws.move_dimension(self._dim_target, p.pos)
@@ -593,6 +694,48 @@ class SelectTool(Tool):
         self._target = None
         self._dim_target = None
         super().release(p)
+
+
+def box_hits(sketch, box: tuple[Vec2, Vec2]) -> list[str]:  # type: ignore[no-untyped-def]
+    """Entities selected by a box: dragging left to right takes what lies fully inside (window),
+    right to left also what the box touches (crossing)."""
+    (x0, y0), (x1, y1) = box
+    crossing = x1 < x0
+    lo = (min(x0, x1), min(y0, y1))
+    hi = (max(x0, x1), max(y0, y1))
+
+    def inside(q: Vec2) -> bool:
+        return lo[0] <= q[0] <= hi[0] and lo[1] <= q[1] <= hi[1]
+
+    edges = [((lo[0], lo[1]), (hi[0], lo[1])), ((hi[0], lo[1]), (hi[0], hi[1])),
+             ((hi[0], hi[1]), (lo[0], hi[1])), ((lo[0], hi[1]), (lo[0], lo[1]))]
+
+    def segment_touches(a: Vec2, b: Vec2) -> bool:
+        if inside(a) or inside(b):
+            return True
+        return any(_segments_cross(a, b, c, d) for c, d in edges)
+
+    used = {pid for entity_id, entity in sketch.entities.items() if entity.kind != "point" for pid in sketch.point_ids_of(entity_id)}
+    found: list[str] = []
+    for entity_id, entity in sketch.entities.items():
+        poly = entity_polyline(sketch, entity_id)
+        if entity.kind == "point":
+            # the end points of lines come with their lines; only free points are taken on their own
+            if entity_id not in used and inside(poly[0]):
+                found.append(entity_id)
+            continue
+        if all(inside(q) for q in poly):
+            found.append(entity_id)
+        elif crossing and any(segment_touches(a, b) for a, b in zip(poly, poly[1:])):
+            found.append(entity_id)
+    return found
+
+
+def _segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool:
+    def orient(p: Vec2, q: Vec2, r: Vec2) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    return orient(a, b, c) * orient(a, b, d) < 0.0 and orient(c, d, a) * orient(c, d, b) < 0.0
 
 
 class DimensionTool(Tool):
@@ -727,7 +870,25 @@ def edit_dimension(ws: SketchWorkspace, constraint_id: str, ask_value: AskValue)
 TOOL_NAMES = ("select", "line", "rectangle", "center_rectangle", "circle", "arc", "dimension")
 
 
-def make_tool(name: str, ws: SketchWorkspace, ask_value: AskValue, ask_reference: AskReference | None = None) -> Tool:
+def make_tool(
+    name: str,
+    ws: SketchWorkspace,
+    ask_value: AskValue,
+    ask_reference: AskReference | None = None,
+    context: object = None,
+) -> Tool:
+    if name in TOOL_NAMES:
+        return _make_basic_tool(name, ws, ask_value, ask_reference)
+    from shincad.gui.sketch import tools_draw, tools_edit
+
+    for module in (tools_draw, tools_edit):
+        factory = module.TOOLS.get(name)
+        if factory is not None:
+            return factory(ws, context) if module is tools_edit else factory(ws)
+    raise KeyError(name)
+
+
+def _make_basic_tool(name: str, ws: SketchWorkspace, ask_value: AskValue, ask_reference: AskReference | None) -> Tool:
     if name == "select":
         return SelectTool(ws, ask_value)
     if name == "line":

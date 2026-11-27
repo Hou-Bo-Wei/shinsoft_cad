@@ -22,7 +22,7 @@ import shincad
 from shincad.gui.actions import make_action
 from shincad.core.solid_features import HOLE_SIZES
 from shincad.gui.camera import VIEW_LABELS, STANDARD_VIEWS
-from shincad.gui.command_manager import CommandManager
+from shincad.gui.command_manager import CommandGroup, CommandManager
 from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import FeatureTree
@@ -71,6 +71,15 @@ VIEW_SHORTCUTS = {
 }
 
 
+#: Bumped when the docks change so an old saved layout is not restored onto new ones.
+LAYOUT_VERSION = 2
+#: Default / minimum widths (px) of the feature tree and the property column.
+TREE_DOCK_WIDTH = 260
+PROPS_DOCK_WIDTH = 340
+TREE_MIN_WIDTH = 200
+PROPS_MIN_WIDTH = 280
+
+
 class MainWindow(QMainWindow):
     """Top-level window with menus, docks and the 3D viewport."""
 
@@ -96,6 +105,7 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self.statusBar().showMessage("就緒")
         self._refresh_state()
+        self._restore_layout()
 
     def _build_central(self) -> None:
         self.viewport = ViewportWidget(self)
@@ -247,10 +257,13 @@ class MainWindow(QMainWindow):
             "特徵",
             [
                 self.sketch_action, None,
-                self.extrude_boss_action, self.extrude_cut_action, self.revolve_boss_action, self.revolve_cut_action, None,
-                self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action, None,
-                self.linear_pattern_action, self.circular_pattern_action, self.mirror_action, None,
-                self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action, None,
+                CommandGroup(self.extrude_boss_action, self.extrude_cut_action),
+                CommandGroup(self.revolve_boss_action, self.revolve_cut_action),
+                CommandGroup(self.sweep_boss_action, self.sweep_cut_action),
+                CommandGroup(self.loft_boss_action, self.loft_cut_action), None,
+                CommandGroup(self.linear_pattern_action, self.circular_pattern_action, self.mirror_action), None,
+                CommandGroup(self.fillet_action, self.chamfer_action),
+                self.hole_action, self.shell_action, self.draft_action, None,
                 self.undo_action, self.redo_action,
             ],
         )
@@ -260,6 +273,7 @@ class MainWindow(QMainWindow):
 
     def _build_docks(self) -> None:
         self.feature_tree = FeatureTree(self.controller)
+        self.feature_tree.setMinimumWidth(TREE_MIN_WIDTH)
         self.tree_dock = self._add_dock("特徵樹", self.feature_tree, Qt.DockWidgetArea.LeftDockWidgetArea)
 
         self.property_panel = PropertyPanel(self.controller)
@@ -268,6 +282,7 @@ class MainWindow(QMainWindow):
         self.props_tabs = QTabWidget()
         self.props_tabs.addTab(self.property_panel, "屬性")
         self.props_tabs.addTab(self.param_table, "參數")
+        self.props_tabs.setMinimumWidth(PROPS_MIN_WIDTH)
         self.props_dock = self._add_dock("屬性", self.props_tabs, Qt.DockWidgetArea.RightDockWidgetArea)
 
         chat = QTextEdit()
@@ -275,6 +290,31 @@ class MainWindow(QMainWindow):
         chat.setPlainText("對話助手將在後續版本提供")
         self.chat_dock = self._add_dock("對話助手", chat, Qt.DockWidgetArea.RightDockWidgetArea)
         self.splitDockWidget(self.props_dock, self.chat_dock, Qt.Orientation.Vertical)
+
+    # -- dock layout --------------------------------------------------------------------------
+
+    def _restore_layout(self) -> None:
+        """Default dock widths, then the layout the user left behind (only with explicit settings)."""
+        self.resizeDocks([self.tree_dock, self.props_dock], [TREE_DOCK_WIDTH, PROPS_DOCK_WIDTH], Qt.Orientation.Horizontal)
+        if self._settings is None:
+            return
+        try:
+            state = self._settings.value("window/state")
+            geometry = self._settings.value("window/geometry")
+            if geometry is not None:
+                self.restoreGeometry(geometry)
+            if state is not None:
+                self.restoreState(state, LAYOUT_VERSION)
+        except Exception:  # noqa: BLE001  (a damaged setting must not stop the app from starting)
+            pass
+
+    def save_layout(self) -> None:
+        """Remember window geometry and dock layout (called when the window closes)."""
+        if self._settings is None:
+            return
+        self._settings.setValue("window/geometry", self.saveGeometry())
+        self._settings.setValue("window/state", self.saveState(LAYOUT_VERSION))
+        self._settings.sync()
 
     def _add_dock(self, title: str, widget: QWidget, area: Qt.DockWidgetArea) -> QDockWidget:
         dock = QDockWidget(title, self)
@@ -543,6 +583,7 @@ class MainWindow(QMainWindow):
         if not self.file_ui.confirm_discard():
             event.ignore()
             return
+        self.save_layout()
         self.viewport.finalize()
         super().closeEvent(event)
 

@@ -33,6 +33,9 @@ HOVER: Color = (1.0, 0.75, 0.30)
 RED: Color = (0.9, 0.05, 0.05)
 GREY: Color = (0.35, 0.35, 0.40)
 GREEN: Color = (0.0, 0.6, 0.15)
+GRID: Color = (0.80, 0.82, 0.87)
+#: Most grid lines drawn at once (a very large view just shows a coarser grid).
+MAX_GRID_LINES = 240
 WIRE: Color = (0.05, 0.35, 0.75)
 
 #: Colours of drawn dimensions by state.
@@ -305,6 +308,7 @@ class SketchRenderer:
         self.renderer = renderer
         self.plane = plane
         self._depth = 0.0
+        self.grid = Layer(renderer, GRID, line_width=1.0)
         self.geometry = Layer(renderer, BLUE, line_width=2.5)
         self.construction = Layer(renderer, GREY, line_width=1.5)
         self.points = Layer(renderer, BLUE, point_size=7.0)
@@ -318,7 +322,7 @@ class SketchRenderer:
         self.dim_lines = {key: Layer(renderer, color, line_width=1.5) for key, color in DIM_COLORS.items()}
         self.dim_fills = {key: FillLayer(renderer, color) for key, color in DIM_COLORS.items()}
         self._layers = [
-            self.geometry, self.construction, self.points, self.selected, self.selected_points,
+            self.grid, self.geometry, self.construction, self.points, self.selected, self.selected_points,
             self.hover, self.conflict, self.preview, self.hint, self.origin,
             *self.dim_lines.values(),
         ]
@@ -364,7 +368,13 @@ class SketchRenderer:
 
     # -- drawing ----------------------------------------------------------------------
 
-    def update(self, ws: SketchWorkspace, tool: Tool | None, mm_per_px: float) -> None:
+    def update(
+        self,
+        ws: SketchWorkspace,
+        tool: Tool | None,
+        mm_per_px: float,
+        view: tuple[float, float, float, float] | None = None,
+    ) -> None:
         # A hair towards the camera keeps the sketch above faces lying in its plane.
         self._depth = 0.5 * mm_per_px
         sketch = ws.sketch
@@ -373,7 +383,7 @@ class SketchRenderer:
         self.points.set_color(base)
         conflicts = ws.conflicting
         bad_entities = {ref for c in sketch.constraints if c.id in conflicts for ref in c.refs}
-        selected = set(ws.selection)
+        selected = set(ws.selection) | set(tool.highlight() if tool is not None else [])
         hover = ws.hover
         normal: list[list[Vec2]] = []
         construction: list[list[Vec2]] = []
@@ -409,7 +419,29 @@ class SketchRenderer:
         self._update_info(tool, mm_per_px)
         size = 8.0 * mm_per_px
         self.origin.set_data(self._lines3([[(-size, 0.0), (size, 0.0)], [(0.0, -size), (0.0, size)]]))
+        self._update_grid(ws, view)
         self._update_annotations(ws, tool, mm_per_px)
+
+    def _update_grid(self, ws: SketchWorkspace, view: tuple[float, float, float, float] | None) -> None:
+        if not ws.grid_visible or view is None or ws.grid_spacing <= 0.0:
+            self.grid.set_data([])
+            return
+        step = ws.grid_spacing
+        x0, y0, x1, y1 = view
+        lines: list[list[Vec2]] = []
+        kx, ky = math.ceil(x0 / step), math.ceil(y0 / step)
+        if (x1 - x0) / step + (y1 - y0) / step > MAX_GRID_LINES:
+            self.grid.set_data([])
+            return
+        k = kx
+        while k * step <= x1:
+            lines.append([(k * step, y0), (k * step, y1)])
+            k += 1
+        k = ky
+        while k * step <= y1:
+            lines.append([(x0, k * step), (x1, k * step)])
+            k += 1
+        self.grid.set_data(self._lines3(lines))
 
     def _update_info(self, tool: Tool | None, mm_per_px: float) -> None:
         info = tool.info() if tool is not None else None
@@ -428,6 +460,15 @@ class SketchRenderer:
         half = SNAP_HALF_PX * mm_per_px
         if hint.kind == "origin":
             shape = _ring(hint.xy, half)
+        elif hint.kind == "midpoint":
+            x, y = hint.xy
+            shape = [(x - half, y - half), (x + half, y - half), (x, y + half), (x - half, y - half)]
+        elif hint.kind == "edge":
+            x, y = hint.xy
+            shape = [(x - half, y - half), (x + half, y + half), (x, y), (x - half, y + half), (x + half, y - half)]
+        elif hint.kind == "grid":
+            x, y = hint.xy
+            shape = [(x - half, y), (x + half, y), (x, y), (x, y - half), (x, y + half)]
         elif hint.kind in ("horizontal", "vertical"):
             shape = _diamond(hint.xy, half)
         else:

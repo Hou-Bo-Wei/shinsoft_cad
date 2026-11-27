@@ -882,6 +882,26 @@ class Sketch:
             raise SketchError(f"flag 必須是 bool，收到：{_short_repr(flag)}")
         self._entities[id] = replace(entity, construction=flag)
 
+    def replace_entity(self, entity: Entity) -> None:
+        """Swap the entity that has ``entity.id`` for ``entity`` (same kind, other points / radius).
+
+        Used by editing operations that re-attach a line end or an arc end to another point
+        without changing the entity id (so the constraints on it survive).
+        """
+        old = self._entities.get(entity.id)
+        if old is None:
+            raise SketchError(f"找不到圖元 id「{entity.id}」")
+        if old.kind != entity.kind:
+            raise SketchError(f"「{entity.id}」是 {old.kind}，不能換成 {entity.kind}")
+        for ref in _entity_point_refs(entity):
+            target = self._entities.get(ref)
+            if target is None or target.kind != "point":
+                raise SketchError(f"圖元 {entity.id} 引用的點「{ref}」不存在")
+        if isinstance(entity, Arc):
+            c, s, e = (self._entities[r] for r in (entity.center, entity.start, entity.end))
+            self._check_arc_geometry((c.x, c.y), (s.x, s.y), (e.x, e.y), (entity.id, entity.start, entity.end))
+        self._entities[entity.id] = entity
+
     def move_point(self, id: str, x: float, y: float) -> None:
         x = _check_number(x, "x")
         y = _check_number(y, "y")

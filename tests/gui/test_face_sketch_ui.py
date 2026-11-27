@@ -99,13 +99,14 @@ def test_pocket_cut_from_a_face_sketch_follows_the_block_depth(window, qapp):
     panel.set_field("depth", 4)
     assert panel.apply()
     pocket = 3.141592653589793 * POCKET_R**2 * 4
-    assert _volume(window) == pytest.approx(40 * 30 * 10 - pocket, rel=1e-3)
+    # The circle is picked in screen pixels, so its radius is quantised by the viewport size.
+    assert _volume(window) == pytest.approx(40 * 30 * 10 - pocket, rel=5e-3)
     # change the block's depth in the property panel: the pocket follows the top face
     assert panel.edit_feature(window.extrude_id)
     panel.set_field("depth", 20)
     assert panel.apply()
     assert [e for e in controller.rebuild_errors()] == []
-    assert _volume(window) == pytest.approx(40 * 30 * 20 - pocket, rel=1e-3)
+    assert _volume(window) == pytest.approx(40 * 30 * 20 - pocket, rel=5e-3)
     assert controller.part.shape.BoundingBox().zmax == pytest.approx(20, abs=0.01)
 
 

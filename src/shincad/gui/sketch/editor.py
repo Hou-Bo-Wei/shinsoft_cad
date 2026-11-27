@@ -16,22 +16,29 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
 )
 
 from shincad.core.params import ParameterError
 from shincad.gui.actions import make_action
+from shincad.gui.command_manager import CommandGroup
 from shincad.gui.sketch import dimensioning
 from shincad.gui.sketch.inline_edit import InlineValueBox
+from shincad.gui.icons import icon
+from shincad.gui.sketch.geometry2d import nice_grid_spacing, pick
 from shincad.gui.sketch.picking import PlaneProjector
 from shincad.gui.sketch.render import SketchRenderer
 from shincad.gui.sketch.panel import SketchPanel
-from shincad.gui.sketch.tools import LineTool, Pointer, Tool, edit_dimension, make_tool
+from shincad.gui.sketch.tools import LineTool, Pointer, SelectTool, Tool, edit_dimension, make_tool
+from shincad.gui.sketch.tools_edit import ConvertContext, ConvertItem
 from shincad.gui.sketch.workspace import SketchWorkspace
+from shincad.kernel import projection
 from shincad.kernel import references as refs
+from shincad.sketch import ops
 from shincad.sketch.errors import SketchError
 from shincad.sketch.features import effective_sketch_data
-from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
+from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Line, Point, Sketch
 from shincad.sketch.plane import SketchPlane
 
 #: Pixels within which the pointer snaps to / hits an entity.
@@ -45,14 +52,46 @@ CAMERA_DISTANCE = 500.0
 PLANE_LABELS = {"top": "上視基準面", "front": "前視基準面", "right": "右視基準面"}
 #: Sketch tools: name -> (Chinese name, one-line description).
 TOOL_INFO = {
-    "select": ("選取", "選取、拖曳點與線，雙擊尺寸可修改數值"),
+    "select": ("選取", "選取、拖曳點與線，雙擊尺寸可修改數值；按住滑鼠拖出方框可框選（由左向右＝完全包含，由右向左＝碰到即選）"),
     "line": ("直線", "連續畫線；按住 Shift 把角度吸附到 15° 的倍數，雙擊或 Esc 結束"),
+    "centerline": ("中心線", "連續畫建構用的中心線（可當鏡射軸或旋轉軸），雙擊或 Esc 結束"),
     "rectangle": ("矩形", "以兩個對角點畫矩形"),
     "center_rectangle": ("中心矩形", "由中心點與一個角點畫矩形"),
+    "rect_3pt": ("3 點矩形", "先點一邊的兩個角，再決定高度，畫出任意角度的矩形"),
+    "parallelogram": ("平行四邊形", "點選三個角，第四個角自動產生"),
     "circle": ("圓", "點選圓心，再點圓周上的一點"),
+    "circle_3pt": ("周邊圓", "點選圓周上的三個點"),
     "arc": ("圓弧", "依序點選圓心、起點、終點方向"),
+    "arc_3pt": ("三點圓弧", "依序點選圓弧的起點、終點與圓弧上的一點"),
+    "arc_tangent": ("切線弧", "點選直線或圓弧的端點，再點終點，畫出與它相切的圓弧"),
+    "slot": ("直槽口", "點選槽口兩端的圓心，再移動滑鼠決定寬度"),
+    "polygon": ("多邊形", "點選中心，再決定大小與方向；邊數與圓的種類在左側「工具」設定"),
+    "point": ("點", "在要放置點的位置點一下"),
+    "trim": ("剪力修剪", "點選或拖曳劃過要刪除的線段，修剪到最近的交點；另有「邊角」方式"),
+    "extend": ("延伸", "把直線或圓弧的一端延伸到下一個碰到的圖元"),
+    "offset": ("偏移圖元", "把選取的圖元（可整條鏈）偏移指定距離，並做出平行與距離限制"),
+    "mirror_sketch": ("鏡射圖元", "先選圖元，再選一條直線或中心線作為鏡射軸，鏡射的點以對稱限制連結"),
+    "fillet_sketch": ("草圖圓角", "在兩條直線相接的角上倒圓角（相切弧，附半徑尺寸）"),
+    "chamfer_sketch": ("草圖倒角", "在兩條直線相接的角上倒斜角（距離－距離或角度－距離）"),
+    "pattern_linear_sketch": ("直線草圖複製排列", "把選取的圖元沿一個方向（可兩個方向）複製排列"),
+    "pattern_circular_sketch": ("環狀草圖複製排列", "把選取的圖元繞中心（預設原點）環狀複製排列"),
+    "move_entities": ("移動圖元", "移動選取的圖元；點基準點與目標點，或輸入位移"),
+    "copy_entities": ("複製圖元", "複製選取的圖元；點基準點與目標點，或輸入位移"),
+    "rotate_entities": ("旋轉圖元", "繞指定中心旋轉選取的圖元"),
+    "scale_entities": ("縮放圖元", "以指定基準點縮放選取的圖元"),
+    "convert_entities": ("轉換圖元", "把模型的邊線（或 3D 選取的面、其他草圖）投影成這張草圖的固定圖元"),
     "dimension": ("智慧尺寸", "點選圖元後移動滑鼠預覽，再點一下放置並輸入數值"),
 }
+#: Layout of the command manager's 草圖 tab: tool names (a tuple = one drop-down group), None = separator.
+TOOL_LAYOUT = (
+    ("select",), None,
+    ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
+    ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("slot",), ("polygon",), ("point",), None,
+    ("trim", "extend"), ("offset",), ("mirror_sketch",), ("fillet_sketch", "chamfer_sketch"),
+    ("pattern_linear_sketch", "pattern_circular_sketch"),
+    ("move_entities", "copy_entities", "rotate_entities", "scale_entities"), ("convert_entities",), None,
+    ("dimension",), None,
+)
 TOOL_ICON_TEXT = {name: info[0] for name, info in TOOL_INFO.items()}
 
 
@@ -103,6 +142,9 @@ class SketchEditor(QObject):
         self._camera_observer: int | None = None
         self._refreshing = False
         self._panel_key: tuple | None = None
+        #: Option values per tool, kept while the window lives (settings of the last use).
+        self._option_memory: dict[str, dict[str, object]] = {}
+        self.exec_menu = lambda menu, pos: menu.exec(pos)
         self._build_ui()
         self._set_ui_active(False)
 
@@ -124,6 +166,17 @@ class SketchEditor(QObject):
         self.construction_action = make_action(
             window, "建構線", "construction", "把選取的圖元切換成建構線（虛線，不參與輪廓）", self.toggle_construction
         )
+        self.grid_action = make_action(
+            window, "顯示格線", "grid", "顯示或隱藏草圖格線", self.toggle_grid, checkable=True
+        )
+        self.grid_snap_action = make_action(
+            window, "格線鎖點", "grid", "游標自動吸附到格線交點", self.toggle_grid_snap, checkable=True
+        )
+        self.relations_action = make_action(
+            window, "顯示/隱藏限制條件", "show_relations", "顯示或隱藏圖面上的限制條件圖示（尺寸仍會顯示）",
+            self.toggle_relations, checkable=True,
+        )
+        self.relations_action.setChecked(True)
         self.delete_action = make_action(window, "刪除", "delete", "刪除選取的圖元、尺寸或限制條件", self.delete_selected, ["Delete"])
         self.undo_action = make_action(window, "復原", "undo", "復原草圖內的上一個動作", self.undo, ["Ctrl+Z"])
         self.redo_action = make_action(window, "重做", "redo", "重做草圖內被復原的動作", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"])
@@ -132,12 +185,21 @@ class SketchEditor(QObject):
         )
         self.cancel_action = make_action(window, "取消", "cancel", "放棄這次草圖的變更", self.cancel_clicked)
         self.escape_action = make_action(window, "取消工具", "cancel", "取消目前的操作", self.on_escape, ["Esc"])
-        # What the command manager's 草圖 tab shows, in order (None: separator).
-        self.command_items: list[QAction | None] = [
-            *self.tool_actions.values(),
-            None,
+        # What the command manager's 草圖 tab shows, in order (None: separator, CommandGroup: drop-down).
+        self.command_items: list[QAction | CommandGroup | None] = []
+        for entry in TOOL_LAYOUT:
+            if entry is None:
+                self.command_items.append(None)
+            elif len(entry) == 1:
+                self.command_items.append(self.tool_actions[entry[0]])
+            else:
+                self.command_items.append(CommandGroup(*(self.tool_actions[n] for n in entry)))
+        self.command_items += [
             self.construction_action,
             self.delete_action,
+            None,
+            CommandGroup(self.grid_action, self.grid_snap_action),
+            self.relations_action,
             None,
             self.undo_action,
             self.redo_action,
@@ -153,6 +215,8 @@ class SketchEditor(QObject):
         self.panel.constraint_chosen.connect(self._add_constraint)
         self.panel.property_entered.connect(self._on_property_entered)
         self.panel.set_evaluator(self._evaluate_number)
+        self.panel.option_changed.connect(self._on_tool_option)
+        self.panel.action_invoked.connect(self._on_tool_action)
         self.dock = QDockWidget("草圖", window)
         self.dock.setObjectName("草圖")
         self.dock.setWidget(self.panel)
@@ -171,6 +235,7 @@ class SketchEditor(QObject):
         for action in (
             self.escape_action, self.delete_action, self.undo_action, self.redo_action,
             self.confirm_action, self.cancel_action, self.construction_action, *self.tool_actions.values(),
+            self.grid_action, self.grid_snap_action, self.relations_action,
         ):
             action.setEnabled(active)
 
@@ -280,6 +345,9 @@ class SketchEditor(QObject):
         self.feature_id = feature_id
         self._panel_key = None
         self.ws = SketchWorkspace(sketch)
+        self.ws.show_relations = self.relations_action.isChecked()
+        self.ws.grid_visible = self.grid_action.isChecked()
+        self.ws.grid_snap = self.grid_snap_action.isChecked()
         plane = sketch.plane
         self.projector = PlaneProjector(scene.renderer, plane)
         self.renderer = SketchRenderer(scene.renderer, plane)
@@ -414,14 +482,53 @@ class SketchEditor(QObject):
         if self.ws is None:
             return
         if self.tool is not None:
+            # Leaving the select tool must keep the selection: the next tool may act on it.
+            kept = list(self.ws.selection) if isinstance(self.tool, SelectTool) else None
             self.tool.cancel()
+            if kept:
+                self.ws.selection = kept
         self.ws.hover = None
+        context = self._convert_context() if name == "convert_entities" else None
         self.tool = make_tool(
-            name, self.ws, lambda spec, existing: self.ask_value(spec, existing), lambda: self.ask_reference()
+            name, self.ws, lambda spec, existing: self.ask_value(spec, existing), lambda: self.ask_reference(), context
         )
+        for key, value in self._option_memory.get(name, {}).items():
+            try:
+                self.tool.set_option(key, value)
+            except (KeyError, ValueError):
+                pass
+        self.tool.begin()
         if not self.tool_actions[name].isChecked():
             self.tool_actions[name].setChecked(True)
+        self.panel.set_tool(self.tool)
+        if getattr(self.tool, "finished", False):
+            self._after_tool_event()
+            return
         self.refresh()
+
+    def _on_tool_option(self, key: str, value: object) -> None:
+        tool = self.tool
+        if tool is None:
+            return
+        try:
+            tool.set_option(key, value)
+        except (KeyError, ValueError):
+            return
+        self._option_memory.setdefault(tool.name, {})[key] = tool.options[key]
+        self.refresh()
+
+    def _on_tool_action(self, key: str) -> None:
+        if self.tool is None:
+            return
+        self.tool.invoke(key)
+        self._after_tool_event()
+
+    def set_tool_option(self, key: str, value: object) -> None:
+        """Change a setting of the active tool (what the panel does when a field is edited)."""
+        if self.tool is None:
+            return
+        self._on_tool_option(key, value)
+        self.panel.set_option_value(key, self.tool.options.get(key))
 
     @property
     def tool_name(self) -> str | None:
@@ -453,6 +560,10 @@ class SketchEditor(QObject):
                     self.tool.move(pointer)
                 self.refresh()
             return False
+        if hasattr(event, "button") and event.button() == Qt.MouseButton.RightButton:
+            if kind == QEvent.Type.MouseButtonRelease:
+                self._right_click(event)
+            return kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick)
         if not hasattr(event, "button") or event.button() != Qt.MouseButton.LeftButton:
             return False
         if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
@@ -505,6 +616,9 @@ class SketchEditor(QObject):
         if self.tool is not None and self.tool.message:
             self._message(self.tool.message)
             self.tool.message = ""
+        if self.tool is not None and getattr(self.tool, "finished", False):
+            self.set_tool("select")  # the tool did its job (e.g. mirror with a preselected axis)
+            return
         self.refresh()
 
     def display_position(self, u: float, v: float) -> tuple[float, float] | None:
@@ -541,7 +655,10 @@ class SketchEditor(QObject):
         self._refreshing = True
         try:
             mm = self.projector.mm_per_pixel()
-            self.renderer.update(ws, self.tool, mm)
+            ws.grid_spacing = nice_grid_spacing(mm)
+            self.renderer.update(ws, self.tool, mm, self._view_box())
+            if self.tool is not None:
+                self.panel.refresh_tool(self.tool)
             self.dof_label.setText(ws.status_text())
             self.dof_label.setStyleSheet("" if ws.solve_ok else "color: #c0392b;")
             self.panel.set_status(ws.status_text(), problem=not ws.solve_ok)
@@ -563,6 +680,151 @@ class SketchEditor(QObject):
 
     def _message(self, text: str) -> None:
         self.window.statusBar().showMessage(text, 6000)  # type: ignore[attr-defined]
+
+    def _view_box(self) -> tuple[float, float, float, float] | None:
+        """The part of the sketch plane that is visible: (xmin, ymin, xmax, ymax) in mm."""
+        if self.projector is None:
+            return None
+        widget = self.viewport.input_widget
+        ratio = widget.devicePixelRatioF()
+        w, h = widget.width() * ratio, widget.height() * ratio
+        corners = [self.projector.to_plane(x, y) for x, y in ((0, 0), (w, 0), (w, h), (0, h))]
+        if any(c is None for c in corners):
+            return None
+        xs = [c[0] for c in corners]  # type: ignore[index]
+        ys = [c[1] for c in corners]  # type: ignore[index]
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    # -- grid, relations, context menu ------------------------------------------------------------
+
+    def toggle_grid(self) -> None:
+        if self.ws is not None:
+            self.ws.grid_visible = self.grid_action.isChecked()
+            self.refresh()
+
+    def toggle_grid_snap(self) -> None:
+        if self.ws is not None:
+            self.ws.grid_snap = self.grid_snap_action.isChecked()
+
+    def toggle_relations(self) -> None:
+        if self.ws is not None:
+            self.ws.show_relations = self.relations_action.isChecked()
+            self.refresh()
+
+    def build_context_menu(self) -> QMenu | None:
+        """The right-click menu of the sketch mode (None outside a session)."""
+        ws = self.ws
+        if ws is None:
+            return None
+        menu = QMenu(self.window)
+        if self.tool_name != "select":
+            menu.addAction(self.tool_actions["select"])
+        for name in ("line", "rectangle", "circle", "arc", "dimension", "trim", "offset"):
+            menu.addAction(self.tool_actions[name])
+        more = menu.addMenu("所有草圖工具")
+        for action in self.tool_actions.values():
+            more.addAction(action)
+        entities = ws.selected_entities()
+        if entities:
+            menu.addSeparator()
+            constraints = menu.addMenu("加入限制條件")
+            found = ws.applicable_constraints(entities)
+            for name, refs in found:
+                constraints.addAction(
+                    icon(name), CONSTRAINT_SPECS[name].label, lambda n=name, r=refs: self._add_constraint(n, r)
+                )
+            constraints.setEnabled(bool(found))
+            menu.addAction(self.construction_action)
+            menu.addAction(self.delete_action)
+        elif ws.selection:
+            menu.addSeparator()
+            menu.addAction(self.delete_action)
+        menu.addSeparator()
+        menu.addAction(self.relations_action)
+        menu.addAction(self.grid_action)
+        menu.addAction(self.grid_snap_action)
+        menu.addSeparator()
+        menu.addAction(self.confirm_action)
+        menu.addAction(self.cancel_action)
+        return menu
+
+    def _right_click(self, event) -> None:  # type: ignore[no-untyped-def]
+        """Right click: the item under the pointer is selected, then the menu opens."""
+        ws = self.ws
+        if ws is None:
+            return
+        pointer = self._pointer(event)
+        if pointer is not None and self.tool_name == "select":
+            hit = pick(ws.sketch, pointer.pos, pointer.tol)
+            if hit is not None and hit not in ws.selection:
+                ws.selection = [hit]
+                self.refresh()
+        menu = self.build_context_menu()
+        if menu is not None:
+            self.exec_menu(menu, event.globalPosition().toPoint())
+            menu.deleteLater()
+
+    # -- convert entities: what the model offers -----------------------------------------------------
+
+    def _convert_context(self) -> ConvertContext:
+        """Model edges and other sketches projected onto this sketch's plane, built on demand."""
+        cache: dict[str, list[ConvertItem]] = {}
+
+        def items() -> list[ConvertItem]:
+            if "items" in cache or self.ws is None:
+                return cache.get("items", [])
+            plane = self.ws.sketch.plane
+            found: list[ConvertItem] = []
+            shape = self.controller.display_shape
+            for edge in projection.project_shape_edges(shape, plane):
+                found.append(ConvertItem(f"e{edge.index}", f"邊線 {edge.index}", edge.curves, edge.polyline))
+            part = self.controller.part
+            if part is not None:
+                for feature in part.features:
+                    if feature.type != "sketch" or feature.id == self.feature_id:
+                        continue
+                    try:
+                        data = effective_sketch_data(feature.params, part.resolved.get(feature.id))
+                        other = Sketch.from_dict(data)
+                    except Exception:  # noqa: BLE001  (a broken sketch is just not offered)
+                        continue
+                    for k, curve in enumerate(ops.project_sketch_curves(other, plane)):
+                        found.append(
+                            ConvertItem(f"s:{feature.id}:{k}", f"{feature.name} 的圖元", (curve,), projection.polyline_of([curve]))
+                        )
+            cache["items"] = found
+            return found
+
+        def selected() -> list[str]:
+            keys: list[str] = []
+            known = items()
+            for pick_ in self.window.selection.items():  # type: ignore[attr-defined]
+                if pick_.kind == "edge":
+                    keys.append(f"e{pick_.index}")
+                elif pick_.kind == "face":
+                    keys.extend(f"e{e.index}" for e in self._edges_of_face(pick_.index))
+                elif pick_.kind == "sketch":
+                    keys.extend(i.key for i in known if i.key.startswith(f"s:{pick_.key}:"))
+            return [k for k in dict.fromkeys(keys) if any(i.key == k for i in known)]
+
+        def face_edges() -> list[str]:
+            shape = self.controller.display_shape
+            face_ref = self.face_ref
+            if shape is None or not face_ref or face_ref.get("kind") != "face":
+                return []
+            try:
+                index = refs.resolve_face_reference(shape, face_ref["selector"])
+            except refs.StaleReferenceError:
+                return []
+            return [f"e{e.index}" for e in self._edges_of_face(index)]
+
+        return ConvertContext(items=items, selected_keys=selected, face_keys=face_edges)
+
+    def _edges_of_face(self, face_index: int):  # type: ignore[no-untyped-def]
+        plane = self.ws.sketch.plane if self.ws is not None else None
+        if plane is None:
+            return []
+        return [e for e in projection.project_shape_edges(self.controller.display_shape, plane) if face_index in e.faces]
 
     # -- editing commands --------------------------------------------------------------------------
 
