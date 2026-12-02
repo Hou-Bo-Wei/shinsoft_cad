@@ -20,7 +20,7 @@ import math
 from collections.abc import Callable
 
 import numpy as np
-import vtk
+from shincad.gui import vtk_api as vtk
 
 # Wheel zoom step per wheel notch, matching typical VTK-based CAD viewers.
 WHEEL_ZOOM_STEP = 1.1

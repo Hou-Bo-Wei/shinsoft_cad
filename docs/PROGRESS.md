@@ -1,11 +1,12 @@
-# ShinCAD 目前進度與待辦（2026-12-02，Wave A～J、L 完成）
+# ShinCAD 目前進度與待辦（2026-12-02，Wave A～L 完成）
 
 完整規劃見 `docs/ROADMAP.md`，低優先問題見 `docs/TECH_DEBT.md`。本檔是接續開發用的現況快照。
 
 ## 1. 啟動試用
 
 雙擊專案根目錄的 `run_shincad.bat`（會同時開一個命令視窗，出錯訊息顯示在那裡）。
-`dist\ShinCAD\ShinCAD.exe` 是 11/24 的舊打包版，不含之後的功能。
+
+**打包版（Wave K）**：`powershell -ExecutionPolicy Bypass -File packaginguild.ps1 [-Zip] [-SkipSmoke]` 約 4 分鐘產生 `dist\ShinCAD\ShinCAD.exe`（onedir，476 MB；`-Zip` 另存 `dist\ShinCAD.zip` 約 148 MB），建置結束會自動跑 `ShinCAD.exe --selftest` 與 `--screenshot`。整個資料夾複製到別台 Windows 電腦即可執行，使用者文件見 `docs\使用說明.md`。`dist\`、`build\` 不進版控。
 
 ## 2. 現在能做什麼
 
@@ -118,9 +119,21 @@
 | M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖未做；組合件 AI 面板見 Wave L） |
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
 | M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；見 Wave J 備忘的限制） |
-| M8 | 打包 | 未做 |
+| M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave K 實作備忘（打包）
+- **建置**：`packaging/shincad.spec` + `packaging/build.ps1`（只清 `build\pyinstaller` 與 `dist\ShinCAD`，`build\` 其他檔案保留；PyInstaller 訊息 `-WARN`）。入口是 `__main__` → `launcher.main`，所以凍結版也有啟動畫面（用 `build\probe_wave_k.py`（不進版控）在副螢幕啟動凍結版、不搶焦點，截圖 `build\waveK_frozen_splash.png`／`waveK_frozen.png` 驗證）。`collect_submodules("shincad")` 涵蓋以字串動態載入的外掛（`_plugins`、`core.commands._COMMAND_PROVIDERS`、`llm.claude_client` 的 `.claude_transport`）——這些載入失敗會被吞掉，所以自我測試的 `providers` 項目專門檢查指令與特徵型別真的註冊了。`anthropic`（`collect_submodules`，略過 bedrock／vertex／foundry）、`httpx2`、`httpcore2` 等隱含匯入都在 spec 裡；舊版「打包版載不到 Claude 套件」的問題已解。
+- **只有一個 exe（`ShinCAD.exe`，console 子系統）**：原本做了無命令視窗版（runw）加 console 版兩個 exe，但這台電腦的趨勢科技（Ntrtscan）會在建置完一分鐘內把 runw 版 `ShinCAD.exe` 刪掉（連複製出去的也刪；console 版與簡單的 runw 範例不會）。所以改成單一 console exe：雙擊時（沒有參數、且這個行程獨佔該 console）`__main__._release_own_console` 呼叫 `FreeConsole` 並把 stdout／stderr 改寫到 `%LOCALAPPDATA%\ShinCAD\shincad.log`；從終端機執行則保留 console，`--selftest`／`--screenshot` 照常印出。代價：雙擊瞬間會閃一下黑視窗。`build.ps1` 在 `ShinCAD.exe` 不見時會明講可能是防毒軟體刪的。
+- **瘦身 838.5 MB → 476.1 MB（-43%）**，zip 147.9 MB：
+  - `import cadquery` 在最上層 import `casadi`（組合件約束求解）、`nlopt`（草圖求解），ShinCAD 完全不呼叫；`numba`／`scipy`／`llvmlite` 只在 `cadquery.vis`／`jupyter_tools`／`nurbs` 的函式內被靜態分析抓到、執行時永遠不會走到。spec 排除它們（連同 PIL、matplotlib、trame、wslink、yaml、aiohttp、pytest…），`packaging/rthook_stubs.py`（runtime hook）把 `casadi`／`nlopt` 換成「能 import、一用就丟明確錯誤」的替身。不能改成直接用 OCP：`cadquery.Shape` 型別遍及 core／assembly／drawing 數十個檔案。
+  - `import cadquery` 載入 `OCP.IVtkOCC`，後者需要名為 `vtk` 的模組（匯總 VTK 全部 ~200 MB 的 DLL，PyInstaller 因此全收）。凍結版排除 `vtk`，runtime hook 登記一個只含 `vtkCommonCore`＋`vtkCommonDataModel` 的小 `vtk` 模組（`toVtkPolyData` 仍可用，已測）。GUI 改用 `shincad/gui/vtk_api.py`（明列用到的 VTK 類別並匯入 OpenGL2／FreeType／InteractionStyle／RenderingUI 等註冊用模組），11 個檔案的 `import vtk` 換成 `from shincad.gui import vtk_api as vtk`；新用到的 VTK 類別要加進 `vtk_api`；`tests/test_architecture.py::test_src_never_imports_the_vtk_aggregator` 禁止 src 內 `import vtk`。結果 `vtk.libs` 264→171 MB、`vtkmodules` 42→27 MB。
+  - Qt：排除 QtOpenGL／QtNetwork／QtQml／QtQuick／QtPdf 與其外掛拖進來的 DLL（虛擬鍵盤、PDF 影像格式、TLS）、只留 zh_TW／en 翻譯，PySide6 102→64 MB。仍保留 `opengl32sw.dll`（20 MB，沒有顯卡驅動時的軟體 OpenGL）。
+  - 剩下的大頭：`vtk.libs` 171（`vtkCommonCore` 47、`vtkFiltersCore` 21、`vtkRenderingVolume` 12 是 RenderingOpenGL2 的相依）、OCP 84＋`cadquery_ocp.libs` 62（OpenCASCADE 本體）、PySide6 64、`numpy.libs` 20。
+- **自我測試（`ShinCAD.exe --selftest`，`src/shincad/selftest.py`，14 項）**：原有 7 項＋`providers`（外掛與指令註冊）、`part`（草圖→伸長→圓角、存檔重開體積相同、STEP 匯出再匯入、STL）、`assembly`（兩零組件＋平面結合、存檔重開）、`drawing`（標準三視圖＋模型尺寸、DXF、存檔、`DrawingController` 開啟後匯出 PDF）、`routing`（兩個內建連接器、一條佈線、一條電線有長度；電線庫路徑換成暫存目錄，不碰使用者的 `wires.json`）、`claude_sdk`（匯入 SDK 與 transport，不送請求）、`gui_modules`（主視窗、AI 對話面板、組合件／工程圖視窗可 import，圖示 >50 個找得到，Qt SVG 外掛與 zh_TW 翻譯在）。任何一項失敗退出碼 1。原始碼與凍結版都通過。
+- **開發者選項**：環境變數 `SHINCAD_SECONDARY_SCREEN=1` 讓 `ShinCAD.exe`（或原始碼啟動）的所有視窗開在非主螢幕且不搶焦點（`gui/screen_hint.py`，與 `tests/gui/screen_placement.py` 同一做法的複本，因為測試目錄不會被打包）。
+- **沒驗證到**：乾淨電腦（沒裝 Python／VC++ 可轉散發套件）執行（VCRUNTIME140 等已隨附）；沒有顯卡的機器；其他 DPI／語系；SmartScreen／其他防毒軟體的反應；真實 API 呼叫（只驗證 SDK 能 import）；沒有 .ico 圖示（exe 用預設圖示）；沒有檔案關聯。使用說明裡的操作步驟是依現有選單文字與 PROGRESS 撰寫，沒有逐步實機照做。
 
 ### Wave J 實作備忘（工程圖）
 - 資料：`Document.drawing_data`（純 dict：`model`、`sheets`、`views`、`dimensions`、`marks`、`notes`、`balloons`、`tables`、`title`、`projection`），所以快照式復原／存檔沿用；`.shdrw` 由 `drawing/fileio.py` 讀寫（模型路徑存相對路徑）。`CommandSpec.drawing_only` 標記工程圖指令，`build_toolset` 不會給零件／組合件助手。
@@ -237,12 +250,12 @@
 2. 第一次真 API 測試（照下方「AI 助手手動測試清單」，約花幾美分）；再執行 M5-5 建模評測。
 3. 組合件補強：爆炸視圖、結合可點選零件基準面／原點、角度結合在 0°/180° 的奇異點。
 4. 工程圖補強（見 Wave J 備忘的缺口）。
-5. M8 打包：exe 瘦身、確認打包版載得到 Claude 套件與圖示、乾淨電腦驗證、使用說明。
+5. 打包版：在乾淨電腦驗證、補 .ico 圖示與檔案關聯、評估數位簽章（避免防毒軟體誤刪）、`vtk.libs` 還能再瘦（換掉用到 `vtkInteractionWidgets` 的方向標記）。
 6. 之後補強：掃出／疊層拉伸的引導線與相切、曲線導出複製排列、雲形線／橢圓、連結式轉換圖元。
 
 ## 5. 尚未記入 TECH_DEBT 的重點
 
-- 打包版推斷會載不到 Claude 套件（`packaging/shincad.spec` 缺隱含匯入）。
+- 打包版只在開發機驗證過（見 Wave K 備忘「沒驗證到」）；趨勢科技會刪除 runw（無命令視窗）版 exe，所以只有 console 版。
 - 缺少 `python_solvespace` 時主程式無法啟動。
 - 長對話只有簡易壓縮（見 Wave H）：沒有摘要，被省略的舊結果模型只能用 `model_state` 重新查；Claude 的 prompt cache 在壓縮那一次會失效。
 - Claude 連線層依賴 `httpx2`／SDK 的內部介面，升級套件時要重新檢查。

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import vtk
+from shincad.gui import vtk_api as vtk
 from vtkmodules.util import numpy_support
 
 from shincad.gui.camera import (

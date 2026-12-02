@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-import vtk
+from shincad.gui import vtk_api as vtk
 
 from shincad.gui.selection import Pick
 from shincad.kernel.mesh import discretize_edges, tessellate_faces

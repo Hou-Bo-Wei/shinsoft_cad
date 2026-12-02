@@ -6,7 +6,7 @@ import logging
 
 import cadquery
 import numpy as np
-import vtk
+from shincad.gui import vtk_api as vtk
 
 from shincad.gui.viewport import ViewportWidget
 

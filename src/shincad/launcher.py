@@ -41,7 +41,7 @@ class Stage:
 
 
 def _load_vtk() -> None:
-    import vtk  # noqa: F401
+    from shincad.gui import vtk_api  # noqa: F401
     import vtkmodules.qt.QVTKRenderWindowInteractor  # noqa: F401
 
 
@@ -237,6 +237,9 @@ def main_gui(argv: list[str] | None = None) -> int:
     # Reusing an existing instance lets a caller set up the application first.
     app = QApplication.instance() or QApplication(argv or [])
     install_qt_translations(app)
+    from shincad.gui.screen_hint import install_if_requested
+
+    install_if_requested(app)
     startup = Startup(app, settings=QSettings(SETTINGS_ORGANIZATION, SETTINGS_APPLICATION))
     window = startup.run()
     if window is None:

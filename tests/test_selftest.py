@@ -8,7 +8,7 @@ from shincad.app import main
 def test_selftest_returns_zero(capsys):
     assert main(["--selftest"]) == 0
     out = capsys.readouterr().out
-    for name in ("kernel", "mesh", "export", "qt", "vtk", "solvespace", "ezdxf"):
+    for name in ("kernel", "mesh", "export", "qt", "vtk", "solvespace", "ezdxf", "providers", "part", "assembly", "drawing", "routing", "claude_sdk", "gui_modules"):
         assert f"[ok] {name}" in out
     assert "SELFTEST OK" in out
 

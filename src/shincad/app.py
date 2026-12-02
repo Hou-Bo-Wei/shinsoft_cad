@@ -147,6 +147,8 @@ def _selftest_checks() -> list[tuple[str, Callable[[], None]]]:
                 f"expected LINE, got {entities[0].dxftype()}"
             )
 
+    from shincad.selftest import workflow_checks
+
     return [
         ("kernel", check_kernel),
         ("mesh", check_mesh),
@@ -155,6 +157,7 @@ def _selftest_checks() -> list[tuple[str, Callable[[], None]]]:
         ("vtk", check_vtk),
         ("solvespace", check_solvespace),
         ("ezdxf", check_ezdxf),
+        *workflow_checks(),
     ]
 
 

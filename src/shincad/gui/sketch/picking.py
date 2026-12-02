@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-import vtk
+from shincad.gui import vtk_api as vtk
 
 from shincad.sketch.plane import SketchPlane
 

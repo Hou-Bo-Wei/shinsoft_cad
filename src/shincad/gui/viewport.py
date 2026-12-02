@@ -9,7 +9,7 @@ import numpy as np
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget
-import vtk
+from shincad.gui import vtk_api as vtk
 
 from shincad.gui.camera import CadInteractorStyle, pan, reset_clipping_range, zoom_at
 from shincad.gui.scene import Scene

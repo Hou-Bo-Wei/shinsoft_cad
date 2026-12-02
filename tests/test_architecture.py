@@ -48,3 +48,19 @@ def test_kernel_must_not_import_core():
                 if node.module == "shincad.core" or node.module.startswith("shincad.core."):
                     violations.append(f"{path.name}: from {node.module} import ...")
     assert not violations, f"kernel files import shincad.core: {violations}"
+
+
+def test_src_never_imports_the_vtk_aggregator():
+    """The packaged app has no `vtk` aggregator module (see packaging/shincad.spec): use shincad.gui.vtk_api."""
+    violations = []
+    for path in SRC.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            else:
+                continue
+            violations += [f"{path.relative_to(SRC)}: {name}" for name in names if name in ("vtk", "vtkmodules.all")]
+    assert not violations, violations

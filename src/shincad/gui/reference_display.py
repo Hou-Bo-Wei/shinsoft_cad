@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import vtk
+from shincad.gui import vtk_api as vtk
 
 Vec3 = tuple[float, float, float]
 

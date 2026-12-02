@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import vtk
+from shincad.gui import vtk_api as vtk
 from PySide6.QtGui import QColor, QImage
 from vtkmodules.util import numpy_support
 
