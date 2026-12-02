@@ -9,7 +9,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QTabBar, QWidget
 
-PANEL_WIDTH = 320
+PANEL_WIDTH = 380
 PANEL_MIN_WIDTH = 240
 
 

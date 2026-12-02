@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -115,6 +116,10 @@ DEFAULT_MAX_STEPS = 24
 # A model that is cut off again right after being told so will keep doing it, at full price.
 _MAX_TRUNCATED_REPLIES = 2
 _LABEL_CHARS = 24
+_MAX_CONTEXT_CHARS = 3000
+_STUB_KEEP_CHARS = 300
+_STATE_BLOCK = re.compile(r"<model_state>.*?</model_state>", re.S)
+_SELECTION_BLOCK = re.compile(r"\n*<selection>.*?</selection>", re.S)
 _THINKING_BLOCKS = ("thinking", "redacted_thinking")
 
 OUTCOMES = ("done", "cancelled", "step_limit", "length", "refused", "error")
@@ -130,7 +135,8 @@ SYSTEM_PROMPT = """你是 ShinCAD（類 SolidWorks 的 3D CAD 軟體）內建的
 - 新增特徵用 feature_add__<型別> 工具（例如 feature_add__box、feature_add__sketch、feature_add__extrude），參數放在 params 裡。草圖只存 2D 資料，必須再用 extrude 拉伸或切除才會變成實體。
 - 一個工具呼叫若讓特徵重建失敗，系統會自動復原那一步並回報錯誤；請依錯誤訊息修正參數後重試，不要重複同樣的呼叫。
 - 完成後務必驗證：對照工具結果中的 part_geometry（或呼叫 model_state）的體積、包圍盒與實體數，確認符合使用者要求；不符就修正後再驗證。
-- 只能使用提供的工具。目前沒有的功能（例如圓角、倒角、旋轉、陣列、面或邊的選取）不要假裝做到，直接說明做不到並提出可行的替代方式。
+- 使用者訊息可能附有 <selection>：使用者當下在畫面上選取的面、邊、頂點或特徵。其中的 reference 可原樣放進特徵參數的參考欄位（例如圓角的邊）；使用者說「這個面」「選的邊」就是指它。
+- 只能使用提供的工具。沒有對應工具的功能不要假裝做到，直接說明做不到並提出可行的替代方式。
 - 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。"""
 
 _NOTE_INTERRUPTED = (
@@ -322,8 +328,12 @@ class ModelingAssistant:
         toolset: ToolSet | None = None,
         system_prompt: str = SYSTEM_PROMPT,
         client_options: dict[str, Any] | None = None,
+        context_provider: Callable[[], str | None] | None = None,
     ) -> None:
         """``max_steps`` limits model calls per request; ``client_options`` go to ``stream``.
+
+        ``context_provider`` returns extra text for each user turn (the GUI's
+        current selection); it runs through ``executor`` when a request starts.
 
         ``executor`` runs document work on the owning thread; its contract is in
         the module docstring.
@@ -338,6 +348,7 @@ class ModelingAssistant:
         self._tools = self._toolset.tools
         self._system_prompt = system_prompt
         self._client_options = dict(client_options or {})
+        self._context_provider = context_provider
         self._history: list[dict[str, Any]] = [system_message(system_prompt)]
         self._usage = TokenUsage()
         self._notes: list[str] = []
@@ -396,6 +407,46 @@ class ModelingAssistant:
             self._notes = []
             self._usage = TokenUsage()
 
+    def history_chars(self) -> int:
+        """Size of the conversation in characters (about a third of it is tokens)."""
+        return sum(len(json.dumps(m, ensure_ascii=False)) for m in self._history)
+
+    def compact_history(self, keep_turns: int = 2) -> int:
+        """Shrink the old part of the conversation; returns how many entries were shortened.
+
+        Tool results of earlier turns become a one-line stub and their
+        ``<model_state>`` / ``<selection>`` blocks are dropped; the model's own
+        words, the user's requests and the last ``keep_turns`` turns stay as
+        they are. The prompt cache prefix changes once, so call this only when
+        the conversation has grown large. Raises RuntimeError while a request runs.
+        """
+        with self._lock:
+            if self._busy:
+                raise RuntimeError("助理正在處理請求，無法壓縮對話")
+            starts = [i for i, m in enumerate(self._history) if m["role"] == "user"]
+            if len(starts) <= keep_turns:
+                return 0
+            limit = starts[-keep_turns] if keep_turns > 0 else len(self._history)
+            changed = 0
+            for index, message in enumerate(self._history[:limit]):
+                content = message.get("content")
+                if not isinstance(content, str):
+                    continue
+                if message["role"] == "tool" and len(content) > _STUB_KEEP_CHARS:
+                    ok = '"ok":false' not in content[:40] and not message.get("is_error")
+                    message["content"] = json.dumps(
+                        {"ok": ok, "omitted": True, "note": "舊的工具結果已省略以節省 token；需要時請用 model_state 查詢"},
+                        ensure_ascii=False,
+                    )
+                    changed += 1
+                elif message["role"] == "user":
+                    shrunk = _STATE_BLOCK.sub("<model_state>（舊狀態已省略）</model_state>", content)
+                    shrunk = _SELECTION_BLOCK.sub("", shrunk)
+                    if shrunk != content:
+                        message["content"] = shrunk
+                        changed += 1
+            return changed
+
     # -- one request ---------------------------------------------------------
 
     def run(self, text: str, on_event: _Listener = None) -> RequestFinished:
@@ -445,9 +496,9 @@ class ModelingAssistant:
         outcome, error = "done", None
         interrupt: BaseException | None = None
         try:
-            before, state = self._start(label, ticket)
+            before, state, context = self._start(label, ticket)
             carried = list(self._notes)
-            self._history.append(user_message(self._user_turn(text, state)))
+            self._history.append(user_message(self._user_turn(text, state, context)))
             self._loop(progress, cancel, on_event)
         except _Stop as stop:
             outcome, error = stop.outcome, stop.message
@@ -505,13 +556,13 @@ class ModelingAssistant:
             return interrupt if interrupt is not None else exc
         return interrupt
 
-    def _start(self, label: str, ticket: object) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _start(self, label: str, ticket: object) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         try:
-            before, state = self._executor(lambda: self._begin(label, ticket))
+            before, state, context = self._executor(lambda: self._begin(label, ticket))
         except Exception as exc:  # noqa: BLE001
             _logger.exception("assistant could not start a request")
             raise _Stop("error", f"無法讀取模型狀態：{_safe(exc)}") from None
-        return before, state
+        return before, state, context
 
     def _loop(self, progress: _Progress, cancel: threading.Event, on_event: _Listener) -> None:
         """Call the model and run its tools until it is done; raises _Stop otherwise."""
@@ -550,14 +601,14 @@ class ModelingAssistant:
 
     # -- document side (runs through the executor) ---------------------------
 
-    def _begin(self, label: str, ticket: object) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _begin(self, label: str, ticket: object) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         self._close_group()  # one left open by a request that could not close it
         session = self._session
         session.begin_group(label)
         self._open_group = ticket
         try:
             ensure_built(session.document)
-            return session.document.to_dict(), summarize_document(session.document)
+            return session.document.to_dict(), summarize_document(session.document), self._read_context()
         except BaseException:
             self._close_group(ticket)
             raise
@@ -581,10 +632,21 @@ class ModelingAssistant:
 
     # -- helpers ---------------------------------------------------------------
 
-    def _user_turn(self, text: str, state: dict[str, Any]) -> str:
+    def _read_context(self) -> str | None:
+        if self._context_provider is None:
+            return None
+        try:
+            text = self._context_provider()
+        except Exception:  # noqa: BLE001 - the request is still worth running without it
+            _logger.exception("assistant context provider failed")
+            return None
+        return text[:_MAX_CONTEXT_CHARS] if isinstance(text, str) and text.strip() else None
+
+    def _user_turn(self, text: str, state: dict[str, Any], context: str | None = None) -> str:
         notes = "".join(note + "\n\n" for note in self._notes)
         self._notes.clear()
-        turn = f"{notes}{text}\n\n<model_state>\n{bounded_state_text(state)}\n</model_state>"
+        extra = f"\n\n<selection>\n{context}\n</selection>" if context else ""
+        turn = f"{notes}{text}\n\n<model_state>\n{bounded_state_text(state)}\n</model_state>{extra}"
         # A lone surrogate would make every later request impossible to encode.
         return turn.encode("utf-8", "replace").decode("utf-8")
 

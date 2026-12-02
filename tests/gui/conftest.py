@@ -30,3 +30,14 @@ def _windows_on_secondary_screen():
     app = QApplication.instance() or QApplication([])
     install(app)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _chat_panel_never_reads_real_settings(monkeypatch):
+    """The AI chat panel must not look at the developer's real key, key file or config in any test."""
+    try:
+        from shincad.gui import chat_panel
+    except ImportError:
+        return
+    monkeypatch.setattr(chat_panel, "_default_key_check", lambda: False)
+    monkeypatch.setattr(chat_panel, "_default_model_name", lambda: "")

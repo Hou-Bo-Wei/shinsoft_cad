@@ -1419,7 +1419,7 @@ def test_tools_menu_opens_the_dialog(qapp, save):
         assert config_file().exists() is save
         expected = "AI 助手設定已儲存" if save else "就緒"
         assert window.statusBar().currentMessage() == expected
-        assert window.chat_panel.toPlainText() == "對話助手將在後續版本提供"
+        assert window.chat_panel.transcript() == []  # the dialog does not start a conversation
     finally:
         window.close()
         pump()

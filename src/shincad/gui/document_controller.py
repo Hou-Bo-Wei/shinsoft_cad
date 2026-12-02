@@ -48,6 +48,7 @@ class DocumentController(QObject):
         self._saved_state: dict = {}
         self._edit_context: str | None = None
         self._context_shape = None
+        self._lock_reason: str | None = None
         #: wait cursor + busy bar around anything that rebuilds; the main window attaches the status-bar display
         self.busy = BusyIndicator()
         self._install(self._blank_document(), None)
@@ -79,13 +80,39 @@ class DocumentController(QObject):
         self.view_changed.emit()
         self.state_changed.emit()
 
+    # -- lock (the AI assistant is editing) ----------------------------------------------
+
+    @property
+    def locked(self) -> bool:
+        return self._lock_reason is not None
+
+    def set_locked(self, reason: str | None) -> None:
+        """Refuse user edits, undo/redo, new and open while ``reason`` is set.
+
+        The assistant's request is one open undo group: an edit made now would end up inside it
+        and undo/redo would raise. The assistant itself writes through ``Session`` directly.
+        """
+        if reason != self._lock_reason:
+            self._lock_reason = reason
+            self.state_changed.emit()
+
+    def _refuse(self, report: bool = True) -> CommandResult:
+        message = f"{self._lock_reason}，請等它完成或按「停止」"
+        if report:
+            self.error.emit(message)
+        return CommandResult(ok=False, message=message)
+
     def new(self) -> None:
         """Start a fresh document with one empty part; history is cleared."""
+        if self.locked:
+            raise RuntimeError(self._lock_reason)
         self._install(self._blank_document(), None)
         self._announce_replacement()
 
     def open(self, path: str | os.PathLike) -> None:
         """Load a ``.shcad`` file; raises ``FileFormatError`` and keeps the current document."""
+        if self.locked:
+            raise RuntimeError(self._lock_reason)
         with self.busy.guard():
             document = load_document(path)
             self._install(document, Path(path))
@@ -223,6 +250,8 @@ class DocumentController(QObject):
 
     def execute(self, name: str, params: dict | None = None, *, report: bool = True) -> CommandResult:
         """Run a command through the session; failures are reported via ``error``."""
+        if self.locked:
+            return self._refuse(report)
         with self.busy.guard():
             result = self.session.execute(name, params)
         self.state_changed.emit()
@@ -236,6 +265,8 @@ class DocumentController(QObject):
         The edit is taken back (no undo entry) so an invalid form never leaves a
         broken feature behind. ``result.message`` then holds the build error.
         """
+        if self.locked:
+            return self._refuse(report=False)
         label = self.session.registry.get(name).label
         before = self.document.to_dict()
         self.session.begin_group(label)
@@ -252,12 +283,18 @@ class DocumentController(QObject):
         return result
 
     def undo(self) -> bool:
+        if self.locked:
+            self.error.emit(self._refuse(report=False).message)
+            return False
         with self.busy.guard():
             done = self.session.undo()
         self.state_changed.emit()
         return done
 
     def redo(self) -> bool:
+        if self.locked:
+            self.error.emit(self._refuse(report=False).message)
+            return False
         with self.busy.guard():
             done = self.session.redo()
         self.state_changed.emit()

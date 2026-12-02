@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QProgressBar,
     QSplitter,
-    QTextEdit,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -45,6 +44,7 @@ from shincad.gui.property_panel import PropertyPanel
 from shincad.gui.selection import SelectionModel
 from shincad.gui.selection_sync import SelectionTreeSync
 from shincad.gui.sketch.editor import SketchEditor
+from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 from shincad.gui.view_actions import VIEW_SHORTCUTS, VISIBILITY_ITEMS, ViewActions  # noqa: F401  (re-exported)
 from shincad.gui.view_hud import ViewHud
@@ -68,7 +68,6 @@ DEFAULT_REFERENCE_ANGLE = 45
 LEFT_PANE_WIDTH = 320
 LEFT_PANE_MIN_WIDTH = 280
 UNITS_TEXT = "MMGS"
-PLACEHOLDER_CHAT = "對話助手將在後續版本提供"
 
 
 class MainWindow(QMainWindow):
@@ -124,9 +123,7 @@ class MainWindow(QMainWindow):
         self.param_table = ParamTable(self.controller)
         self.left_pane = LeftPane(self.feature_tree, self.param_table)
         self.left_pane.setMinimumWidth(LEFT_PANE_MIN_WIDTH)
-        self.chat_panel = QTextEdit()
-        self.chat_panel.setReadOnly(True)
-        self.chat_panel.setPlainText(PLACEHOLDER_CHAT)
+        self.chat_panel = ChatPanel(self.controller, self.selection)
         self.task_pane = TaskPane()
         self.task_pane.add_tab("AI 助手", self.chat_panel)
         # The CommandManager spans the whole width above the panes, as in SolidWorks.
@@ -151,6 +148,16 @@ class MainWindow(QMainWindow):
         self.flyout = FlyoutTree(self.viewport)
         self.hud = ViewHud(self.viewport)
         self.task_pane.expanded_changed.connect(self._on_task_pane_toggled)
+        self.chat_panel.settings_requested.connect(self.open_ai_settings)
+        self.chat_panel.can_start = self._ai_blocker
+
+    def _ai_blocker(self) -> str | None:
+        """Why the assistant cannot start now: it edits the document, so no sketch or form may be open."""
+        if self.sketch_editor.active:
+            return "請先結束草圖，再請 AI 助手建模。"
+        if self.property_panel.mode != "idle":
+            return "請先完成或取消目前的特徵表單，再請 AI 助手建模。"
+        return None
 
     def _on_task_pane_toggled(self, expanded: bool) -> None:
         """Opening the task pane takes its width from the graphics area, closing gives it back."""
@@ -567,8 +574,8 @@ class MainWindow(QMainWindow):
         controller = self.controller
         self.setWindowTitle(controller.window_title())
         evaluate = self.evaluate
-        if self.sketch_editor.active:
-            # The document is frozen while a sketch is open: only the sketch tools work.
+        if self.sketch_editor.active or controller.locked:
+            # The document is frozen while a sketch is open or the AI assistant is editing it.
             for action in (
                 self.new_action, self.open_action, self.save_action, self.save_as_action,
                 self.export_action, self.undo_action, self.redo_action, self.delete_action, self.rebuild_action,
@@ -578,7 +585,7 @@ class MainWindow(QMainWindow):
                 evaluate.measure_action, evaluate.mass_properties_action,
             ):
                 action.setEnabled(False)
-            self.sketch_action.setEnabled(True)  # it reads 結束草圖 now
+            self.sketch_action.setEnabled(self.sketch_editor.active)  # it reads 結束草圖 now
             self.feature_tree.setEnabled(False)
             self.param_table.setEnabled(False)
             return
@@ -742,6 +749,7 @@ class MainWindow(QMainWindow):
             self.feature_tree.act_delete(feature_id)
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
         if not self.sketch_editor.request_close():
             event.ignore()
             return
@@ -759,6 +767,9 @@ class MainWindow(QMainWindow):
         dialog = AiSettingsDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.statusBar().showMessage("AI 助手設定已儲存", 5000)
+            self.chat_panel.settings_changed()
+        else:
+            self.chat_panel.refresh_state()
         dialog.deleteLater()
 
     def _about(self) -> None:
