@@ -31,6 +31,7 @@ __all__ = [
     "Entity",
     "MATE_KINDS",
     "SolveResult",
+    "TANGENT_HELP",
     "analyze",
     "diagnose",
     "drag_pose",
@@ -38,6 +39,7 @@ __all__ = [
     "mate_is_valid",
     "measure_angle",
     "solve",
+    "tangent_error",
 ]
 
 #: Residual tolerance (mm / unitless) under which a mate counts as satisfied.
@@ -96,6 +98,9 @@ class Constraint:
     flip: bool = False
     aligned: bool = True
     relative: np.ndarray | None = None  # lock: pose of b in the frame of a
+    #: angle only: the axis the angle is signed about, in the frame of body ``a`` (world when ``a`` is -1).
+    #: ``None`` keeps the old unsigned behaviour (the nearest of the mirrored solutions).
+    ref_dir: np.ndarray | None = None
 
 
 #: type -> allowed (kind, kind) pairs (unordered).
@@ -106,7 +111,9 @@ MATE_KINDS: dict[str, set[frozenset[str]]] = {
     },
     "parallel": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
     "perpendicular": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
-    "tangent": {frozenset(("plane", "line"))},
+    "tangent": {
+        frozenset(p) for p in (("plane", "line"), ("plane", "point"), ("line",), ("line", "point"), ("point",))
+    },
     "concentric": {frozenset(("line",))},
     "distance": {
         frozenset(p)
@@ -115,6 +122,26 @@ MATE_KINDS: dict[str, set[frozenset[str]]] = {
     "angle": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
     "lock": set(),
 }
+
+
+#: Tangent pairs that need a radius on the curved side(s): plane-point, line-line, line-point, point-point.
+TANGENT_HELP = "相切可用的組合：平面–圓柱面、平面–球面、圓柱面–圓柱面（平行軸，外切；勾選反向為內切）、圓柱面–球面、球面–球面"
+
+
+def tangent_error(ea: Entity, eb: Entity) -> str | None:
+    """zh-TW reason why a tangent mate cannot join ``ea`` and ``eb`` (``None`` when it can)."""
+    pair = tuple(sorted((ea.kind, eb.kind), key=_RANK_ORDER.__getitem__))
+    if pair == ("plane", "line"):
+        return None
+    if pair == ("plane", "plane"):
+        return f"平面與平面不能相切（請改用重合或距離）。{TANGENT_HELP}"
+    if pair == ("plane", "point"):
+        sphere = ea if ea.kind == "point" else eb
+        return None if sphere.radius is not None else f"相切的點必須是球面（頂點沒有半徑）。{TANGENT_HELP}"
+    curved = [e for e in (ea, eb) if e.kind != "plane"]
+    if any(e.radius is None for e in curved):
+        return f"相切需要圓柱面或球面（直線邊、頂點沒有半徑）。{TANGENT_HELP}"
+    return None
 
 
 def mate_is_valid(mate_type: str, kind_a: str | None, kind_b: str | None) -> bool:
@@ -187,8 +214,7 @@ def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
             return np.cross(d1, d2)
         return np.array([d1 @ d2])
     if t == "tangent":
-        radius = eb.radius if eb.radius is not None else 0.0
-        return np.array([d1 @ d2, d1 @ delta - sign * radius])
+        return _tangent_residual(c, ea, eb, d1, d2, delta, sign, kinds)
     if t == "distance":
         if kinds == ("plane", "plane"):
             return np.concatenate([d1 - sign * d2, [d1 @ delta - gap]])
@@ -202,12 +228,40 @@ def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
             return np.array([_soft_norm(np.cross(d1, delta)) - abs(gap)])
         return np.array([_soft_norm(delta) - abs(gap)])
     if t == "angle":
-        return _angle_residual(d1, d2, sign, kinds, c.value)
+        axis = None
+        if c.ref_dir is not None:
+            axis = c.ref_dir if pose_a is None else pose_a[:3, :3] @ c.ref_dir
+        return _angle_residual(d1, d2, sign, kinds, c.value, axis, c.flip)
     raise ValueError(f"未知的結合類型 {c.type!r}")
 
 
+def _tangent_residual(
+    c: Constraint, ea: Entity, eb: Entity, d1: np.ndarray, d2: np.ndarray, delta: np.ndarray, sign: float,
+    kinds: tuple[str, str],
+) -> np.ndarray:
+    """Tangent mate: plane-cylinder, plane-sphere, cylinder-cylinder, cylinder-sphere, sphere-sphere.
+
+    Between two curved bodies ``flip`` selects internal tangency (one inside the other) instead of external.
+    """
+    if kinds == ("plane", "line"):
+        radius = eb.radius if eb.radius is not None else 0.0
+        return np.array([d1 @ d2, d1 @ delta - sign * radius])
+    if kinds == ("plane", "point"):
+        return np.array([d1 @ delta - sign * float(eb.radius or 0.0)])
+    r1, r2 = float(ea.radius or 0.0), float(eb.radius or 0.0)
+    gap = abs(r1 - r2) if c.flip else r1 + r2
+    if kinds == ("line", "line"):
+        return np.concatenate([np.cross(d1, d2), [_soft_norm(np.cross(d1, delta)) - gap]])
+    if kinds == ("line", "point"):
+        return np.array([_soft_norm(np.cross(d1, delta)) - gap])
+    return np.array([_soft_norm(delta) - gap])
+
+
 def measure_angle(c: Constraint, poses: Sequence[np.ndarray]) -> float:
-    """Angle (degrees) the two entities of ``c`` have now: 0..180 between directions, -90..90 for line-to-plane."""
+    """Angle (degrees) the two entities of ``c`` have now: 0..180 between directions, -90..90 for line-to-plane.
+
+    A signed mate (``ref_dir`` set) reports -180..180 about its reference axis, and the negated value when flipped.
+    """
     assert c.ea is not None and c.eb is not None
     ea, eb, pa, pb = c.ea, c.eb, _pose_of(poses, c.a), _pose_of(poses, c.b)
     if _RANK_ORDER[ea.kind] > _RANK_ORDER[eb.kind]:
@@ -218,6 +272,11 @@ def measure_angle(c: Constraint, poses: Sequence[np.ndarray]) -> float:
     if (ea.kind, eb.kind) == ("plane", "line"):
         return math.degrees(math.atan2(float(d1 @ d2), float(np.linalg.norm(np.cross(d1, d2)))))
     u = d2 if c.aligned else -d2
+    if c.ref_dir is not None:
+        pose_a = _pose_of(poses, c.a)
+        axis = c.ref_dir if pose_a is None else pose_a[:3, :3] @ c.ref_dir
+        value = math.degrees(math.atan2(float(axis @ np.cross(d1, u)), float(d1 @ u)))
+        return -value if c.flip else value
     return math.degrees(math.atan2(float(np.linalg.norm(np.cross(d1, u))), float(d1 @ u)))
 
 
@@ -226,7 +285,8 @@ _APEX_TOL = 1e-12
 
 
 def _angle_residual(
-    d1: np.ndarray, d2: np.ndarray, sign: float, kinds: tuple[str, str], value_deg: float
+    d1: np.ndarray, d2: np.ndarray, sign: float, kinds: tuple[str, str], value_deg: float,
+    axis: np.ndarray | None = None, flip: bool = False,
 ) -> np.ndarray:
     """Angle mate residual that stays well conditioned at 0, 90 and 180 degrees.
 
@@ -235,7 +295,13 @@ def _angle_residual(
     the geodesic angle itself (``atan2(|d1 x d2|, d1 . d2)``), whose gradient has unit length everywhere
     except at the apex of the cone; a target exactly at the apex is solved as the plain parallel
     (or antiparallel) vector equation, which also reports the right degrees of freedom.
+
+    With a reference ``axis`` the angle is signed (``atan2(axis . (d1 x u), d1 . u)``, the difference wrapped
+    to +-180) so +30 and -30 are different poses and a sweep through 0 is smooth; ``flip`` negates the target
+    (SolidWorks' reverse dimension).
     """
+    if axis is not None and flip:
+        value_deg = -value_deg
     theta = math.radians(value_deg)
     s, co = math.sin(theta), math.cos(theta)
     if kinds == ("plane", "line"):
@@ -245,6 +311,15 @@ def _angle_residual(
         current = math.atan2(float(d1 @ d2), _soft_norm(np.cross(d1, d2)))
         return np.array([current - target])
     u = sign * d2
+    if axis is not None:
+        signed_target = math.atan2(s, co)  # (-180, 180] degrees
+        if abs(signed_target) < _APEX_TOL:
+            return d1 - u
+        if abs(signed_target) > math.pi - _APEX_TOL:
+            return d1 + u
+        current = math.atan2(float(axis @ np.cross(d1, u)), float(d1 @ u))
+        diff = current - signed_target
+        return np.array([math.atan2(math.sin(diff), math.cos(diff))])
     target = math.atan2(abs(s), co)  # between the two directions, [0, 180] degrees (same set as cos)
     if target < _APEX_TOL:
         return d1 - u

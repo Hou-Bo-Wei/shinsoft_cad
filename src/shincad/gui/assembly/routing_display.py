@@ -17,9 +17,10 @@ from shincad.gui import vtk_api as vtk
 from shincad.assembly import poses as P
 from shincad.assembly.library import library
 from shincad.assembly.model import Assembly
+from shincad.assembly.problem import library_shape
 from shincad.assembly.routing_avoid import component_obstacles
 from shincad.assembly.routing_path import path_samples
-from shincad.assembly.routing_preview import preview_routes
+from shincad.assembly.routing_preview import preview_paths
 from shincad.assembly.routing_solve import RoutingResult, world_point
 from shincad.assembly.routing_wires import COLOR_NAMES
 from shincad.gui.assembly.display import to_vtk_matrix
@@ -137,6 +138,10 @@ class RoutingDisplay:
         self._component_actors: dict[str, list[vtk.vtkActor]] = {}
         self._solved_poses: dict[str, np.ndarray] = {}
         self._preview_actors: dict[str, vtk.vtkActor] = {}
+        #: route id -> red tubes over the stretches of the preview that bend tighter than the wires allow
+        self._bad_actors: dict[str, list[vtk.vtkActor]] = {}
+        #: route id -> number of too-tight stretches in the last preview (tests and status text)
+        self.preview_violations: dict[str, int] = {}
         self._hidden = False
         self._obstacles: list | None = None
         self._pending: tuple[dict | None, dict | None] | None = None
@@ -156,6 +161,11 @@ class RoutingDisplay:
             self.renderer.RemoveActor(actor)
         for actor in self._preview_actors.values():
             self.renderer.RemoveActor(actor)
+        for group in self._bad_actors.values():
+            for actor in group:
+                self.renderer.RemoveActor(actor)
+        self._bad_actors.clear()
+        self.preview_violations = {}
         self._actors.clear()
         self._marker_actors.clear()
         self._route_actors.clear()
@@ -181,6 +191,9 @@ class RoutingDisplay:
             self._pending = None
         for actor in self._actors:
             actor.SetVisibility(0 if hidden else 1)
+        for group in self._bad_actors.values():
+            for actor in group:
+                actor.SetVisibility(0 if hidden else 1)
         for route_id, actor in self._preview_actors.items():
             actor.SetVisibility(0 if hidden else 1)
             if not hidden and route_id in self._route_actors:
@@ -326,22 +339,40 @@ class RoutingDisplay:
         self._last_preview = time.monotonic()
         if self._obstacles is None:
             self._obstacles = component_obstacles(self._assembly)
-        lines = preview_routes(self._assembly, poses, vias, solved=self._result, obstacles=self._obstacles)
+        paths = preview_paths(
+            self._assembly, poses, vias, solved=self._result, obstacles=self._obstacles, shape_of=library_shape
+        )
         self.preview_count += 1
+        self.preview_violations = {route_id: len(path.bad) for route_id, path in paths.items() if path.bad}
         for route_id in list(self._preview_actors):
-            if route_id not in lines:  # back where it was solved: show the full body again
+            if route_id not in paths:  # back where it was solved: show the full body again
                 self.renderer.RemoveActor(self._preview_actors.pop(route_id))
+                for actor in self._bad_actors.pop(route_id, []):
+                    self.renderer.RemoveActor(actor)
                 full = self._route_actors.get(route_id)
                 if full is not None:
                     full.SetVisibility(1)
-        for route_id, points in lines.items():
+        for route_id, path in paths.items():
             old = self._preview_actors.pop(route_id, None)
             if old is not None:
                 self.renderer.RemoveActor(old)
+            for actor in self._bad_actors.pop(route_id, []):
+                self.renderer.RemoveActor(actor)
             diameter = self.route_diameters.get(route_id, 0.0) or 2.0
-            actor = _tube_actor(points, diameter, self._route_colors.get(route_id, DEFAULT_ROUTE_COLOR), PREVIEW_SIDES)
+            actor = _tube_actor(
+                path.points, diameter, self._route_colors.get(route_id, DEFAULT_ROUTE_COLOR), PREVIEW_SIDES
+            )
             self.renderer.AddActor(actor)
             self._preview_actors[route_id] = actor
+            # a stretch bent tighter than the wires allow is drawn a little thicker and red
+            reds = [
+                _tube_actor(path.points[first : last + 1], diameter * 1.25, ERROR_COLOR, PREVIEW_SIDES)
+                for first, last in path.bad
+                if last > first
+            ]
+            for red in reds:
+                self.renderer.AddActor(red)
+            self._bad_actors[route_id] = reds
             full = self._route_actors.get(route_id)
             if full is not None:
                 full.SetVisibility(0)

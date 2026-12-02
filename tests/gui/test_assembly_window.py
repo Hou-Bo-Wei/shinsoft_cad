@@ -131,7 +131,7 @@ def test_mates_through_the_property_manager(window, monkeypatch, parts, qapp):
     panel = window.mate_panel
     assert window.left_stack.currentWidget() is panel
     assert panel.selected_type == "concentric" and panel.type_buttons["concentric"].isChecked()
-    assert panel.type_buttons["concentric"].isEnabled() and not panel.type_buttons["tangent"].isEnabled()
+    assert panel.type_buttons["concentric"].isEnabled() and panel.type_buttons["tangent"].isEnabled()  # Wave Q: cylinder-cylinder tangent
     assert panel.picks.count() == 2
     assert "剩餘自由度 2" in panel.message.text()
     before = window.controller.document.to_dict()

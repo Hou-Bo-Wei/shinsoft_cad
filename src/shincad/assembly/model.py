@@ -176,6 +176,9 @@ class Mate:
     suppressed: bool = False
     #: lock only: pose of the second component in the frame of the first (captured when made).
     relative: list[list[float]] | None = None
+    #: angle only: the axis the angle is signed about, in the frame of the first reference's component
+    #: (world when it has none). ``None`` = unsigned angle (files from before the signed angle mate).
+    ref_dir: list[float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -190,6 +193,8 @@ class Mate:
         }
         if self.relative is not None:
             data["relative"] = copy.deepcopy(self.relative)
+        if self.ref_dir is not None:
+            data["ref_dir"] = list(self.ref_dir)
         return data
 
     @classmethod
@@ -207,6 +212,13 @@ class Mate:
         relative = d.get("relative")
         if relative is not None:
             P.from_list(relative)
+        ref_dir = d.get("ref_dir")
+        if ref_dir is not None:
+            if not isinstance(ref_dir, list) or len(ref_dir) != 3 or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in ref_dir
+            ):
+                raise ValueError("結合的 ref_dir 必須是三個數字")
+            ref_dir = [float(v) for v in ref_dir]
         return cls(
             id=d["id"],
             type=d["type"],
@@ -217,6 +229,7 @@ class Mate:
             flip=bool(d.get("flip", False)),
             suppressed=bool(d.get("suppressed", False)),
             relative=copy.deepcopy(relative),
+            ref_dir=ref_dir,
         )
 
     def components(self) -> set[str]:

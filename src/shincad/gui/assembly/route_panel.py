@@ -97,7 +97,7 @@ class RoutePanel(QWidget):
         form.addRow("線束直徑", self.diameter_spin)
         self.avoid_check = QCheckBox("避開零組件")
         self.avoid_check.setChecked(True)
-        self.avoid_check.setToolTip("正交佈線自動繞開其他零組件（不含起點、終點與經過的接頭、線夾）；繞不過去時改用直接的正交路徑並提示")
+        self.avoid_check.setToolTip("佈線自動繞開其他零組件（不含起點、終點與經過的接頭、線夾；正交、折線、曲線都有效）；繞不過去時改用不避障的路徑並提示")
         form.addRow("自動佈線", self.avoid_check)
         self.clearance_spin = QDoubleSpinBox()
         self.clearance_spin.setRange(0.0, 200.0)
@@ -185,9 +185,8 @@ class RoutePanel(QWidget):
         return True
 
     def _mode_changed(self) -> None:
-        orthogonal = self.mode_combo.currentData() == "orthogonal"
-        self.avoid_check.setEnabled(orthogonal)
-        self.clearance_spin.setEnabled(orthogonal and self.avoid_check.isChecked())
+        self.avoid_check.setEnabled(True)
+        self.clearance_spin.setEnabled(self.avoid_check.isChecked())
 
     def _fill_point_combo(self) -> None:
         """All connector CPoints and clip RPoints of the assembly, as 「零組件名稱 – 連接點名稱」."""

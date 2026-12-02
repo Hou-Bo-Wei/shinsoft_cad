@@ -311,7 +311,7 @@ def solve_routing(
         rr.radius = max(route.bend_radius, rr.required_bend)
         anchors = [rn.anchor for rn in rr.nodes]
         avoid = None
-        if route.avoid and route.mode == "orthogonal":
+        if route.avoid:
             owners = {n.component for n in route.nodes if n.component}
             others = [o for o in obstacles() if o.component not in owners]
             if others:

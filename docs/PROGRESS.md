@@ -160,7 +160,16 @@
 - 基準面／原點結合：`MateRef` 新增 `ref_plane`／`ref_axis`（`feature` 欄位，`name` 只是顯示名稱快取）；`PartLibrary.datums(path)` 讀出零件裡的基準面／基準軸特徵（`PartDatum`）；`entity_from_ref(ref, shape, datums)`。GUI：`gui/assembly/datums.py`（每個零組件的 `DatumItem`、`ComponentDatumDisplay`、Pick 鍵規則：組合件自己的 `datum_plane/key=top`、`origin/key=""`；零組件的 `"<零組件 id>:<名稱或特徵 id>"`）、`picking.py`（`set_datum_items`：只有「正在顯示」的可以點，全部都可高亮；原點像頂點一樣被面擋住時不可點）、`tree.py`（零組件底下的原點／基準面／參考幾何）、`mate_panel.py`、`window.py`（檢視選單、飛出式特徵樹 `FlyoutTree`）。
 - 爆炸視圖：`assembly/model.py` `ExplodeStep`／`ExplodeView`（方向三選一：`axis`、`vector`、`ref`＝MateRef，隨零組件位姿換算）；`assembly/explode.py`（`explode_offsets`、`exploded_poses`，自動間隔依方向上的位置排序）；`assembly/explode_commands.py`。顯示：`AssemblyDisplay.set_explode(offsets, scale)`（`set_poses` 收的是求解後位姿，爆炸在裡面加，所以拖曳、動作研究、結合預覽都自動顯示爆炸；`pose_listeners` 讓零組件基準面跟著動）；拖曳爆炸中的零組件時 `AssemblyPicker.offset_of` 把抓取點換算回求解座標。GUI：`explode_panel.py`（表單與預覽）、`explode_triad.py`（箭頭繪製與點選：螢幕距離 10 px，距離＝滑鼠射線最近的軸上點）、`window.py` 的動畫（`QTimer` 30 ms、24 格、smoothstep；測試環境 `SHINCAD_VIEW_ANIMATION=0` 時直接跳到結果，`explode_animation_enabled` 可改）。`explode_animate` 指令只改狀態（與 `explode_toggle` 相同），動畫在視窗播放。
 - 測試：`tests/assembly/test_angle_mate_stable.py`（24）、`tests/assembly/test_wave_m_engine.py`（14）、`tests/gui/test_wave_m_ui.py`（13，真實 Qt 平台）；探測腳本 `build/probe_wave_m.py`（截圖 `build/waveM_*.png`）。
-- 已知缺口：**工程圖不能「以爆炸狀態顯示」**（`src/shincad/drawing` 由另一個 Wave 負責，沒有碰；引擎已提供 `explode_offsets`，工程圖載入組合件時套用 `exploded_poses` 即可）；爆炸方向沒有在 3D 直接拖到任意方向（只能三軸箭頭或選邊／面／軸）；爆炸步驟的零組件不能是子組合件（沒有子組合件）；爆炸直線是零組件包圍盒中心的直線，不是 SolidWorks 的折線；多個零組件的自動間隔只沿單一方向；角度結合沒有正負號（見上）；檢視選單裡組合件的「基準面／原點」與零組件的是分開的開關（零組件預設隱藏）；步驟名稱預設「步驟N」，沒有「爆炸視圖」改名。
+- 已知缺口：**工程圖不能「以爆炸狀態顯示」**（`src/shincad/drawing` 由另一個 Wave 負責，沒有碰；引擎已提供 `explode_offsets`，工程圖載入組合件時套用 `exploded_poses` 即可）；爆炸方向沒有在 3D 直接拖到任意方向（只能三軸箭頭或選邊／面／軸）；爆炸步驟的零組件不能是子組合件（沒有子組合件）；爆炸直線是零組件包圍盒中心的直線，不是 SolidWorks 的折線；多個零組件的自動間隔只沿單一方向；（角度結合的正負號已於 Wave Q 完成）檢視選單裡組合件的「基準面／原點」與零組件的是分開的開關（零組件預設隱藏）；步驟名稱預設「步驟N」，沒有「爆炸視圖」改名。
+
+### Wave Q 實作備忘（組合件結合與佈線補強）
+- **有正負號的角度結合**：`Mate.ref_dir`（新欄位，存在第一個參考的零組件座標；沒有零組件時為世界座標，只在有值時寫進檔案）是角度的參考旋轉軸；`Constraint.ref_dir` 有值時殘差是 `wrap(atan2(軸·(d1×u), d1·u) − 目標)`，+30° 與 −30° 是不同姿態，動作研究可從 −90° 連續掃到 +90°（0°／±180° 仍用平行／反向平行的向量方程式）。`flip`＝SolidWorks 的「反向尺寸」（目標取負；平面—直線也是）。新結合建立時（`settle_mate` → `reference_axis_for`）取目前兩方向的外積當參考軸，所以「目前角度為正」，最近解就是原本那側；平行時取固定的垂直方向。舊檔沒有 `ref_dir` ＝ 舊的無號行為（最近的鏡射解）；`mate_edit` 對舊角度結合設負值或 flip 時才轉成有號。`measure_angle` 有 `ref_dir` 時回傳有號角度。結合面板：角度的「反向尺寸」勾選、值範圍 −180～180。
+- **相切**：平面–圓柱面（原有）、平面–球面、圓柱面–圓柱面（平行軸，外切；勾「內切」＝`flip`，中心距 |r1−r2|）、圓柱面–球面、球面–球面。球面實體是帶半徑的 `point`。平面—圓柱／球面的對齊（在平面法線哪一側）改由目前位置判斷（`auto_alignment`），不再看軸向與法線的點積。不支援的組合（平面–平面、無半徑的直線邊或頂點）回中文錯誤並列出可用組合（`solver.tangent_error`、`TANGENT_HELP`）。面板的建議類型：平面＋球面、圓柱＋球面、球面＋球面也會建議相切。
+- **佈線障礙物取真實形狀**：`assembly/routing_voxels.py`（無 Qt）——零件曲面三角化一次（依 shape 快取，零件座標），密集取樣，依姿態轉到世界座標、沿法線往材料側推一點點放進格子；格線＝頂點座標（≤14 條，稜柱形零件如平板、L、U 形精確分解）或均勻格（旋轉、曲面零件，16→2 格依序嘗試）；挑總體積最小且 ≤24 個方盒的結果。外面到不了的格子算實心，但靠近「外側取樣點」的封閉空腔保持空（可穿進密閉空殼內部）。`Obstacle.parts` 是這些方盒（`boxes()` 展開），`component_obstacles(assembly, shape_of, poses=None, fine=True)`；`fine=False` ＝每個零組件一個盒（舊行為）。避障（`AvoidSpec.leg_boxes`）逐方盒判斷；細格搜尋格線超過 `FINE_MAX_GRID`（40 萬）時退回整體盒子（`GridTooLarge`）。20 個零組件（含 U／L 形）求解 < 1 s（測試）。
+- **折線／曲線避障**：`_with_corners` 對 polyline／spline 在「直線會撞到零組件」的那一段插入 A* 航點（其他段不動）；曲線另外取樣檢查（距離 ≥ 線束半徑＋½ 間隙），先試原曲線，不行才用繞行航點並剃掉不必要的航點，仍碰到就加大間隙重試，最後退回不避障曲線並警告。避障預設仍是 `avoid=true`，所以舊的折線／曲線佈線若穿過零組件，現在會被繞開（可關）；佈線表單的「避開零組件」對三種方式都可用。
+- **拖曳預覽**：`preview_paths`（`preview_routes` 是它的簡化版）回傳 `PreviewPath(points, bad)`；`poses` 裡移動過的零組件，其障礙物跟著移（平移＝直接位移方盒；旋轉最多 3 個重建，其餘轉角點重新取盒），所以「不屬於這條佈線但被拖到它旁邊」的零組件也會讓佈線即時繞開（沒有變化的不重畫）。`bad`＝彎折半徑小於電線最小彎折半徑（`rr.required_bend`）的區段（與完整求解同一個空間規則；曲線取樣曲率半徑），`RoutingDisplay` 把它畫成較粗的紅管（`preview_violations`、`_bad_actors`）。
+- 測試：`tests/assembly/test_wave_q_mates.py`（24）、`tests/assembly/test_wave_q_routing.py`（15）、`tests/gui/test_wave_q_ui.py`（4，真實 Qt 平台）；更新 `test_assembly_window.py`（圓柱–圓柱相切現在可用）、`test_wave_p_ui.py`（折線也可避障）；探測腳本 `build/probe_wave_q.py`（截圖 `build/waveQ_*.png`：±30° 角度、圓柱相切、穿過 U 形槽的佈線、繞過高塊的曲線、紅色彎折違規預覽）。
+- 已知缺口／沒驗證：球面相切只有引擎層測試（沒有用真實球形零件走過指令）；錐面也被當圓柱（半徑取面的 `radius`，不對）；角度結合的參考軸是建立當下自動取得，沒有 UI 可直接指定／顯示；障礙物格子是保守的（旋轉零件、曲面零件會多佔一點，窄於格子的縫穿不過去）；取樣面積很大的零件（數千個三角形）第一次建立障礙物較慢（之後依姿態快取）；預覽的紅段只是「彎折空間不足」，沒有檢查避障後的圓角靠近零件；曲線避障的繞行航點是正交 A* 角點，曲線可能比最短路徑繞更遠；密閉空殼內部可穿進去，但殼上的小孔（小於格子）不會被當成入口。
 
 ### Wave O 實作備忘（雲形線、橢圓、連動轉換圖元）
 - **雲形線 `Spline(points, closed, tangents, construction)`**：曲線只由通過點（與可選的切線控制點）決定，求解器完全不碰曲線本身——只求解那些點。曲線是通過各點的三次 Bézier 鏈（`sketch/spline.py`：弦長參數、C2 自然樣條的三對角求解，封閉用週期解；有控制點的位置把切線釘成「控制點 − 通過點」，力度取相鄰弦長平均）。相切（`tangent` 加 spline 的組合）作用在雲形線端點與另一圖元端點重合處，用隱藏的「通過點→控制點」線平行直線／垂直圓弧半徑／平行另一條雲形線的控制點線；缺控制點會自動建立（`add_constraint` 失敗時還原）。端點未重合時中文訊息要求先加重合。
@@ -179,7 +188,7 @@
 - 爆炸視圖：佈線跟著**未爆炸**的解，所以爆炸中整個佈線繪圖（管、標記）隱藏（`RoutingDisplay.set_hidden`），收合後恢復；沒有做「佈線隨爆炸位移」。
 - 表單：`route_panel.py` 新增「避開零組件」核取方塊、「間隙」、「從清單選點」下拉（`零組件名稱 – 連接點名稱（連接點／佈線點）`）＋「加入」（`add_selected_point`）。
 - 測試：`tests/assembly/test_routing_avoid.py`（16）、`tests/gui/test_wave_p_ui.py`（9，真實 Qt 平台）；探測腳本 `build/probe_wave_p.py`（截圖 `build/waveP_*.png`）。
-- 已知缺口：障礙物只用零組件整體包圍盒（L 形或中空零件會被當成實心方塊，旋轉非 90° 倍數的零件包圍盒偏大）；只對正交模式避障（折線／曲線不會）；避障只保證路徑段，電線穿過線夾與線夾所在零組件之間不另外檢查；拖曳預覽用的障礙盒是拖曳開始前的位置（被拖的零組件對「其他」佈線不會即時變成新障礙）；預覽沒有圓角與彎折半徑檢查，錯誤要放開才看到；佈線搜尋沒有考慮「線束沿著零件表面走」的偏好；預覽用 30 Hz 節流，零組件很多時障礙搜尋可能略超過 33 ms。
+- 已知缺口：（障礙物真實形狀、折線／曲線避障、拖曳預覽用其他零組件的拖曳姿態與彎折違規紅段已於 Wave Q 完成）；避障只保證路徑段，電線穿過線夾與線夾所在零組件之間不另外檢查；拖曳預覽用的障礙盒是拖曳開始前的位置（被拖的零組件對「其他」佈線不會即時變成新障礙）；預覽沒有圓角與彎折半徑檢查，錯誤要放開才看到；佈線搜尋沒有考慮「線束沿著零件表面走」的偏好；預覽用 30 Hz 節流，零組件很多時障礙搜尋可能略超過 33 ms。
 
 ### Wave L 實作備忘（電氣佈線、組合件 AI 面板、圓弧條件）
 - 資料：佈線存在 `Document.assembly_data` 的 `routes`／`wires`／`extra_pct`（只在非空時寫出，舊檔相容）；型別化檢視 `assembly/routing_model.py`（`Route`、`RouteNode`、`WireAssignment`、`WireEnd`、`Routing`）。零件節點存「零組件 id＋零件裡連接點／佈線點的特徵 id」，所以隨零組件位姿移動；經過點存世界座標。求解結果放 `Document.runtime["routing"]`（`routing_solve.solve_routing`，掛在結合求解之後的 rebuild hook）。
@@ -200,7 +209,7 @@
 - 動作：`assembly/motion.py` 的 `MotionStudy`（馬達或結合驅動、暖啟動、大步長自動細分）；干涉：`assembly/interference.py`。
 - GUI（`gui/assembly/`）：`window.py`（`AssemblyWindow`）、`controller.py`、`tree.py`、`mate_panel.py`、`motion_panel.py`、`picker.py`（滑鼠）、`picking.py`（合併全部零組件的選取場景）、`display.py`（每個零組件一組 actor，用 `SetUserMatrix` 移動，拖曳時不重新三角化）。`gui/camera.py` 新增左鍵拖曳掛鉤（`on_left_drag_begin/on_left_drag/on_left_drag_end`）。`gui/windows.py` 管理所有視窗；`gui/new_document_dialog.py` 是 零件／組合件 對話框。`tests/gui/conftest.py` 加了自動套用的 fixture，把 `windows.ask_new_kind` 換成回傳「零件」，否則觸發「新建」的舊測試會卡在對話框。
 - 測試：`tests/assembly/`（求解器 17、指令與檔案 18）、`tests/gui/test_assembly_window.py`（18）。
-- 已知缺口：相切只支援平面－圓柱；「開啟零件」開新的零件視窗。（組合件 AI 面板已於 Wave L 完成；角度結合 0°／180° 奇異、GUI 點選基準面／原點、爆炸視圖已於 Wave M 完成。）
+- 已知缺口：（相切已於 Wave Q 擴充）；「開啟零件」開新的零件視窗。（組合件 AI 面板已於 Wave L 完成；角度結合 0°／180° 奇異、GUI 點選基準面／原點、爆炸視圖已於 Wave M 完成。）
 
 ### Wave H 實作備忘（AI 對話面板）
 - 檔案：`gui/chat_panel.py`（面板、對話流程、工具行文字）、`gui/chat_widgets.py`（自動調高的文字、泡泡、工具行、通知、輸入框）、`gui/chat_markdown.py`（Markdown 簡易轉 Qt 富文字，所有文字都先跳脫）、`gui/chat_runner.py`（工作執行緒與 `GuiExecutor`）、`gui/ai_selection.py`（選取轉文字）。`main_window.py` 只接線：`ChatPanel(controller, selection)`、`can_start`（草圖／表單開著就擋）、設定視窗存檔後 `settings_changed()`、`closeEvent` 先 `chat_panel.shutdown()`、`_refresh_state` 在 `controller.locked` 時停用編輯動作。

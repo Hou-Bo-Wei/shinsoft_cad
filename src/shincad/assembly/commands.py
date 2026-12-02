@@ -343,6 +343,11 @@ def _cmd_mate_edit(document: "Document", params: dict) -> dict:
         mate.flip = bool(params["flip"])
     if "alignment" in params and params["alignment"] != "auto":
         mate.aligned = params["alignment"] == "aligned"
+    if mate.type == "angle" and mate.ref_dir is None and (mate.value < 0 or mate.flip):
+        # a legacy (unsigned) angle mate becomes signed as soon as the user asks for a direction
+        error = settle_mate(assembly, mate, "aligned" if mate.aligned else "anti_aligned")
+        if error is not None:
+            raise CommandError(error)
     if "name" in params:
         name = params["name"].strip()
         if not name:
@@ -616,10 +621,12 @@ def _specs() -> list[CommandSpec]:
         spec(
             "mate_add",
             "在兩個參考之間加入結合並立即求解。type：coincident 重合（面–面、基準面–基準面、點–面、邊–邊…）、"
-            "parallel 平行、perpendicular 垂直、tangent 相切（平面–圓柱面）、concentric 同軸心（圓柱面或圓形邊的軸線）、"
-            "distance 距離（value：mm）、angle 角度（value：度）、lock 鎖定（兩個 kind=component 的參考）。"
+            "parallel 平行、perpendicular 垂直、tangent 相切（平面–圓柱面、平面–球面、圓柱面–圓柱面外切或內切、圓柱面–球面、球面–球面）、"
+            "concentric 同軸心（圓柱面或圓形邊的軸線）、"
+            "distance 距離（value：mm）、angle 角度（value：度，-180～180，有正負號：+30 與 -30 是不同姿態，"
+            "從目前姿態的方向算起為正；可用 flip 反向尺寸）、lock 鎖定（兩個 kind=component 的參考）。"
             "refs：兩個參考（見 schema）。alignment：aligned 同向、anti_aligned 反向、auto（預設，依目前位置判斷）。"
-            "flip：距離方向反轉。若與既有結合衝突會失敗並指出是哪一個結合。回傳 data.mate_id 與剩餘自由度。",
+            "flip：距離方向反轉；角度結合為「反向尺寸」（角度取負號）；圓柱面–圓柱面／圓柱面–球面／球面–球面相切時為內切。若與既有結合衝突會失敗並指出是哪一個結合。回傳 data.mate_id 與剩餘自由度。",
             "新增結合",
             _schema(
                 "type",
@@ -632,8 +639,12 @@ def _specs() -> list[CommandSpec]:
                     "default": "auto",
                     "description": "對齊方式：aligned 同向、anti_aligned 反向、auto 依目前位置",
                 },
-                value={"type": "number", "default": 0, "description": "距離（mm）或角度（度）"},
-                flip={"type": "boolean", "default": False, "description": "反轉距離方向"},
+                value={"type": "number", "default": 0, "description": "距離（mm）或角度（度，-180～180，有正負號）"},
+                flip={
+                    "type": "boolean",
+                    "default": False,
+                    "description": "反轉距離方向；角度結合＝反向尺寸；曲面與曲面相切＝內切",
+                },
                 name={"type": "string", "description": "結合名稱（可省略）"},
             ),
             _cmd_mate_add,
@@ -645,8 +656,8 @@ def _specs() -> list[CommandSpec]:
             _schema(
                 "mate_id",
                 mate_id=_MATE_ID,
-                value={"type": "number", "description": "新的距離（mm）或角度（度）"},
-                flip={"type": "boolean"},
+                value={"type": "number", "description": "新的距離（mm）或角度（度，-180～180，有正負號）"},
+                flip={"type": "boolean", "description": "距離方向反轉／角度反向尺寸／曲面相切改內切"},
                 alignment={"type": "string", "enum": ["aligned", "anti_aligned", "auto"]},
                 name={"type": "string", "minLength": 1},
             ),

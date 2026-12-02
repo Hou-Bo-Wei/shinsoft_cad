@@ -1,7 +1,8 @@
 """Obstacle-avoiding orthogonal path search for routes (自動佈線: 避開零組件).
 
-Obstacles are the world-space bounding boxes of the components of the assembly (the components a route
-starts, ends or passes through are left out). A leg between two waypoints is searched with A* on the
+Obstacles are the components of the assembly as a few world boxes each (``routing_voxels``: an L or U bracket
+is two or three boxes, a hollow part keeps its inside free; the components a route starts, ends or passes
+through are left out). A leg between two waypoints is searched with A* on the
 *escape grid*: its coordinate planes are the endpoints and the faces of every obstacle box inflated by the
 clearance (bundle radius + margin), so the optimum of a rectilinear shortest-path problem lies on it. The cost
 is length plus a penalty per bend; a bend is only allowed after a straight run long enough for the corner
@@ -22,9 +23,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AvoidSpec",
+    "GridTooLarge",
     "Obstacle",
     "component_obstacles",
     "find_corners",
+    "moved_obstacle",
     "polyline_hits",
 ]
 
@@ -33,6 +36,8 @@ _EPS = 1e-6
 MAX_POPS = 60_000
 #: Largest escape grid (nodes) that is built.
 MAX_GRID = 2_500_000
+#: Largest grid for the search around the detailed (multi-box) obstacles; bigger ones use whole-part boxes.
+FINE_MAX_GRID = 400_000
 #: The fillet of a 90 degree corner cuts the corner by ``(sqrt(2) - 1) * R`` toward the obstacle at most.
 ARC_CUT = math.sqrt(2.0) - 1.0
 
@@ -42,38 +47,58 @@ _DIRS = np.array(
 _OPPOSITE = (1, 0, 3, 2, 5, 4)
 
 
+class GridTooLarge(Exception):
+    """The escape grid of a search would be too big (``find_corners(strict=True)``)."""
+
+
 @dataclass(frozen=True)
 class Obstacle:
-    """A component as an axis-aligned world box."""
+    """A component as an axis-aligned world box (``lo``/``hi``) and the finer boxes that fill it (``parts``)."""
 
     component: str
     name: str
     lo: np.ndarray = field(compare=False)
     hi: np.ndarray = field(compare=False)
+    #: (lo, hi) boxes that together cover the solid; empty = the whole box is solid
+    parts: tuple = field(default=(), compare=False)
+
+    def boxes(self) -> list["Obstacle"]:
+        """The solid as obstacles of their own (same component and name)."""
+        if len(self.parts) <= 1:
+            return [self]
+        return [Obstacle(self.component, self.name, lo, hi) for lo, hi in self.parts]
 
 
 # ---------------------------------------------------------------------------
 # obstacles from the assembly
 
-_LOCAL_BOX: dict[int, tuple[object, np.ndarray, np.ndarray]] = {}
+def _obstacle_of(component_id: str, name: str, boxes: list[tuple[np.ndarray, np.ndarray]]) -> Obstacle:
+    lo = np.min([b[0] for b in boxes], axis=0)
+    hi = np.max([b[1] for b in boxes], axis=0)
+    return Obstacle(component_id, name, lo, hi, tuple((b[0], b[1]) for b in boxes) if len(boxes) > 1 else ())
 
 
-def _local_box(shape: object) -> tuple[np.ndarray, np.ndarray]:
-    cached = _LOCAL_BOX.get(id(shape))
-    if cached is not None and cached[0] is shape:
-        return cached[1], cached[2]
-    box = shape.BoundingBox()  # type: ignore[attr-defined]
-    lo = np.array([box.xmin, box.ymin, box.zmin], dtype=float)
-    hi = np.array([box.xmax, box.ymax, box.zmax], dtype=float)
-    if len(_LOCAL_BOX) > 256:
-        _LOCAL_BOX.pop(next(iter(_LOCAL_BOX)))
-    _LOCAL_BOX[id(shape)] = (shape, lo, hi)
-    return lo, hi
-
-
-def component_obstacles(assembly: "Assembly", shape_of=None) -> list[Obstacle]:  # type: ignore[no-untyped-def]
-    """World bounding boxes of every component that has a shape (suppressed ones are not obstacles)."""
+def component_obstacle(component, shape, pose: np.ndarray | None = None, fine: bool = True) -> Obstacle | None:  # type: ignore[no-untyped-def]
+    """The obstacle of one component (``None`` when its shape has no surface); ``pose`` overrides its transform."""
     from shincad.assembly import poses as P
+    from shincad.assembly.routing_voxels import world_boxes
+
+    pose = P.from_list(component.transform) if pose is None else pose
+    boxes = world_boxes(shape, pose)
+    if not boxes:
+        return None
+    if not fine:
+        boxes = [(np.min([b[0] for b in boxes], axis=0), np.max([b[1] for b in boxes], axis=0))]
+    return _obstacle_of(component.id, component.name, boxes)
+
+
+def component_obstacles(
+    assembly: "Assembly", shape_of=None, poses: dict[str, np.ndarray] | None = None, fine: bool = True  # type: ignore[no-untyped-def]
+) -> list[Obstacle]:
+    """Obstacles of every component that has a shape (suppressed ones are not obstacles).
+
+    Each is the solid as a handful of world boxes (cached per shape and pose); ``poses`` (component id -> 4x4)
+    overrides the stored transforms, ``fine=False`` gives one bounding box per component."""
     from shincad.assembly.problem import library_shape
 
     shape_of = shape_of or library_shape
@@ -87,12 +112,50 @@ def component_obstacles(assembly: "Assembly", shape_of=None) -> list[Obstacle]: 
             continue
         if shape is None:
             continue
-        lo, hi = _local_box(shape)
-        pose = P.from_list(component.transform)
-        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
-        world = corners @ pose[:3, :3].T + pose[:3, 3]
-        out.append(Obstacle(component.id, component.name, world.min(axis=0), world.max(axis=0)))
+        pose = (poses or {}).get(component.id)
+        try:
+            obstacle = component_obstacle(component, shape, pose, fine)
+        except Exception:  # noqa: BLE001  (a shape that cannot be meshed: fall back to its bounding box)
+            obstacle = _bbox_obstacle(component, shape, pose)
+        if obstacle is not None:
+            out.append(obstacle)
     return out
+
+
+def _bbox_obstacle(component, shape, pose) -> Obstacle:  # type: ignore[no-untyped-def]
+    from shincad.assembly import poses as P
+
+    box = shape.BoundingBox()
+    lo = np.array([box.xmin, box.ymin, box.zmin], dtype=float)
+    hi = np.array([box.xmax, box.ymax, box.zmax], dtype=float)
+    pose = P.from_list(component.transform) if pose is None else pose
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    world = corners @ pose[:3, :3].T + pose[:3, 3]
+    return Obstacle(component.id, component.name, world.min(axis=0), world.max(axis=0))
+
+
+def moved_obstacle(
+    obstacle: Obstacle, old_pose: np.ndarray, new_pose: np.ndarray, rebuild=None  # type: ignore[no-untyped-def]
+) -> Obstacle:
+    """``obstacle`` (solved at ``old_pose``) as it is at ``new_pose``.
+
+    A pure translation shifts the boxes (exact). A rotation calls ``rebuild()`` (returns the exact obstacle or
+    ``None``) when given, else the boxes are turned and boxed again (coarser, but cheap)."""
+    if float(np.max(np.abs(new_pose[:3, :3] - old_pose[:3, :3]))) < 1e-9:
+        shift = new_pose[:3, 3] - old_pose[:3, 3]
+        parts = tuple((lo + shift, hi + shift) for lo, hi in obstacle.parts)
+        return Obstacle(obstacle.component, obstacle.name, obstacle.lo + shift, obstacle.hi + shift, parts)
+    if rebuild is not None:
+        exact = rebuild()
+        if exact is not None:
+            return exact
+    rel = new_pose @ np.linalg.inv(old_pose)
+    corners = np.array(
+        [[x, y, z] for lo, hi in (obstacle.parts or ((obstacle.lo, obstacle.hi),)) for x in (lo[0], hi[0])
+         for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+    )
+    world = corners @ rel[:3, :3].T + rel[:3, 3]
+    return Obstacle(obstacle.component, obstacle.name, world.min(axis=0), world.max(axis=0))
 
 
 # ---------------------------------------------------------------------------
@@ -169,12 +232,15 @@ def find_corners(
     turn_len: float,
     bend_cost: float,
     pad: float | None,
+    max_grid: int = MAX_GRID,
+    strict: bool = False,
 ) -> list[np.ndarray] | None:
     """Corner points of the cheapest axis-parallel path start -> goal that stays out of the inflated ``boxes``.
 
     ``pad``: how far outside the bounding box of start and goal the search may wander (``None`` = anywhere
     around every obstacle). ``turn_len``: shortest straight run between two corners. Returns ``None`` when
-    there is no path.
+    there is no path (also when the grid would exceed ``max_grid`` nodes, unless ``strict``: then it raises
+    :class:`GridTooLarge`).
     """
     lo_region = np.minimum(start, goal) - (pad if pad is not None else math.inf)
     hi_region = np.maximum(start, goal) + (pad if pad is not None else math.inf)
@@ -199,7 +265,9 @@ def find_corners(
             values += [o.lo[axis] - f, o.hi[axis] + f]
         axes.append(_coordinates(values, lo_region[axis], hi_region[axis]))
     sizes = [len(a) for a in axes]
-    if sizes[0] * sizes[1] * sizes[2] > MAX_GRID:
+    if sizes[0] * sizes[1] * sizes[2] > max_grid:
+        if strict:
+            raise GridTooLarge
         return None
     # occupancy: node-free edges between consecutive grid coordinates that lie inside an inflated box
     blocked = [
@@ -367,6 +435,12 @@ class AvoidSpec:
     warnings: list[str] = field(default_factory=list)
     #: extra inflation (mm) while corners are re-searched because a fillet came too close
     extra: float = 0.0
+    #: legs run as straight lines (polyline / spline routes) instead of an orthogonal fallback
+    straight: bool = False
+
+    def __post_init__(self) -> None:
+        self._parts: list[Obstacle] = [part for o in self.obstacles for part in o.boxes()]
+        self._detailed = len(self._parts) > len(self.obstacles)
 
     @property
     def want(self) -> float:
@@ -377,15 +451,17 @@ class AvoidSpec:
         self.used = False
         self.warnings = []
 
-    def leg_boxes(self, a: np.ndarray, b: np.ndarray, want: float | None = None) -> list[tuple[Obstacle, float]]:
-        """Obstacles with their clearance for the leg a -> b.
+    def leg_boxes(
+        self, a: np.ndarray, b: np.ndarray, want: float | None = None, fine: bool = True
+    ) -> list[tuple[Obstacle, float]]:
+        """Obstacle boxes with their clearance for the leg a -> b (``fine``: the parts of each component).
 
-        An obstacle that the leg's own end points already sit closer to than the clearance only gets as much
+        A box that the leg's own end points already sit closer to than the clearance only gets as much
         clearance as the end points have (the user placed them there); one that contains an end point
         strictly is ignored for this leg."""
         want = self.want if want is None else want
         boxes: list[tuple[Obstacle, float]] = []
-        for obstacle in self.obstacles:
+        for obstacle in (self._parts if fine else self.obstacles):
             if _strictly_inside(a, obstacle.lo, obstacle.hi) or _strictly_inside(b, obstacle.lo, obstacle.hi):
                 continue
             nearest = min(_distance_to_box(a, obstacle.lo, obstacle.hi), _distance_to_box(b, obstacle.lo, obstacle.hi))
@@ -415,16 +491,25 @@ class AvoidSpec:
         if 2.0 * min_radius < runs[0] - 1e-9:
             runs.append(2.0 * min_radius)
         span = float(np.linalg.norm(b - a))
-        for turn_len in runs:
-            for pad in (max(40.0, 0.5 * span) + self.want, None):
-                found = find_corners(a, b, out_dir, in_dir, boxes, turn_len, bend_cost, pad)
-                if found is not None:
-                    self.used = True
-                    return found
+        # the detailed boxes first; a search space too big for them is retried around whole-part boxes
+        pools = [(boxes, FINE_MAX_GRID if self._detailed else MAX_GRID)]
+        if self._detailed:
+            pools.append((self.leg_boxes(a, b, fine=False), MAX_GRID))
+        for pool, max_grid in pools:
+            try:
+                for turn_len in runs:
+                    for pad in (max(40.0, 0.5 * span) + self.want, None):
+                        found = find_corners(a, b, out_dir, in_dir, pool, turn_len, bend_cost, pad, max_grid, True)
+                        if found is not None:
+                            self.used = True
+                            return found
+            except GridTooLarge:
+                continue
+            break
         names = "、".join(f"「{o.name}」" for o in hits)
         text = (
             f"{label}找不到避開{names}的路徑（要保持 {self.want:.1f} mm 的距離），"
-            f"已改用直接的正交路徑，這段路徑會穿過或太靠近{names}"
+            f"已改用直接的{'直線' if self.straight else '正交'}路徑，這段路徑會穿過或太靠近{names}"
         )
         if text not in self.warnings:
             self.warnings.append(text)
@@ -432,8 +517,28 @@ class AvoidSpec:
 
     def arcs_clear(self, points: list[np.ndarray]) -> str | None:
         """Name of an obstacle that a fillet arc point comes closer to than the bundle radius, else None."""
-        for p in points:
-            for obstacle in self.obstacles:
-                if _distance_to_box(p, obstacle.lo, obstacle.hi) < self.radius - 1e-3:
-                    return obstacle.name
+        return self.too_close(points, self.radius - 1e-3)
+
+    def too_close(self, points: list[np.ndarray] | np.ndarray, distance: float) -> str | None:
+        """Name of an obstacle that one of ``points`` is closer to than ``distance`` (to its solid), else None."""
+        pts = np.atleast_2d(np.asarray(points, dtype=float))
+        for obstacle in self._parts:
+            gap = np.linalg.norm(np.maximum(np.maximum(obstacle.lo - pts, pts - obstacle.hi), 0.0), axis=1)
+            if bool(np.any(gap < distance)):
+                return obstacle.name
+        return None
+
+    def curve_clear(self, samples: np.ndarray, distance: float) -> str | None:
+        """Name of an obstacle that the sampled curve comes closer to than ``distance``, else None.
+
+        Like the leg search, an obstacle the curve's two end points already sit closer to than that is only held
+        to the distance the end points have."""
+        for obstacle in self._parts:
+            gap = np.linalg.norm(np.maximum(np.maximum(obstacle.lo - samples, samples - obstacle.hi), 0.0), axis=1)
+            allowed = distance
+            ends = min(float(gap[0]), float(gap[-1]))
+            if ends < distance:
+                allowed = max(ends * 0.999 - 1e-4, 0.0)
+            if bool(np.any(gap < allowed)):
+                return obstacle.name
         return None

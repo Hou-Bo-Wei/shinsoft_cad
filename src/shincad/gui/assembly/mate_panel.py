@@ -44,7 +44,9 @@ def suggest_type(kind_a: str, kind_b: str, radius_a: bool, radius_b: bool) -> st
     kinds = {kind_a, kind_b}
     if kinds == {"line"} and radius_a and radius_b:
         return "concentric"
-    if kinds == {"plane", "line"} and (radius_a or radius_b):
+    if kinds in ({"plane", "line"}, {"plane", "point"}) and (radius_a or radius_b):
+        return "tangent"
+    if kinds in ({"line", "point"}, {"point"}) and radius_a and radius_b:
         return "tangent"
     return "coincident"
 
@@ -202,6 +204,7 @@ class MatePanel(QWidget):
         for t, button in self.type_buttons.items():
             button.setChecked(t == mate.type)
             button.setEnabled(False)
+        self._update_options()  # sets the value range for this mate type first
         self.value_spin.setValue(mate.value)
         self.flip_check.setChecked(mate.flip)
         (self.aligned_radio if mate.aligned else self.anti_radio).setChecked(True)
@@ -353,6 +356,10 @@ class MatePanel(QWidget):
         self._type = mate_type
         for t, button in self.type_buttons.items():
             button.setChecked(t == mate_type)
+        self._busy = True
+        self.flip_check.setChecked(False)
+        self._busy = False
+        self._update_options()
         self._seed_value()
         self._update_options()
         self._preview()
@@ -369,7 +376,12 @@ class MatePanel(QWidget):
         mate_type = self._type
         has_value = mate_type in ("distance", "angle")
         self.value_row.setVisible(has_value)
-        self.flip_check.setVisible(mate_type == "distance")
+        self.flip_check.setVisible(mate_type in ("distance", "angle", "tangent"))
+        self.flip_check.setText(
+            {"angle": "反向尺寸", "tangent": "內切（曲面對曲面）"}.get(mate_type or "", "反轉尺寸方向")
+        )
+        limit = 180.0 if mate_type == "angle" else 100000.0
+        self.value_spin.setRange(-limit, limit)
         self.align_row.setVisible(mate_type not in (None, "lock"))
         if mate_type == "angle":
             self.value_label.setText("角度（度）")
@@ -458,7 +470,7 @@ class MatePanel(QWidget):
         mate = self.controller.assembly.mate(self._edit_id or "")
         if mate.type in ("distance", "angle"):
             params["value"] = self.value_spin.value()
-        if mate.type == "distance":
+        if mate.type in ("distance", "angle", "tangent"):
             params["flip"] = self.flip_check.isChecked()
         if mate.type not in ("lock",):
             params["alignment"] = "aligned" if self.aligned_radio.isChecked() else "anti_aligned"

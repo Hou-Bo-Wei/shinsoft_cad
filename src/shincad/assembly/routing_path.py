@@ -24,10 +24,12 @@ __all__ = [
     "PathError",
     "PathPiece",
     "PathResult",
+    "PreviewPath",
     "layout_route",
     "orthogonal_corners",
     "path_samples",
     "path_to_wire",
+    "preview_path",
     "preview_polyline",
     "route_solid",
 ]
@@ -191,7 +193,9 @@ def _waypoints(anchors: list[Anchor], radius: float, spline: bool = False) -> li
 def _with_corners(
     ways: list[_Way], mode: str, avoid: AvoidSpec | None = None, radius: float = 0.0, min_radius: float = 0.0
 ) -> list[_Way]:
-    if mode != "orthogonal":
+    """Insert the corners between waypoints: orthogonal corners, or (polyline / spline with ``avoid``) the
+    detour corners of the legs whose straight line runs into a component."""
+    if mode != "orthogonal" and avoid is None:
         return ways
     out: list[_Way] = []
     for i, way in enumerate(ways):
@@ -199,7 +203,7 @@ def _with_corners(
         if i + 1 >= len(ways) or way.rigid_next:
             continue
         nxt = ways[i + 1]
-        corners = orthogonal_corners(way.pos, nxt.pos, way.out_dir, nxt.in_dir)
+        corners = orthogonal_corners(way.pos, nxt.pos, way.out_dir, nxt.in_dir) if mode == "orthogonal" else []
         if avoid is not None:
             label = f"「{way.label}」到「{nxt.label}」之間" if way.label and nxt.label else ""
             corners = avoid.leg_corners(
@@ -210,14 +214,91 @@ def _with_corners(
     return out
 
 
+@dataclass
+class PreviewPath:
+    """Live-preview centre line of a route: the points and the runs (vertex index ranges) too tight to bend."""
+
+    points: np.ndarray
+    #: (first, last) vertex indices of the stretches whose bend is tighter than the wires allow
+    bad: list[tuple[int, int]] = field(default_factory=list)
+
+
+def preview_path(
+    anchors: list[Anchor], mode: str, radius: float, avoid: AvoidSpec | None = None, min_radius: float = 0.0
+) -> PreviewPath:
+    """The centre line of a route as a cheap polyline (sharp corners, a smooth sample for a spline), with the
+    stretches that violate the minimum bend radius ``min_radius`` marked (the full solve would reject them).
+
+    With ``avoid`` the legs that hit an obstacle are searched around it (no retry, no warnings)."""
+    if avoid is not None:
+        avoid.straight = mode != "orthogonal"
+    ways, _ = _dedupe(_with_corners(_waypoints(anchors, radius, mode == "spline"), mode, avoid, radius, 0.0))
+    if len(ways) < 2:
+        return PreviewPath(np.array([w.pos for w in ways]))
+    if mode == "spline":
+        try:
+            return _spline_preview(ways, min_radius)
+        except PathError:
+            pass
+    return PreviewPath(np.array([w.pos for w in ways]), _tight_corners(ways, radius, min_radius))
+
+
 def preview_polyline(
     anchors: list[Anchor], mode: str, radius: float, avoid: AvoidSpec | None = None
 ) -> np.ndarray:
-    """The centre line of a route as a plain polyline (sharp corners, no fillet checks): cheap enough to redraw live.
+    """The centre line of a route as a plain polyline (see :func:`preview_path`)."""
+    return preview_path(anchors, mode, radius, avoid).points
 
-    With ``avoid`` the orthogonal legs that hit an obstacle are searched around it (no retry, no warnings)."""
-    ways, _ = _dedupe(_with_corners(_waypoints(anchors, radius, mode == "spline"), mode, avoid, radius, 0.0))
-    return np.array([w.pos for w in ways])
+
+def _tight_corners(ways: list[_Way], radius: float, min_radius: float) -> list[tuple[int, int]]:
+    """Vertex runs around the corners that cannot get a fillet of ``min_radius`` (same rule as the full layout)."""
+    n = len(ways)
+    pos = [w.pos for w in ways]
+    seg_len = [float(np.linalg.norm(pos[i + 1] - pos[i])) for i in range(n - 1)]
+    dirs = [(pos[i + 1] - pos[i]) / seg_len[i] for i in range(n - 1)]
+    turn = [0.0] * n
+    for i in range(1, n - 1):
+        turn[i] = math.acos(max(-1.0, min(1.0, float(dirs[i - 1] @ dirs[i]))))
+    filleted = [1e-4 < t for t in turn]
+    bad: list[tuple[int, int]] = []
+    for i in range(1, n - 1):
+        if not filleted[i]:
+            continue
+        if turn[i] > math.pi - 1e-3:
+            bad.append((i - 1, i + 1))
+            continue
+        half = math.tan(turn[i] / 2)
+        before = seg_len[i - 1] * (0.5 if i - 1 >= 1 and filleted[i - 1] else 1.0)
+        after = seg_len[i] * (0.5 if i + 1 <= n - 2 and filleted[i + 1] else 1.0)
+        used = min(radius * half, before, after) / half
+        if used < min_radius - 1e-6:
+            bad.append((i - 1, i + 1))
+    return bad
+
+
+def _spline_preview(ways: list[_Way], min_radius: float) -> PreviewPath:
+    points = [w.pos for w in ways]
+    t0 = ways[0].out_dir if ways[0].out_dir is not None else _unit(points[1] - points[0])
+    t1 = ways[-1].in_dir if ways[-1].in_dir is not None else _unit(points[-1] - points[-2])
+    edge = _spline_edge(points, t0, t1)
+    samples = np.array([_vec(edge.positionAt(t)) for t in np.linspace(0.0, 1.0, 60)])
+    bad: list[tuple[int, int]] = []
+    if min_radius > 0:
+        run: list[int] = []
+        for i in range(1, len(samples) - 1):
+            a, b, c = samples[i - 1], samples[i], samples[i + 1]
+            area2 = float(np.linalg.norm(np.cross(b - a, c - a)))
+            r = math.inf if area2 < 1e-9 else float(
+                np.linalg.norm(b - a) * np.linalg.norm(c - b) * np.linalg.norm(a - c) / (2.0 * area2)
+            )
+            if r < min_radius - 1e-6:
+                run.append(i)
+            elif run:
+                bad.append((run[0] - 1, run[-1] + 1))
+                run = []
+        if run:
+            bad.append((run[0] - 1, run[-1] + 1))
+    return PreviewPath(samples, bad)
 
 
 # ---------------------------------------------------------------------------
@@ -406,8 +487,11 @@ def layout_route(
     if len(anchors) < 2:
         raise PathError("佈線至少需要兩個節點")
     radius = max(radius, min_radius, 0.0)
-    if avoid is None or mode != "orthogonal" or not avoid.obstacles:
+    if avoid is None or not avoid.obstacles:
         return _lay(anchors, mode, radius, min_radius, None)
+    avoid.straight = mode != "orthogonal"
+    if mode == "spline":
+        return _layout_spline_avoiding(anchors, radius, min_radius, avoid)
     result: PathResult | None = None
     # a fillet cuts the corner toward the inside: if it then comes too close, search again with more room
     for extra in (0.0, ARC_CUT * radius):
@@ -429,6 +513,75 @@ def layout_route(
         if close is not None:
             result.warnings.append(f"圓角處離「{close}」很近（小於線束半徑），請拉開距離或調小彎折半徑")
     return result
+
+
+def _is_detour_corner(way: _Way) -> bool:
+    return way.node is None and way.in_dir is None and way.out_dir is None and not way.rigid_next
+
+
+def _layout_spline_avoiding(anchors: list[Anchor], radius: float, min_radius: float, avoid: AvoidSpec) -> PathResult:
+    """Spline through the waypoints; the legs that run into a component are detoured around it first.
+
+    The curve is sampled and checked against the obstacles (a spline swings wide of its waypoints, so it can
+    still touch one). The plain curve is tried first and kept when it already clears everything; else the
+    detour corners of the search are used (then the ones the curve does not need are dropped again), with more
+    clearance when the curve still touches something; failing that the plain curve is kept with a warning."""
+    ok_distance = avoid.radius + 0.5 * avoid.margin
+    waypoints = _waypoints(anchors, radius, True)
+
+    def build(ways: list[_Way], aliases: dict[int, int]) -> tuple[PathResult | None, str | None]:
+        try:
+            result = _spline(ways, min_radius)
+        except PathError:
+            return None, None
+        for dropped, kept in aliases.items():
+            result.node_s[dropped] = result.node_s[kept]
+        samples = result.pieces[0].samples
+        assert samples is not None
+        return result, avoid.curve_clear(samples, ok_distance)
+
+    plain_ways, plain_aliases = _dedupe([_copy_way(w) for w in waypoints])
+    plain, near = build(plain_ways, plain_aliases)
+    if plain is not None and near is None:
+        return plain
+    base = max(avoid.want, 3.0)
+    best_near = near
+    last_error: PathError | None = None
+    for extra in (0.0, base, 2.5 * base):
+        avoid.reset(extra)
+        try:
+            ways, aliases = _dedupe(_with_corners([_copy_way(w) for w in waypoints], "spline", avoid, radius, min_radius))
+        except PathError as exc:
+            last_error = exc
+            continue
+        if not avoid.used:
+            break  # no leg needed a detour: more clearance cannot help
+        result, near = build(ways, aliases)
+        if result is None or near is not None:
+            best_near = near or best_near
+            continue
+        for k in range(len(ways) - 2, 0, -1):  # drop the detour corners this curve does not need
+            if not _is_detour_corner(ways[k]):
+                continue
+            trial = ways[:k] + ways[k + 1 :]
+            shorter, still = build(trial, aliases)
+            if shorter is not None and still is None:
+                ways, result = trial, shorter
+        result.warnings.extend(avoid.warnings)
+        return result
+    if plain is None:
+        plain = _lay(anchors, "spline", radius, min_radius, None)
+    if best_near:
+        plain.warnings.append(
+            f"曲線找不到不碰到「{best_near}」的平滑路徑（要保持線束半徑以上的距離），已改用不避障的曲線；請移動經過點或改用正交佈線"
+        )
+    elif last_error is not None:
+        plain.warnings.append(f"避開零組件後的曲線無法成立（{last_error}），已改用不避障的曲線")
+    return plain
+
+
+def _copy_way(way: _Way) -> _Way:
+    return _Way(way.pos.copy(), way.node, way.out_dir, way.in_dir, way.rigid_next, way.label)
 
 
 # ---------------------------------------------------------------------------

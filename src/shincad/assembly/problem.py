@@ -19,13 +19,24 @@ from shincad.assembly import poses as P
 from shincad.assembly.entities import MateReferenceError, entity_from_ref
 from shincad.assembly.library import library
 from shincad.assembly.model import FEATURE_KINDS, MATE_LABELS, Assembly, Component, Mate
-from shincad.assembly.solver import Body, Constraint, Entity, analyze, diagnose, mate_is_valid, solve
+from shincad.assembly.solver import (
+    TANGENT_HELP,
+    Body,
+    Constraint,
+    Entity,
+    analyze,
+    diagnose,
+    mate_is_valid,
+    solve,
+    tangent_error,
+)
 
 __all__ = [
     "AssemblyStatus",
     "ComponentStatus",
     "Problem",
     "auto_alignment",
+    "reference_axis_for",
     "build_problem",
     "component_shapes",
     "get_status",
@@ -170,11 +181,17 @@ def _constraint_of(
     if a == b:
         raise MateReferenceError("結合的兩個參考不可屬於同一個零組件")
     if not mate_is_valid(mate.type, ea.kind, eb.kind):
+        hint = f"。{TANGENT_HELP}" if mate.type == "tangent" else ""
         raise MateReferenceError(
-            f"「{MATE_LABELS[mate.type]}」結合不適用於這兩種幾何（{_kind_text(ea)}、{_kind_text(eb)}）"
+            f"「{MATE_LABELS[mate.type]}」結合不適用於這兩種幾何（{_kind_text(ea)}、{_kind_text(eb)}）{hint}"
         )
+    if mate.type == "tangent":
+        reason = tangent_error(ea, eb)
+        if reason is not None:
+            raise MateReferenceError(reason)
+    ref_dir = None if mate.ref_dir is None or mate.type != "angle" else np.array(mate.ref_dir, dtype=float)
     return Constraint(
-        mate.id, mate.type, a, b, ea, eb, value=mate.value, flip=mate.flip, aligned=mate.aligned
+        mate.id, mate.type, a, b, ea, eb, value=mate.value, flip=mate.flip, aligned=mate.aligned, ref_dir=ref_dir
     )
 
 
@@ -183,17 +200,54 @@ def _kind_text(entity: Entity) -> str:
         return "平面"
     if entity.kind == "line":
         return "圓柱／圓形邊的軸線" if entity.radius is not None else "直線"
-    return "點"
+    return "球面" if entity.radius is not None else "點"
 
 
 def auto_alignment(constraint: Constraint, poses: list[np.ndarray]) -> bool:
     """Alignment that fits the current positions best: same direction when the directions agree."""
     ea, eb = constraint.ea, constraint.eb
+    if constraint.type == "tangent" and ea is not None and eb is not None and "plane" in (ea.kind, eb.kind):
+        return _tangent_side_is_outside(constraint, poses)
     if ea is None or eb is None or ea.direction is None or eb.direction is None:
         return True
     pose_a = np.eye(4) if constraint.a < 0 else poses[constraint.a]
     pose_b = np.eye(4) if constraint.b < 0 else poses[constraint.b]
     return float((pose_a[:3, :3] @ ea.direction) @ (pose_b[:3, :3] @ eb.direction)) >= 0.0
+
+
+def _tangent_side_is_outside(constraint: Constraint, poses: list[np.ndarray]) -> bool:
+    """Plane-cylinder / plane-sphere tangent: aligned when the curved body sits on the normal side of the plane."""
+    assert constraint.ea is not None and constraint.eb is not None
+    ea, eb = constraint.ea, constraint.eb
+    pa = np.eye(4) if constraint.a < 0 else poses[constraint.a]
+    pb = np.eye(4) if constraint.b < 0 else poses[constraint.b]
+    if ea.kind != "plane":
+        ea, eb, pa, pb = eb, ea, pb, pa
+    assert ea.direction is not None
+    normal = pa[:3, :3] @ ea.direction
+    delta = pb[:3, :3] @ eb.point + pb[:3, 3] - (pa[:3, :3] @ ea.point + pa[:3, 3])
+    return float(normal @ delta) >= 0.0
+
+
+def reference_axis_for(constraint: Constraint, poses: list[np.ndarray]) -> list[float]:
+    """Axis (in the frame of body ``a``) an angle mate is signed about, from the current positions.
+
+    It is the normalised cross product of the two directions, so the current angle reads positive and the
+    mate keeps turning the same way; parallel directions get a fixed perpendicular instead.
+    """
+    ea, eb = constraint.ea, constraint.eb
+    pose_a = np.eye(4) if constraint.a < 0 else poses[constraint.a]
+    pose_b = np.eye(4) if constraint.b < 0 else poses[constraint.b]
+    d1 = pose_a[:3, :3] @ ea.direction if ea is not None and ea.direction is not None else np.array([0.0, 0, 1])
+    d2 = pose_b[:3, :3] @ eb.direction if eb is not None and eb.direction is not None else np.array([1.0, 0, 0])
+    u = d2 if constraint.aligned else -d2
+    axis = np.cross(d1, u)
+    if float(np.linalg.norm(axis)) < 1e-6:
+        helper = np.array([1.0, 0.0, 0.0]) if abs(d1[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        axis = np.cross(d1, helper)
+    axis = axis / float(np.linalg.norm(axis))
+    local = axis if constraint.a < 0 else pose_a[:3, :3].T @ axis
+    return [float(v) for v in local]
 
 
 def settle_mate(assembly: Assembly, mate: Mate, alignment: str = "auto") -> str | None:
@@ -211,6 +265,8 @@ def settle_mate(assembly: Assembly, mate: Mate, alignment: str = "auto") -> str 
     if mate.type == "lock":
         assert constraint.relative is not None
         mate.relative = P.to_list(constraint.relative)
+    if mate.type == "angle" and mate.ref_dir is None:
+        mate.ref_dir = reference_axis_for(constraint, [b.pose for b in problem.bodies])
     return None
 
 
