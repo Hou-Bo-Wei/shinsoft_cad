@@ -12,7 +12,16 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from shincad.gui.pick_scene import MESH_ANGULAR_TOLERANCE, MESH_TOLERANCE, Geometry, PickScene, View, _Lines
+from shincad.gui.assembly.datums import DatumItem
+from shincad.gui.pick_scene import (
+    MESH_ANGULAR_TOLERANCE,
+    MESH_TOLERANCE,
+    ORIGIN_TOL_PX,
+    Geometry,
+    PickScene,
+    View,
+    _Lines,
+)
 from shincad.gui.selection import Pick
 from shincad.kernel.mesh import discretize_edges, tessellate_faces
 
@@ -64,6 +73,11 @@ class AssemblyPickScene(PickScene):
         self._vertex_owner: list[tuple[str, int]] = []
         self._global: dict[tuple[str, str, int], int] = {}
         self._component_faces: dict[str, list[int]] = {}
+        # reference geometry (assembly and components): everything can be highlighted, only what is shown can be clicked
+        self._d_planes: dict[Pick, np.ndarray] = {}
+        self._d_axes: dict[Pick, np.ndarray] = {}
+        self._d_origins: dict[Pick, np.ndarray] = {}
+        self._shown_origins: list[Pick] = []
 
     def set_components(self, items: list[tuple[str, LocalMesh, np.ndarray]]) -> None:
         """Load ``(component id, mesh, 4x4 pose)`` for every visible component."""
@@ -102,6 +116,36 @@ class AssemblyPickScene(PickScene):
         self._edge_lines = _Lines.build(edge_items)
         self._vertices = np.array(vertices, dtype=float).reshape(-1, 3)
 
+    def set_datum_items(self, items: list[DatumItem], shown: set[Pick]) -> None:
+        """Load reference geometry in world coordinates; items in ``shown`` can be picked in the view."""
+        self._d_planes = {i.pick: i.corners for i in items if i.shape == "plane" and i.corners is not None}
+        self._d_axes = {i.pick: i.segment for i in items if i.shape == "axis" and i.segment is not None}
+        self._d_origins = {i.pick: i.point for i in items if i.shape == "origin" and i.point is not None}
+        self.set_planes({p: c for p, c in self._d_planes.items() if p in shown})
+        self.set_axes({p: s for p, s in self._d_axes.items() if p in shown})
+        self._shown_origins = [p for p in self._d_origins if p in shown]
+
+    def has_datum(self, pick: Pick) -> bool:
+        return pick in self._d_planes or pick in self._d_axes or pick in self._d_origins
+
+    def pick(self, view: View, x: float, y: float) -> Pick | None:
+        found = super().pick(view, x, y)
+        if (found is not None and found.kind != "face") or not self._shown_origins:
+            return found
+        cursor = np.array([x, y], dtype=float)
+        points = np.array([self._d_origins[p] for p in self._shown_origins])
+        xy, depth = view.project(points)
+        dist = np.linalg.norm(xy - cursor, axis=1)
+        dist[depth <= 1e-6] = np.inf
+        origin, direction = view.ray(x, y)
+        face = self._face_hit(view, origin, direction)
+        for i in np.argsort(dist):
+            if dist[i] > ORIGIN_TOL_PX:
+                break
+            if face is None or depth[i] <= face[1] + 4.0 * ORIGIN_TOL_PX * view.pixel_size(face[1]) + 1e-3:
+                return self._shown_origins[int(i)]
+        return found
+
     # -- translating between global numbers and component picks ---------------------------------
 
     def to_component_pick(self, pick: Pick | None) -> Pick | None:
@@ -124,6 +168,18 @@ class AssemblyPickScene(PickScene):
 
     def geometry_of(self, pick: Pick) -> Geometry:
         """Highlight geometry of a component pick (a whole component highlights all its faces)."""
+        if pick.kind in ("datum_plane", "ref_plane"):
+            corners = self._d_planes.get(pick)
+            if corners is None:
+                return Geometry()
+            triangles = np.array([[corners[0], corners[1], corners[2]], [corners[0], corners[2], corners[3]]])
+            return Geometry(triangles=triangles, lines=[np.vstack([corners, corners[:1]])])
+        if pick.kind == "ref_axis":
+            segment = self._d_axes.get(pick)
+            return Geometry(lines=[segment]) if segment is not None else Geometry()
+        if pick.kind == "origin":
+            point = self._d_origins.get(pick)
+            return Geometry(points=point[None, :]) if point is not None else Geometry()
         if pick.kind == "component":
             faces = self._component_faces.get(pick.key, [])
             if not faces:

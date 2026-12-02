@@ -55,6 +55,8 @@
 | 組合件：插入零組件 | 「組合件」分頁「插入零組件」→ 選 `.shcad` → 在 3D 點一下放置（Esc 取消）。第一個零組件自動固定在原點。零件檔在別處被存檔後，視窗回到前景時自動重新載入，也可按「重新計算」 |
 | 組合件：結合 | 先選兩個面／邊／頂點（或按「結合」後再選），屬性管理員列出結合類型：重合、平行、垂直、相切、同軸心、距離（可反向）、角度、鎖定；依選取自動建議類型，可選「同向對齊／反向對齊」，即時預覽結果，✓ 確認、✗ 取消。會衝突的結合不會被加入，訊息指出是哪個結合與哪些先前的結合過度定義。每個零組件在特徵樹前綴顯示剩餘自由度，「評估」可看總自由度 |
 | 組合件：拖曳與旋轉 | 左鍵在零組件的面上按住拖曳＝在結合允許的自由度內移動（銷只能繞軸轉、滑塊只能沿導軌滑）；「旋轉零組件」工具則拖曳繞零組件中心轉。放開是一個復原步驟；沒有結合的零組件可以隨意移動 |
+| 組合件：基準面與原點結合（Wave M） | 結合表單可直接點選零組件的前／上／右基準面、原點、零件裡的基準面／基準軸特徵，以及組合件自己的前／上／右基準面與原點：在特徵樹展開零組件點選（做結合時特徵樹縮成圖形區左上的飛出式樹，樹裡的項目會加進選取），或在 3D 點基準面的邊框（先開「檢視 → 檢視零組件基準面／原點／參考幾何」；組合件自己的由「檢視基準面／原點」控制）。沒顯示的基準面仍可由特徵樹選取並高亮。結合參考新增 `ref_plane`／`ref_axis`（`feature`＝特徵 id 或名稱，`component_geometry` 的 `datums` 列出），AI 與 GUI 用同一套 |
+| 爆炸視圖（Wave M） | 「組合件」分頁／「插入」的「爆炸視圖」：屬性管理員左邊列出爆炸步驟（步驟1、2…，可上移／下移／刪除，點選可編輯），下面是設定：先在 3D（Ctrl 不必，點選即累加）或特徵樹選零組件，方向選 X／Y／Z 軸或「選取的邊／面／基準軸」（取邊的方向、平面法線、圓柱軸線），反向、距離（輸入或在 3D 拖曳零組件上的箭頭三軸，即時預覽）、「自動間隔零組件」（多個零組件沿方向依序各多隔 `間距` mm）；「新增步驟」或「套用變更」；✓ 會先加入尚未新增的步驟，✗ 還原這次表單期間做的所有步驟。步驟只是結合求解之後的顯示位移，不改動結合與零組件位姿，移動被結合的零組件時爆炸保持相對。「爆炸／解除爆炸」切換、「動畫爆炸／動畫解除爆炸」（約 0.7 秒）、「檢視 → 顯示爆炸直線」（原位置到爆炸位置的虛線）。特徵管理員有「爆炸視圖1」及其步驟（右鍵：編輯／爆炸或解除爆炸／動畫／刪除）。步驟存在組合件資料的 `explode`（有步驟才寫出，舊檔相容）。AI 指令 `explode_step_add/edit/delete/reorder`、`explode_toggle`、`explode_animate`、`explode_clear`、`explode_info` |
 | 干涉檢查 | 「評估」分頁「干涉檢查」：兩兩比對零組件共同體積（容差 0.001 mm³），跳出訊息列出干涉的零組件與體積，共同區域在圖形區以紅色標示 |
 | 動作研究 | 「組合件」分頁「動作研究」：加入馬達（選旋轉軸的圓柱面，指定起訖角度與每秒度數）或選角度／距離結合當驅動；底部面板播放／暫停／停止、時間軸可拖、可循環、可勾「碰撞時停止」（用干涉檢查）。曲柄滑塊可轉滿 360° |
 | 組合件 AI 指令 | `component_insert/move/delete/fix/float/suppress/rename`、`mate_add/edit/delete/suppress`、`motor_add/edit/delete`、`assembly_rebuild/info`、`interference_check`、`component_geometry`（都標 `assembly_only`，零件視窗的 AI 工具集看不到，`build_toolset(include_assembly=True)` 才有）。組合件視窗的右側「任務窗格 → AI 助手」已接上（見下一列）；電氣佈線的指令見「電氣佈線指令」列 |
@@ -116,7 +118,7 @@
 | M5-4a | AI 助手設定視窗 | 完成 |
 | M5-4 | 對話面板 | 完成（Wave H；只用假客戶端驗證，未用真 API） |
 | M5-5 | 建模評測 | 腳本已寫、未執行（會花 API 費用） |
-| M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖未做；組合件 AI 面板見 Wave L） |
+| M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖、基準面結合、角度結合改良見 Wave M；組合件 AI 面板見 Wave L） |
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
 | M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；見 Wave J 備忘的限制） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
@@ -143,6 +145,13 @@
 - 測試：`tests/kernel/test_hlr.py`（4）、`tests/drawing/test_drawing_engine.py`（37）、`tests/drawing/test_picking.py`（6）、`tests/gui/test_drawing_window.py`（23，真實 Qt 平台，放副螢幕）；探測腳本 `build/probe_wave_j.py`（截圖 `build/waveJ_*.png`，PDF 轉 PNG `build/waveJ_plate_pdf.png`）。
 - 已知缺口：模型項目只匯入零件草圖尺寸（距離／水平／垂直／直徑／半徑／角度，沒有 `edge_distance`）與拉伸深度，沒有孔／圓角特徵尺寸，組合件尺寸只能手動標；手動尺寸存的是視圖座標，模型改變後不會重新吸附；剖面不支援偏移／轉折／對齊剖面；細部放大圖由父視圖曲線衍生；剖面線只有單一角度；PDF 文字是輪廓；DXF 尺寸拆成基本圖元（沒有 DIMENSION 實體）；攤平佈線表格欄位固定；工程圖視窗沒有 AI 面板；剖面視圖第一下點擊必須落在父視圖框（外加 2 mm）內。
 
+### Wave M 實作備忘（爆炸視圖、基準面結合、角度結合）
+- 角度結合（`assembly/solver.py` `_angle_residual`）：殘差改成幾何角 `atan2(|d1×d2|, d1·d2) − θ`（平面—直線則是線對面的角，`atan2(d1·d2, |d1×d2|)`），梯度到處長度 1，不再像 cos／sin 在 0°／180°（平面—直線是 90°）梯度為 0；目標剛好在錐頂（0°、180°）時改用平行／反向平行的向量方程式，自由度回報也正確（移除 2 個而不是 0 個）。值先化到 [0°, 180°]（`value` 超出範圍時等同其圓錐，和以前的 cos 一樣），參數名稱不變，舊檔照常載入。從錐頂起算的第一步方向由有限差分決定（任意但固定）；沒有「對角度取正負號」的表示，所以從 +30° 掃到 −30° 是鏡射回來而不是轉到另一側。`measure_angle` 供結合表單取初值。
+- 基準面／原點結合：`MateRef` 新增 `ref_plane`／`ref_axis`（`feature` 欄位，`name` 只是顯示名稱快取）；`PartLibrary.datums(path)` 讀出零件裡的基準面／基準軸特徵（`PartDatum`）；`entity_from_ref(ref, shape, datums)`。GUI：`gui/assembly/datums.py`（每個零組件的 `DatumItem`、`ComponentDatumDisplay`、Pick 鍵規則：組合件自己的 `datum_plane/key=top`、`origin/key=""`；零組件的 `"<零組件 id>:<名稱或特徵 id>"`）、`picking.py`（`set_datum_items`：只有「正在顯示」的可以點，全部都可高亮；原點像頂點一樣被面擋住時不可點）、`tree.py`（零組件底下的原點／基準面／參考幾何）、`mate_panel.py`、`window.py`（檢視選單、飛出式特徵樹 `FlyoutTree`）。
+- 爆炸視圖：`assembly/model.py` `ExplodeStep`／`ExplodeView`（方向三選一：`axis`、`vector`、`ref`＝MateRef，隨零組件位姿換算）；`assembly/explode.py`（`explode_offsets`、`exploded_poses`，自動間隔依方向上的位置排序）；`assembly/explode_commands.py`。顯示：`AssemblyDisplay.set_explode(offsets, scale)`（`set_poses` 收的是求解後位姿，爆炸在裡面加，所以拖曳、動作研究、結合預覽都自動顯示爆炸；`pose_listeners` 讓零組件基準面跟著動）；拖曳爆炸中的零組件時 `AssemblyPicker.offset_of` 把抓取點換算回求解座標。GUI：`explode_panel.py`（表單與預覽）、`explode_triad.py`（箭頭繪製與點選：螢幕距離 10 px，距離＝滑鼠射線最近的軸上點）、`window.py` 的動畫（`QTimer` 30 ms、24 格、smoothstep；測試環境 `SHINCAD_VIEW_ANIMATION=0` 時直接跳到結果，`explode_animation_enabled` 可改）。`explode_animate` 指令只改狀態（與 `explode_toggle` 相同），動畫在視窗播放。
+- 測試：`tests/assembly/test_angle_mate_stable.py`（24）、`tests/assembly/test_wave_m_engine.py`（14）、`tests/gui/test_wave_m_ui.py`（13，真實 Qt 平台）；探測腳本 `build/probe_wave_m.py`（截圖 `build/waveM_*.png`）。
+- 已知缺口：**工程圖不能「以爆炸狀態顯示」**（`src/shincad/drawing` 由另一個 Wave 負責，沒有碰；引擎已提供 `explode_offsets`，工程圖載入組合件時套用 `exploded_poses` 即可）；爆炸方向沒有在 3D 直接拖到任意方向（只能三軸箭頭或選邊／面／軸）；爆炸步驟的零組件不能是子組合件（沒有子組合件）；爆炸直線是零組件包圍盒中心的直線，不是 SolidWorks 的折線；多個零組件的自動間隔只沿單一方向；角度結合沒有正負號（見上）；檢視選單裡組合件的「基準面／原點」與零組件的是分開的開關（零組件預設隱藏）；步驟名稱預設「步驟N」，沒有「爆炸視圖」改名。
+
 ### Wave L 實作備忘（電氣佈線、組合件 AI 面板、圓弧條件）
 - 資料：佈線存在 `Document.assembly_data` 的 `routes`／`wires`／`extra_pct`（只在非空時寫出，舊檔相容）；型別化檢視 `assembly/routing_model.py`（`Route`、`RouteNode`、`WireAssignment`、`WireEnd`、`Routing`）。零件節點存「零組件 id＋零件裡連接點／佈線點的特徵 id」，所以隨零組件位姿移動；經過點存世界座標。求解結果放 `Document.runtime["routing"]`（`routing_solve.solve_routing`，掛在結合求解之後的 rebuild hook）。
 - 零件特徵：`core/routing_features.py`（`cpoint`、`rpoint`，`produces_geometry=False`，結果放 `Part.resolved`）；`assembly/library.py` 的 `PartLibrary.routing_points(path)` 讀出（`PartPoint`）。
@@ -162,7 +171,7 @@
 - 動作：`assembly/motion.py` 的 `MotionStudy`（馬達或結合驅動、暖啟動、大步長自動細分）；干涉：`assembly/interference.py`。
 - GUI（`gui/assembly/`）：`window.py`（`AssemblyWindow`）、`controller.py`、`tree.py`、`mate_panel.py`、`motion_panel.py`、`picker.py`（滑鼠）、`picking.py`（合併全部零組件的選取場景）、`display.py`（每個零組件一組 actor，用 `SetUserMatrix` 移動，拖曳時不重新三角化）。`gui/camera.py` 新增左鍵拖曳掛鉤（`on_left_drag_begin/on_left_drag/on_left_drag_end`）。`gui/windows.py` 管理所有視窗；`gui/new_document_dialog.py` 是 零件／組合件 對話框。`tests/gui/conftest.py` 加了自動套用的 fixture，把 `windows.ask_new_kind` 換成回傳「零件」，否則觸發「新建」的舊測試會卡在對話框。
 - 測試：`tests/assembly/`（求解器 17、指令與檔案 18）、`tests/gui/test_assembly_window.py`（18）。
-- 已知缺口：角度結合用餘弦殘差，在 0°／180° 附近奇異；相切只支援平面－圓柱；GUI 點選結合對象只涵蓋零組件的面／邊／頂點（零組件基準面、原點、世界基準面要用指令或 AI）；「開啟零件」開新的零件視窗；沒有爆炸視圖。（組合件 AI 面板已於 Wave L 完成。）
+- 已知缺口：相切只支援平面－圓柱；「開啟零件」開新的零件視窗。（組合件 AI 面板已於 Wave L 完成；角度結合 0°／180° 奇異、GUI 點選基準面／原點、爆炸視圖已於 Wave M 完成。）
 
 ### Wave H 實作備忘（AI 對話面板）
 - 檔案：`gui/chat_panel.py`（面板、對話流程、工具行文字）、`gui/chat_widgets.py`（自動調高的文字、泡泡、工具行、通知、輸入框）、`gui/chat_markdown.py`（Markdown 簡易轉 Qt 富文字，所有文字都先跳脫）、`gui/chat_runner.py`（工作執行緒與 `GuiExecutor`）、`gui/ai_selection.py`（選取轉文字）。`main_window.py` 只接線：`ChatPanel(controller, selection)`、`can_start`（草圖／表單開著就擋）、設定視窗存檔後 `settings_changed()`、`closeEvent` 先 `chat_panel.shutdown()`、`_refresh_state` 在 `controller.locked` 時停用編輯動作。

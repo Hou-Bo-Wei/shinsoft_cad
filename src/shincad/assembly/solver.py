@@ -36,6 +36,7 @@ __all__ = [
     "drag_pose",
     "drag_point",
     "mate_is_valid",
+    "measure_angle",
     "solve",
 ]
 
@@ -201,11 +202,55 @@ def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
             return np.array([_soft_norm(np.cross(d1, delta)) - abs(gap)])
         return np.array([_soft_norm(delta) - abs(gap)])
     if t == "angle":
-        theta = math.radians(c.value)
-        if kinds == ("plane", "line"):
-            return np.array([d1 @ d2 - math.sin(theta)])
-        return np.array([d1 @ (sign * d2) - math.cos(theta)])
+        return _angle_residual(d1, d2, sign, kinds, c.value)
     raise ValueError(f"未知的結合類型 {c.type!r}")
+
+
+def measure_angle(c: Constraint, poses: Sequence[np.ndarray]) -> float:
+    """Angle (degrees) the two entities of ``c`` have now: 0..180 between directions, -90..90 for line-to-plane."""
+    assert c.ea is not None and c.eb is not None
+    ea, eb, pa, pb = c.ea, c.eb, _pose_of(poses, c.a), _pose_of(poses, c.b)
+    if _RANK_ORDER[ea.kind] > _RANK_ORDER[eb.kind]:
+        ea, eb, pa, pb = eb, ea, pb, pa
+    _, d1 = _world(ea, pa)
+    _, d2 = _world(eb, pb)
+    assert d1 is not None and d2 is not None
+    if (ea.kind, eb.kind) == ("plane", "line"):
+        return math.degrees(math.atan2(float(d1 @ d2), float(np.linalg.norm(np.cross(d1, d2)))))
+    u = d2 if c.aligned else -d2
+    return math.degrees(math.atan2(float(np.linalg.norm(np.cross(d1, u))), float(d1 @ u)))
+
+
+#: Target angles closer than this (rad) to the degenerate directions are solved as parallel/perpendicular.
+_APEX_TOL = 1e-12
+
+
+def _angle_residual(
+    d1: np.ndarray, d2: np.ndarray, sign: float, kinds: tuple[str, str], value_deg: float
+) -> np.ndarray:
+    """Angle mate residual that stays well conditioned at 0, 90 and 180 degrees.
+
+    The old ``cos`` residual has a zero gradient where the angle is 0 or 180 (and the ``sin`` one at 90
+    for plane-line), so the solver crawled there and could not leave such a pose. Here the residual is
+    the geodesic angle itself (``atan2(|d1 x d2|, d1 . d2)``), whose gradient has unit length everywhere
+    except at the apex of the cone; a target exactly at the apex is solved as the plain parallel
+    (or antiparallel) vector equation, which also reports the right degrees of freedom.
+    """
+    theta = math.radians(value_deg)
+    s, co = math.sin(theta), math.cos(theta)
+    if kinds == ("plane", "line"):
+        target = math.atan2(s, abs(co))  # line-to-plane angle, [-90, 90] degrees (same set as sin)
+        if abs(target) > math.pi / 2 - _APEX_TOL:
+            return d1 - math.copysign(1.0, target) * d2
+        current = math.atan2(float(d1 @ d2), _soft_norm(np.cross(d1, d2)))
+        return np.array([current - target])
+    u = sign * d2
+    target = math.atan2(abs(s), co)  # between the two directions, [0, 180] degrees (same set as cos)
+    if target < _APEX_TOL:
+        return d1 - u
+    if target > math.pi - _APEX_TOL:
+        return d1 + u
+    return np.array([math.atan2(_soft_norm(np.cross(d1, u)), float(d1 @ u)) - target])
 
 
 # ---------------------------------------------------------------------------

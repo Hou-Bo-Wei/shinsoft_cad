@@ -17,6 +17,7 @@ import numpy as np
 from shincad.assembly import poses as P
 from shincad.assembly.entities import MateReferenceError, describe_ref, make_ref
 from shincad.assembly.interference import DEFAULT_TOLERANCE, check_interference
+from shincad.assembly.explode_commands import register_explode_commands
 from shincad.assembly.library import library
 from shincad.assembly.model import (
     MATE_LABELS,
@@ -53,17 +54,23 @@ _PLACE_GAP = 20.0  # mm between a newly inserted component and the ones already 
 _REF_SCHEMA = {
     "type": "object",
     "description": (
-        "結合的一個參考。kind：face（面）、edge（邊）、vertex（頂點）、plane（零組件的基準面，需 name）、"
-        "origin（零組件原點）、component（整個零組件，用於鎖定）。component：零組件 id；"
+        "結合的一個參考。kind：face（面）、edge（邊）、vertex（頂點）、plane（零組件的前／上／右基準面，需 name）、"
+        "origin（零組件原點）、ref_plane（零件裡自建的基準面特徵）、ref_axis（零件裡的基準軸特徵）、"
+        "component（整個零組件，用於鎖定）。component：零組件 id；"
         "省略表示組合件本身的原點與基準面（kind 只能是 plane 或 origin）。"
-        "face／edge／vertex 以零件目前的編號 index 指定（可用 component_geometry 查詢）。"
+        "face／edge／vertex 以零件目前的編號 index 指定（可用 component_geometry 查詢）；"
+        "ref_plane／ref_axis 以 feature（特徵 id 或名稱，component_geometry 的 datums 列出）指定。"
         "name：top／front／right。"
     ),
     "properties": {
-        "kind": {"type": "string", "enum": ["face", "edge", "vertex", "plane", "origin", "component"]},
+        "kind": {
+            "type": "string",
+            "enum": ["face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis"],
+        },
         "component": {"type": "string", "description": "零組件 id（省略＝組合件本身）"},
         "index": {"type": "integer", "description": "面／邊／頂點在零件上的編號"},
         "name": {"type": "string", "enum": ["top", "front", "right"], "description": "基準面名稱"},
+        "feature": {"type": "string", "description": "基準面／基準軸特徵的 id 或名稱（kind 為 ref_plane／ref_axis 時）"},
     },
     "required": ["kind"],
 }
@@ -136,8 +143,9 @@ def _make_ref(assembly: Assembly, shapes: dict, spec: dict) -> MateRef:
         _component(assembly, component_id)
     elif spec.get("kind") not in ("plane", "origin"):
         raise CommandError("面、邊、頂點與整個零組件的參考需要指定零組件 (component)")
+    datums = library.datums(assembly.component(component_id).part_path) if component_id else ()
     try:
-        return make_ref(_shape_of(assembly, component_id, shapes), component_id, spec)
+        return make_ref(_shape_of(assembly, component_id, shapes), component_id, spec, datums)
     except MateReferenceError as exc:
         raise CommandError(str(exc)) from None
 
@@ -227,6 +235,12 @@ def _cmd_component_delete(document: "Document", params: dict) -> dict:
     assembly.mates = [m for m in assembly.mates if m not in gone_mates]
     assembly.motors = [m for m in assembly.motors if m.component != component.id]
     drop_component(assembly)
+    for step in assembly.explode.steps:
+        step.components = [c for c in step.components if c != component.id]
+    assembly.explode.steps = [
+        st for st in assembly.explode.steps
+        if st.components and not (st.direction.get("ref", {}).get("component") == component.id)
+    ]
     _commit(document, assembly)
     return {"removed_mates": [m.id for m in gone_mates]}
 
@@ -496,7 +510,17 @@ def _cmd_component_geometry(document: "Document", params: dict) -> dict:
              "radius": e.radius}
             for e in list_edges(shape)
         ],
-        "note": "座標是零件自己的座標（尚未套用零組件的位置）",
+        "datums": [
+            {
+                "id": d.id,
+                "name": d.name,
+                "type": "ref_plane" if d.kind == "plane" else "ref_axis",
+                "origin": r(d.origin),
+                "normal_or_direction": r(d.normal) if d.kind == "plane" else r(d.x_dir),
+            }
+            for d in library.datums(component.part_path)
+        ],
+        "note": "座標是零件自己的座標（尚未套用零組件的位置）；datums 是零件裡的基準面／基準軸特徵，可用 kind=ref_plane／ref_axis 當結合參考",
     }
 
 
@@ -707,7 +731,7 @@ def _specs() -> list[CommandSpec]:
         ),
         spec(
             "component_geometry",
-            "列出零組件所用零件的面與邊（含編號、類型、中心、法線、半徑），用來選結合的參考。參數 component_id。",
+            "列出零組件所用零件的面與邊（含編號、類型、中心、法線、半徑）以及自建的基準面／基準軸特徵，用來選結合的參考。參數 component_id。",
             "查詢零組件幾何",
             _schema("component_id", component_id=_COMPONENT_ID),
             _cmd_component_geometry,
@@ -724,3 +748,4 @@ def register_commands(registry: CommandRegistry) -> None:
         except DuplicateCommandError:
             pass
     register_routing_commands(registry)
+    register_explode_commands(registry)

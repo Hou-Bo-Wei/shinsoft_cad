@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 import cadquery
 import numpy as np
+from shincad.assembly.explode import exploded_poses
 from shincad.gui import vtk_api as vtk
 
 from shincad.gui.viewport import ViewportWidget
@@ -22,6 +24,7 @@ PALETTE = (
     (0.70, 0.82, 0.84),
 )
 OVERLAP_COLOR = (0.90, 0.15, 0.15)
+EXPLODE_LINE_COLOR = (0.30, 0.30, 0.35)
 
 
 def to_vtk_matrix(pose: np.ndarray) -> vtk.vtkMatrix4x4:
@@ -44,6 +47,13 @@ class AssemblyDisplay:
         self._poses: dict[str, np.ndarray] = {}
         self._overlaps: list[tuple[vtk.vtkActor, vtk.vtkActor]] = []
         self.placed_shapes: dict[str, cadquery.Shape] = {}
+        #: Exploded view: per-component translation (mm) and how far along it the parts are shown (0..1).
+        self.explode_offsets: dict[str, np.ndarray] = {}
+        self.explode_scale = 0.0
+        self.explode_lines = False
+        self._line_actor: vtk.vtkActor | None = None
+        #: Called with the poses actually drawn (explosion included) after every ``set_poses``.
+        self.pose_listeners: list[Callable[[dict[str, np.ndarray]], None]] = []
 
     # -- content -----------------------------------------------------------------------------
 
@@ -79,20 +89,89 @@ class AssemblyDisplay:
         return self._colors[cid]
 
     def set_poses(self, poses: dict[str, np.ndarray], *, render: bool = True) -> None:
-        """Move the drawn components (no re-tessellation)."""
+        """Move the drawn components (no re-tessellation). ``poses`` are the solved ones; the explosion is added here."""
         self._poses = {cid: np.array(p) for cid, p in poses.items()}
+        shown = self.shown_poses()
         for cid, (_, surface, edges) in self._items.items():
-            pose = self._poses.get(cid)
+            pose = shown.get(cid)
             if pose is None:
                 continue
             matrix = to_vtk_matrix(pose)
             surface.SetUserMatrix(matrix)
             edges.SetUserMatrix(matrix)
+        self._update_explode_lines()
+        for listener in self.pose_listeners:
+            listener(shown)
         if render:
             self.viewport.render()
 
     def poses(self) -> dict[str, np.ndarray]:
+        """The solved poses (what the document stores)."""
         return {cid: p.copy() for cid, p in self._poses.items()}
+
+    def shown_poses(self) -> dict[str, np.ndarray]:
+        """The poses as drawn: the solved ones moved by the explosion."""
+        if not self.explode_offsets or self.explode_scale == 0.0:
+            return {cid: p.copy() for cid, p in self._poses.items()}
+        return exploded_poses(self._poses, self.explode_offsets, self.explode_scale)
+
+    def set_explode(self, offsets: dict[str, np.ndarray], scale: float, *, render: bool = True) -> None:
+        """Show the assembly exploded by ``scale`` (0 = together, 1 = fully) times ``offsets``."""
+        self.explode_offsets = {cid: np.array(v, dtype=float) for cid, v in offsets.items()}
+        self.explode_scale = float(scale)
+        self.set_poses(self._poses, render=render)
+
+    def set_explode_lines(self, visible: bool) -> None:
+        """爆炸直線: dashed lines from where each exploded component really is to where it is drawn."""
+        self.explode_lines = bool(visible)
+        self._update_explode_lines()
+        self.viewport.render()
+
+    def _center_of(self, cid: str) -> np.ndarray:
+        shape = self._items[cid][0]
+        box = shape.BoundingBox()  # type: ignore[attr-defined]
+        return np.array([box.center.x, box.center.y, box.center.z])
+
+    def _update_explode_lines(self) -> None:
+        renderer = self.scene.renderer
+        if self._line_actor is not None:
+            renderer.RemoveActor(self._line_actor)
+            self._line_actor = None
+        if not self.explode_lines or self.explode_scale == 0.0:
+            return
+        points, cells = vtk.vtkPoints(), vtk.vtkCellArray()
+        for cid, offset in self.explode_offsets.items():
+            pose = self._poses.get(cid)
+            if pose is None or cid not in self._items or float(np.linalg.norm(offset)) < 1e-9:
+                continue
+            start = pose[:3, :3] @ self._center_of(cid) + pose[:3, 3]
+            end = start + self.explode_scale * offset
+            # dashes are built by hand: the stipple pattern property is not reliable in VTK 9
+            for i in range(12):
+                a, b = start + (end - start) * (i / 12), start + (end - start) * ((i + 0.55) / 12)
+                first = points.GetNumberOfPoints()
+                points.InsertNextPoint(*[float(c) for c in a])
+                points.InsertNextPoint(*[float(c) for c in b])
+                cells.InsertNextCell(2)
+                cells.InsertCellPoint(first)
+                cells.InsertCellPoint(first + 1)
+        if points.GetNumberOfPoints() == 0:
+            return
+        poly = vtk.vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetLines(cells)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputData(poly)
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        props = actor.GetProperty()
+        props.SetColor(*EXPLODE_LINE_COLOR)
+        props.SetLighting(False)
+        props.SetLineWidth(1.5)
+        actor.SetUseBounds(0)
+        actor.SetPickable(False)
+        renderer.AddActor(actor)
+        self._line_actor = actor
 
     def drawn(self) -> list[str]:
         return list(self._items)

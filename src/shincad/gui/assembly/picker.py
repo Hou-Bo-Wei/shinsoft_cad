@@ -35,6 +35,8 @@ class AssemblyPicker(QObject):
         #: "move" drags the grabbed point, "rotate" turns the component about its centre.
         self.drag_tool = "move"
         self.drag_enabled = True
+        #: A plain click adds to / removes from the selection (a form is collecting components).
+        self.additive = False
         #: ``() -> Assembly`` the drag solves against (set by the window).
         self.assembly_source: Callable[[], Assembly] | None = None
         #: Called with the poses of every component while dragging.
@@ -43,6 +45,8 @@ class AssemblyPicker(QObject):
         self.on_drag_finished: Callable[[str, np.ndarray], None] | None = None
         self.on_drag_error: Callable[[str], None] | None = None
         self.on_clear: list[Callable[[], None]] = []
+        #: ``(component id) -> translation`` of the exploded view: what is drawn is the solved pose plus this.
+        self.offset_of: Callable[[str], np.ndarray] | None = None
         #: ``(x, y_top) -> bool`` consulted first on a click; True means it took the click (placing a part).
         self.click_override: Callable[[float, float], bool] | None = None
         #: Drag of something other than a component (a route's via point): ``begin(x, y_top) -> bool`` is
@@ -54,6 +58,7 @@ class AssemblyPicker(QObject):
         self._hover_target: Pick | None = None
         self._drag: DragSession | None = None
         self._drag_press: tuple[float, float] | None = None
+        self._drag_shift = np.zeros(3)
         self._drag_plane: tuple[np.ndarray, np.ndarray] | None = None
         self._components: set[str] = set()
         renderer = viewport.scene.renderer
@@ -73,8 +78,8 @@ class AssemblyPicker(QObject):
 
     # -- content -----------------------------------------------------------------------------
 
-    def refresh(self, shapes: dict, poses: dict[str, np.ndarray]) -> None:
-        """Rebuild what can be picked from the drawn components."""
+    def refresh(self, shapes: dict, poses: dict[str, np.ndarray], datums: list | None = None, shown: set | None = None) -> None:
+        """Rebuild what can be picked from the drawn components (``poses`` as drawn; ``datums``: reference geometry)."""
         items = []
         for cid, shape in shapes.items():
             if shape is None or cid not in poses:
@@ -84,6 +89,7 @@ class AssemblyPicker(QObject):
             except Exception:  # noqa: BLE001  (picking must never break the display)
                 _logger.exception("could not prepare component %s for picking", cid)
         self.scene.set_components(items)
+        self.scene.set_datum_items(datums or [], shown or set())
         self._components = {cid for cid, _, _ in items}
         self.selection.retain(self._still_valid)
         self._hover_target = None
@@ -93,6 +99,8 @@ class AssemblyPicker(QObject):
     def _still_valid(self, pick: Pick) -> bool:
         if pick.kind == "component":
             return pick.key in self._components
+        if pick.kind in ("datum_plane", "origin", "ref_plane", "ref_axis"):
+            return self.scene.has_datum(pick)
         return self.scene.to_global_pick(pick) is not None
 
     # -- picking -------------------------------------------------------------------------------
@@ -136,7 +144,7 @@ class AssemblyPicker(QObject):
             if not ctrl:
                 self.selection.clear()
                 self._announce_clear()
-        elif ctrl:
+        elif ctrl or self.additive:
             self.selection.toggle(pick)
         else:
             self.selection.set([pick])
@@ -183,8 +191,10 @@ class AssemblyPicker(QObject):
         if hit is None:
             return False
         cid, point = hit
+        shift = self.offset_of(cid) if self.offset_of is not None else np.zeros(3)
+        self._drag_shift = np.array(shift, dtype=float)
         try:
-            self._drag = DragSession(self.assembly_source(), cid, np.array(point))
+            self._drag = DragSession(self.assembly_source(), cid, np.array(point) - self._drag_shift)
         except DragError as exc:
             if self.on_drag_error is not None:
                 self.on_drag_error(str(exc))
@@ -222,7 +232,7 @@ class AssemblyPicker(QObject):
                 if abs(denominator) < 1e-9:
                     return
                 target = ray_origin + ray_dir * float((origin - ray_origin) @ normal / denominator)
-                poses = drag.drag_to(target)
+                poses = drag.drag_to(target - self._drag_shift)
         except Exception:  # noqa: BLE001  (a failed step just leaves the component where it was)
             _logger.exception("drag step failed")
             return

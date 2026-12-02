@@ -18,7 +18,7 @@ import numpy as np
 from shincad.assembly import poses as P
 from shincad.assembly.entities import MateReferenceError, entity_from_ref
 from shincad.assembly.library import library
-from shincad.assembly.model import MATE_LABELS, Assembly, Component, Mate
+from shincad.assembly.model import FEATURE_KINDS, MATE_LABELS, Assembly, Component, Mate
 from shincad.assembly.solver import Body, Constraint, Entity, analyze, diagnose, mate_is_valid, solve
 
 __all__ = [
@@ -130,7 +130,7 @@ def build_problem(assembly: Assembly, shape_of: ShapeOf = library_shape) -> Prob
             errors[mate.id] = "結合參考的零組件已不存在"
             continue
         try:
-            constraint = _constraint_of(mate, index, shapes, bodies)
+            constraint = _constraint_of(mate, index, shapes, bodies, assembly)
         except MateReferenceError as exc:
             errors[mate.id] = str(exc)
             continue
@@ -139,8 +139,16 @@ def build_problem(assembly: Assembly, shape_of: ShapeOf = library_shape) -> Prob
     return Problem(assembly, bodies, index, constraints, errors, shapes, component_errors)
 
 
+def _datums_of(assembly: Assembly, ref: Any) -> tuple:
+    """Reference planes/axes of the part behind ``ref`` (only looked up for ``ref_plane``/``ref_axis``)."""
+    if ref.kind not in FEATURE_KINDS or ref.component is None:
+        return ()
+    return library.datums(assembly.component(ref.component).part_path)
+
+
 def _constraint_of(
-    mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], bodies: list[Body]
+    mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], bodies: list[Body],
+    assembly: Assembly,
 ) -> Constraint | None:
     ref_a, ref_b = mate.refs
     a = index[ref_a.component] if ref_a.component else -1
@@ -156,8 +164,8 @@ def _constraint_of(
         else:
             rel = P.from_list(relative)
         return Constraint(mate.id, "lock", a, b, relative=rel)
-    ea = entity_from_ref(ref_a, shapes.get(ref_a.component) if ref_a.component else None)
-    eb = entity_from_ref(ref_b, shapes.get(ref_b.component) if ref_b.component else None)
+    ea = entity_from_ref(ref_a, shapes.get(ref_a.component) if ref_a.component else None, _datums_of(assembly, ref_a))
+    eb = entity_from_ref(ref_b, shapes.get(ref_b.component) if ref_b.component else None, _datums_of(assembly, ref_b))
     assert ea is not None and eb is not None
     if a == b:
         raise MateReferenceError("結合的兩個參考不可屬於同一個零組件")

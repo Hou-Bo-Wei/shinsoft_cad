@@ -7,10 +7,11 @@ One document per window, as in the part window; 開啟零件 opens the part's ow
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -23,6 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from shincad.assembly import poses as P
+from shincad.assembly.explode import explode_offsets
+from shincad.assembly.explode_commands import ANIMATION_FRAMES
 from shincad.assembly.fileio import FILE_EXTENSION, FileFormatError
 from shincad.assembly.interference import check_interference
 from shincad.assembly.library import library
@@ -33,17 +36,37 @@ from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.assembly import ai_context
 from shincad.gui.assembly.controller import AssemblyController
+from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, component_items, datum_plane_pick, origin_pick
 from shincad.gui.assembly.display import AssemblyDisplay
+from shincad.gui.assembly.explode_panel import ExplodePanel
+from shincad.gui.assembly.explode_triad import ExplodeTriad
 from shincad.gui.assembly.mate_panel import MatePanel
 from shincad.gui.assembly.motion_panel import MotionPanel
 from shincad.gui.assembly.picker import AssemblyPicker
 from shincad.gui.assembly.route_panel import RoutePanel
 from shincad.gui.assembly.routing_display import RoutingDisplay
-from shincad.gui.assembly.tree import KIND_COMPONENT, KIND_MATE, KIND_ROUTE, KIND_WIRE, AssemblyTree
+from shincad.gui.assembly.tree import (
+    DATUM_KINDS,
+    KIND_COMPONENT,
+    KIND_CORIGIN,
+    KIND_CPLANE,
+    KIND_CREF_AXIS,
+    KIND_CREF_PLANE,
+    KIND_EXPLODE,
+    KIND_MATE,
+    KIND_ORIGIN,
+    KIND_PLANE,
+    KIND_ROUTE,
+    KIND_WIRE,
+    KIND_XSTEP,
+    AssemblyTree,
+)
 from shincad.gui.assembly.wire_dialogs import WireDialog, WireLibraryDialog
 from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.command_manager import CommandManager
 from shincad.gui.confirmation_corner import ConfirmationCorner
+from shincad.gui.datum import PLANE_COLORS
+from shincad.gui.flyout_tree import FlyoutTree
 from shincad.gui.pick_scene import View
 from shincad.gui.selection import Pick, SelectionModel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
@@ -52,6 +75,8 @@ from shincad.gui.viewport import ViewportWidget
 _logger = logging.getLogger("shincad.gui")
 
 LEFT_WIDTH = 320
+EXPLODE_FRAME_MS = 30
+_ASSEMBLY_PLANES = ("top", "front", "right")
 PART_FILTER = "ShinCAD 零件 (*.shcad)"
 ASSEMBLY_FILTER = f"ShinCAD 組合件 (*{FILE_EXTENSION})"
 
@@ -88,6 +113,21 @@ class AssemblyWindow(QMainWindow):
 
         self.viewport = ViewportWidget(self)
         self.display = AssemblyDisplay(self.viewport)
+        self.component_datums = ComponentDatumDisplay(self.viewport.scene.renderer)
+        self.display.pose_listeners.append(self.component_datums.set_poses)
+        self.explode_triad = ExplodeTriad(self.viewport)
+        self._datum_cache: dict[str, tuple[object, list[DatumItem]]] = {}
+        #: Offsets the open 爆炸視圖 form wants shown (None: show the stored explosion).
+        self._explode_preview: dict | None = None
+        self._triad_drag: dict | None = None
+        #: While the explode animation runs: how far the parts are shown (0..1); None otherwise.
+        self._anim_scale: float | None = None
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(EXPLODE_FRAME_MS)
+        self._anim_timer.timeout.connect(self._animation_tick)
+        self._anim: dict | None = None
+        #: The explode animation can be switched off (tests do, through the same variable as the view animation).
+        self.explode_animation_enabled = os.environ.get("SHINCAD_VIEW_ANIMATION") != "0"
         self.routing_display = RoutingDisplay(self.viewport)
         self._via_drag: dict | None = None
         self.picker = AssemblyPicker(self.viewport, self.selection)
@@ -97,12 +137,14 @@ class AssemblyWindow(QMainWindow):
         self.picker.on_drag_error = lambda text: self.statusBar().showMessage(text, 6000)
         self.tree = AssemblyTree(self.controller)
         self.mate_panel = MatePanel(self.controller, self.selection)
+        self.explode_panel = ExplodePanel(self.controller, self.selection)
         self.route_panel = RoutePanel(self.controller)
         self.wire_dialog: WireDialog | None = None
         self.motion_panel = MotionPanel(self.controller, self.display)
         self.motion_panel.hide()
         self.command_manager = CommandManager(settings)
         self.confirmation_corner = ConfirmationCorner(self.viewport)
+        self.flyout = FlyoutTree(self.viewport)
         self.chat_panel = ChatPanel(
             self.controller, self.selection, assembly=True,
             context_provider=lambda: ai_context.selection_text(self.controller, self.selection),
@@ -125,6 +167,7 @@ class AssemblyWindow(QMainWindow):
         self.left_stack.addWidget(self.tree)
         self.left_stack.addWidget(self.mate_panel)
         self.left_stack.addWidget(self.route_panel)
+        self.left_stack.addWidget(self.explode_panel)
         self.left_stack.setMinimumWidth(280)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
@@ -180,6 +223,18 @@ class AssemblyWindow(QMainWindow):
         self.wire_list_action = action("匯出電線清單", "save_as", "把電線（含 3D 長度）匯出成 CSV", lambda: self.wire_dialog_for().export_wire_list())
         self.flatten_action = action("匯出攤平佈線", "save_as", "把線束攤平成 2D 並匯出 DXF", lambda: self.wire_dialog_for().export_flatten())
         self.drawing_action = action("從組合件建立工程圖…", "drawing", "以這個組合件建立工程圖（標準三視圖、材料明細表、零件號球）", self.make_drawing)
+        self.explode_action = action("爆炸視圖", "explode", "建立或編輯爆炸步驟：選零組件、拖曳箭頭或輸入距離", self.begin_explode)
+        self.explode_toggle_action = action("爆炸", "explode", "切換成爆炸／解除爆炸狀態（只改變顯示，結合不受影響）", self.toggle_explode)
+        self.explode_animate_action = action("動畫爆炸", "explode", "以動畫過渡到爆炸或收合的狀態", self.animate_explode_toggle)
+        self.view_planes_action = action("檢視基準面", "plane_top", "顯示或隱藏組合件的前／上／右基準面", lambda on: self._set_view("planes", on), checkable=True)
+        self.view_origin_action = action("檢視原點", "origin", "顯示或隱藏組合件的原點", lambda on: self._set_view("origin", on), checkable=True)
+        self.view_axes_action = action("檢視基準軸", "ref_axis", "顯示或隱藏組合件的座標軸", lambda on: self._set_view("axes", on), checkable=True)
+        self.view_comp_planes_action = action("檢視零組件基準面", "plane_front", "顯示或隱藏每個零組件的前／上／右基準面（可點選基準面的邊框做結合）", lambda on: self._set_view("comp_planes", on), checkable=True)
+        self.view_comp_origin_action = action("檢視零組件原點", "origin", "顯示或隱藏每個零組件的原點", lambda on: self._set_view("comp_origin", on), checkable=True)
+        self.view_comp_reference_action = action("檢視零組件參考幾何", "ref_plane", "顯示或隱藏零件裡的基準面與基準軸特徵", lambda on: self._set_view("comp_reference", on), checkable=True)
+        self.explode_lines_action = action("顯示爆炸直線", "distance", "爆炸時畫出零組件從原位置到爆炸位置的虛線", self._toggle_explode_lines, checkable=True)
+        for toggle in (self.view_planes_action, self.view_origin_action, self.view_axes_action):
+            toggle.setChecked(True)
         self.task_pane_action = action("任務窗格", "task_pane", "顯示或收合右側的任務窗格（AI 助手）", self.toggle_task_pane)
 
     def _build_menus(self) -> None:
@@ -196,9 +251,17 @@ class AssemblyWindow(QMainWindow):
             edit_menu.addAction(item)
         view_menu = menus.addMenu("檢視")
         view_menu.addAction(self.fit_action)
+        view_menu.addSeparator()
+        for item in (
+            self.view_planes_action, self.view_origin_action, self.view_axes_action,
+            self.view_comp_planes_action, self.view_comp_origin_action, self.view_comp_reference_action,
+            self.explode_lines_action,
+        ):
+            view_menu.addAction(item)
+        view_menu.addSeparator()
         view_menu.addAction(self.task_pane_action)
         insert_menu = menus.addMenu("插入")
-        for item in (self.insert_action, self.mate_action, self.motor_action):
+        for item in (self.insert_action, self.mate_action, self.explode_action, self.motor_action):
             insert_menu.addAction(item)
         insert_menu.addSeparator()
         self.electrical_menu = insert_menu.addMenu("電氣零件")
@@ -228,6 +291,10 @@ class AssemblyWindow(QMainWindow):
             [
                 self.insert_action,
                 self.mate_action,
+                None,
+                self.explode_action,
+                self.explode_toggle_action,
+                self.explode_animate_action,
                 None,
                 self.move_action,
                 self.rotate_action,
@@ -262,6 +329,11 @@ class AssemblyWindow(QMainWindow):
         self.tree.item_chosen.connect(self._tree_chosen)
         self.tree.open_part_requested.connect(self.open_part)
         self.tree.edit_mate_requested.connect(self.edit_mate)
+        self.tree.edit_explode_requested.connect(lambda step_id: self.begin_explode(step_id or None))
+        self.tree.animate_explode_requested.connect(self.animate_explode)
+        self.explode_panel.finished.connect(self._explode_finished)
+        self.explode_panel.preview_changed.connect(self._explode_preview_changed)
+        self.explode_panel.triad_changed.connect(self._triad_changed)
         self.selection.changed.connect(self._selection_changed)
         self.mate_panel.finished.connect(self._mate_finished)
         self.mate_panel.preview_changed.connect(self._preview)
@@ -270,9 +342,10 @@ class AssemblyWindow(QMainWindow):
         self.tree.edit_route_requested.connect(self.edit_route)
         self.tree.edit_wires_requested.connect(self.edit_wires)
         self.route_panel.finished.connect(self._route_finished)
-        self.picker.handle_begin = self._via_drag_begin
-        self.picker.handle_move = self._via_drag_move
-        self.picker.handle_end = self._via_drag_end
+        self.picker.handle_begin = self._handle_begin
+        self.picker.handle_move = self._handle_move
+        self.picker.handle_end = self._handle_end
+        self.picker.offset_of = self._offset_of
         self.motion_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.motion_panel.running_changed.connect(self._motion_running)
         self.picker.click_override = self._click_override
@@ -288,6 +361,8 @@ class AssemblyWindow(QMainWindow):
             return "請先完成或取消目前的結合，再請 AI 助手操作。"
         if self.route_panel.mode != "idle":
             return "請先完成或取消目前的佈線，再請 AI 助手操作。"
+        if self.explode_panel.mode != "idle":
+            return "請先完成或取消目前的爆炸視圖，再請 AI 助手操作。"
         if self.motion_panel.playing:
             return "請先停止動作研究，再請 AI 助手操作。"
         return None
@@ -327,7 +402,9 @@ class AssemblyWindow(QMainWindow):
         had = bool(self.display.drawn())
         self.display.clear_overlaps()
         self.display.sync(shapes, poses)
-        self.picker.refresh(shapes, poses)
+        self._sync_explode(render=False)
+        self._sync_datums(shapes)
+        self._refresh_picking(shapes)
         self.routing_display.sync(assembly, get_routing_result(self.controller.document))
         if self._fit_next and self.display.drawn():
             self.viewport.scene.reset_camera_iso()
@@ -336,6 +413,201 @@ class AssemblyWindow(QMainWindow):
             self.viewport.scene.reset_camera_iso()
         self.viewport.render()
         self._refresh_state()
+
+    def _refresh_picking(self, shapes: dict | None = None) -> None:
+        """Rebuild what can be clicked from the poses as drawn (explosion included)."""
+        if shapes is None:
+            shapes, _ = component_shapes(self.controller.assembly)
+        items, shown = self._world_datum_items(shapes)
+        self.picker.refresh(shapes, self.display.shown_poses(), items, shown)
+
+    # -- reference geometry ------------------------------------------------------------------------------
+
+    def _sync_datums(self, shapes: dict) -> None:
+        entries: dict[str, tuple[object, list[DatumItem]]] = {}
+        for component in self.controller.assembly.components:
+            shape = shapes.get(component.id)
+            if shape is None:
+                continue
+            datums = library.datums(component.part_path)
+            key = (id(shape), datums)
+            cached = self._datum_cache.get(component.id)
+            if cached is None or cached[0] != key:
+                cached = (key, component_items(component.id, shape, datums))
+                self._datum_cache[component.id] = cached
+            entries[component.id] = cached
+        self.component_datums.sync(entries)
+        self.component_datums.set_poses(self.display.shown_poses())
+
+    def _world_datum_items(self, shapes: dict) -> tuple[list[DatumItem], set[Pick]]:
+        """Every selectable piece of reference geometry in world coordinates, and which of them are drawn now."""
+        datum = self.viewport.scene.datum
+        items: list[DatumItem] = []
+        shown: set[Pick] = set()
+        for name in _ASSEMBLY_PLANES:
+            fill, border = PLANE_COLORS[name]
+            corners = np.array(datum.plane_corners(name), dtype=float)
+            item = DatumItem(datum_plane_pick(None, name), "plane", "planes", corners=corners, fill=fill, border=border)
+            items.append(item)
+            if datum.is_visible("planes") and datum.is_plane_visible(name):
+                shown.add(item.pick)
+        origin = DatumItem(origin_pick(None), "origin", "origin", point=np.zeros(3))
+        items.append(origin)
+        if datum.is_visible("origin"):
+            shown.add(origin.pick)
+        poses = self.display.shown_poses()
+        for cid, (_key, local) in self._datum_cache.items():
+            if cid not in poses or shapes.get(cid) is None:
+                continue
+            for item in local:
+                moved = item.moved(poses[cid])
+                items.append(moved)
+                if self.component_datums.is_visible(item.group):
+                    shown.add(moved.pick)
+        return items, shown
+
+    def _set_view(self, which: str, visible: bool) -> None:
+        if which in ("planes", "origin", "axes"):
+            self.viewport.set_datum_visible(which, visible)
+        else:
+            self.component_datums.set_visible({"comp_planes": "planes", "comp_origin": "origin", "comp_reference": "reference"}[which], visible)
+        self._refresh_picking()
+        self.viewport.render()
+
+    def _toggle_explode_lines(self, visible: bool) -> None:
+        self.display.set_explode_lines(visible)
+
+    # -- exploded view -----------------------------------------------------------------------------------
+
+    def _offset_of(self, component_id: str) -> np.ndarray:
+        offset = self.display.explode_offsets.get(component_id)
+        return np.zeros(3) if offset is None else offset * self.display.explode_scale
+
+    def _sync_explode(self, render: bool = True) -> None:
+        """Make the display follow the stored explosion (or the open form's preview, or the animation)."""
+        assembly = self.controller.assembly
+        if self._explode_preview is not None:
+            offsets, scale = self._explode_preview, 1.0
+        else:
+            offsets = {} if assembly.explode.is_empty() else explode_offsets(assembly)
+            scale = 1.0 if (assembly.explode.active and not assembly.explode.is_empty()) else 0.0
+            if self._anim_scale is not None:
+                scale = self._anim_scale
+        self.display.set_explode(offsets, scale, render=render)
+
+    def begin_explode(self, step_id: str | None = None) -> None:
+        """爆炸視圖: the PropertyManager for 爆炸步驟 (pick components, drag the triad or type the distance)."""
+        if self._busy_forms() or self.controller.locked or not self.controller.assembly.components:
+            return
+        self.stop_animation()
+        self._tree_to_flyout()
+        self.left_stack.setCurrentWidget(self.explode_panel)
+        self.picker.drag_enabled = False
+        self.picker.additive = True
+        self.confirmation_corner.set_open(True)
+        self.selection.clear()
+        self.explode_panel.open(step_id)
+        self._refresh_state()
+
+    def _explode_preview_changed(self, offsets: object) -> None:
+        self._explode_preview = offsets  # type: ignore[assignment]
+        if offsets is None:
+            return
+        self.display.set_explode(offsets, 1.0)  # type: ignore[arg-type]
+        if self._triad_drag is None:
+            self._refresh_picking()
+
+    def _triad_changed(self, info: object) -> None:
+        if info is None:
+            self.explode_triad.hide()
+            return
+        self.explode_triad.show(info["anchor"], info["length"], info["axes"], info["active"])  # type: ignore[index]
+
+    def _explode_finished(self, accepted: bool) -> None:
+        self._explode_preview = None
+        self._triad_drag = None
+        self.explode_triad.hide(render=False)
+        self.picker.additive = False
+        self.picker.drag_enabled = True
+        self._tree_from_flyout()
+        self.confirmation_corner.set_open(False)
+        self.selection.clear()
+        self.refresh()
+
+    def toggle_explode(self) -> None:
+        """爆炸／解除爆炸."""
+        if self.controller.assembly.explode.is_empty():
+            self.statusBar().showMessage("還沒有爆炸步驟，請先建立爆炸視圖", 5000)
+            return
+        self.stop_animation()
+        self.controller.execute("explode_toggle", {})
+
+    def animate_explode_toggle(self) -> None:
+        self.animate_explode(not self.controller.assembly.explode.active)
+
+    def animate_explode(self, exploded: bool) -> bool:
+        """動畫爆炸／動畫解除爆炸: the parts glide to the exploded (True) or collapsed (False) position."""
+        if self.controller.assembly.explode.is_empty():
+            self.statusBar().showMessage("還沒有爆炸步驟，請先建立爆炸視圖", 5000)
+            return False
+        self.stop_animation()
+        start = self.display.explode_scale
+        self._anim_scale = start  # the refresh the command causes must not jump to the end state
+        result = self.controller.execute("explode_animate", {"exploded": exploded})
+        if not result.ok:
+            self._anim_scale = None
+            self.refresh()
+            return False
+        frames = int(result.data.get("frames", ANIMATION_FRAMES))
+        if not self.explode_animation_enabled:
+            self._anim_scale = None
+            self.refresh()
+            return True
+        self._anim = {"start": start, "end": 1.0 if exploded else 0.0, "frame": 0, "frames": max(1, frames)}
+        self._anim_timer.start()
+        return True
+
+    @property
+    def animating(self) -> bool:
+        return self._anim is not None
+
+    def _animation_tick(self) -> None:
+        anim = self._anim
+        if anim is None:
+            self._anim_timer.stop()
+            return
+        anim["frame"] += 1
+        t = min(1.0, anim["frame"] / anim["frames"])
+        eased = t * t * (3.0 - 2.0 * t)
+        self._anim_scale = anim["start"] + (anim["end"] - anim["start"]) * eased
+        self.display.set_explode(self.display.explode_offsets, self._anim_scale)
+        if t >= 1.0:
+            self.stop_animation()
+            self.refresh()
+
+    def stop_animation(self) -> None:
+        """End a running explode animation where it stands (the stored state is already the end state)."""
+        self._anim_timer.stop()
+        self._anim = None
+        if self._anim_scale is not None:
+            self._anim_scale = None
+            self._sync_explode()
+
+    def _busy_forms(self) -> bool:
+        return self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.explode_panel.mode != "idle"
+
+    # -- the tree as a fly-out while a PropertyManager form is open ----------------------------------------
+
+    def _tree_to_flyout(self) -> None:
+        self.left_stack.removeWidget(self.tree)
+        self.flyout.set_title(self.controller.display_name)
+        self.flyout.attach(self.tree)
+
+    def _tree_from_flyout(self) -> None:
+        self.flyout.detach()
+        if self.left_stack.indexOf(self.tree) < 0:
+            self.left_stack.insertWidget(0, self.tree)
+        self.left_stack.setCurrentWidget(self.tree)
 
     def _refresh_state(self) -> None:
         controller = self.controller
@@ -347,8 +619,15 @@ class AssemblyWindow(QMainWindow):
         self.redo_action.setEnabled(controller.session.can_redo and not locked)
         status = controller.status
         count = len(controller.assembly.components)
-        busy = self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or locked
+        busy = self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.explode_panel.mode != "idle" or locked
         self.mate_action.setEnabled(count >= 2 and not busy)
+        stepped = not controller.assembly.explode.is_empty()
+        exploded = stepped and controller.assembly.explode.active
+        self.explode_action.setEnabled(count >= 1 and not busy)
+        self.explode_toggle_action.setEnabled(stepped and not busy)
+        self.explode_toggle_action.setText("解除爆炸" if exploded else "爆炸")
+        self.explode_animate_action.setEnabled(stepped and not busy)
+        self.explode_animate_action.setText("動畫解除爆炸" if exploded else "動畫爆炸")
         self.insert_action.setEnabled(not busy)
         self.electrical_menu.setEnabled(not busy)
         for action in (self.route_action, self.auto_route_action):
@@ -375,9 +654,46 @@ class AssemblyWindow(QMainWindow):
 
     # -- selection ------------------------------------------------------------------------------------
 
-    def _tree_chosen(self, kind: str, value: str) -> None:
+    @staticmethod
+    def _pick_of_tree(kind: str, value: str) -> Pick | None:
         if kind == KIND_COMPONENT:
-            self.selection.set([Pick("component", key=value)])
+            return Pick("component", key=value)
+        if kind == KIND_ORIGIN:
+            return Pick("origin", key="")
+        if kind == KIND_PLANE:
+            return Pick("datum_plane", key=value)
+        if kind == KIND_CORIGIN:
+            return Pick("origin", key=value)
+        if kind == KIND_CPLANE:
+            return Pick("datum_plane", key=value)
+        if kind == KIND_CREF_PLANE:
+            return Pick("ref_plane", key=value)
+        if kind == KIND_CREF_AXIS:
+            return Pick("ref_axis", key=value)
+        return None
+
+    @staticmethod
+    def _tree_key_of(pick: Pick) -> tuple[str, str] | None:
+        if pick.kind == "component":
+            return KIND_COMPONENT, pick.key
+        if pick.kind == "origin":
+            return (KIND_CORIGIN, pick.key) if pick.key else (KIND_ORIGIN, "")
+        if pick.kind == "datum_plane":
+            return (KIND_CPLANE, pick.key) if ":" in pick.key else (KIND_PLANE, pick.key)
+        if pick.kind == "ref_plane":
+            return KIND_CREF_PLANE, pick.key
+        if pick.kind == "ref_axis":
+            return KIND_CREF_AXIS, pick.key
+        return None
+
+    def _tree_chosen(self, kind: str, value: str) -> None:
+        pick = self._pick_of_tree(kind, value)
+        if pick is not None:
+            # while a form collects picks, the tree adds to the selection (like Ctrl＋click in the view)
+            if self.mate_panel.mode == "new" or self.explode_panel.mode == "open":
+                self.selection.toggle(pick)
+            else:
+                self.selection.set([pick])
         highlight = value if kind == KIND_ROUTE else None
         if highlight != self.routing_display.highlight and self.route_panel.mode == "idle":
             self.routing_display.set_highlight(highlight)
@@ -386,7 +702,10 @@ class AssemblyWindow(QMainWindow):
     def _selection_changed(self) -> None:
         picks = self.selection.items()
         topology = [p for p in picks if p.kind in ("face", "edge", "vertex")]
-        if topology:
+        datums = [p for p in picks if p.kind in ("datum_plane", "origin", "ref_plane", "ref_axis")]
+        if datums and (key := self._tree_key_of(datums[-1])) is not None:
+            self.tree.select_item(*key)
+        elif topology:
             self.tree.select_component(topology[-1].key)
         elif not any(p.kind == "component" for p in picks):
             self.tree.select_component(None)
@@ -474,7 +793,7 @@ class AssemblyWindow(QMainWindow):
         return True
 
     def _click_override(self, x: float, y_top: float) -> bool:
-        return self._placing_click(x, y_top) or self._routing_click(x, y_top)
+        return self._explode_click(x, y_top) or self._placing_click(x, y_top) or self._routing_click(x, y_top)
 
     def _placing_click(self, x: float, y_top: float) -> bool:
         if self._placing is None:
@@ -518,8 +837,9 @@ class AssemblyWindow(QMainWindow):
 
     def begin_mate(self) -> None:
         """結合: open the PropertyManager on the current selection."""
-        if self.mate_panel.mode != "idle":
+        if self._busy_forms():
             return
+        self._tree_to_flyout()
         self.left_stack.setCurrentWidget(self.mate_panel)
         self.picker.drag_enabled = False
         self.confirmation_corner.set_open(True)
@@ -529,6 +849,7 @@ class AssemblyWindow(QMainWindow):
     def edit_mate(self, mate_id: str) -> None:
         if self.mate_panel.mode != "idle":
             return
+        self._tree_to_flyout()
         self.left_stack.setCurrentWidget(self.mate_panel)
         self.picker.drag_enabled = False
         self.confirmation_corner.set_open(True)
@@ -536,7 +857,7 @@ class AssemblyWindow(QMainWindow):
         self._refresh_state()
 
     def _mate_finished(self, accepted: bool) -> None:
-        self.left_stack.setCurrentWidget(self.tree)
+        self._tree_from_flyout()
         self.picker.drag_enabled = True
         self.confirmation_corner.set_open(False)
         if accepted:
@@ -547,7 +868,7 @@ class AssemblyWindow(QMainWindow):
 
     def begin_route(self, mode: str = "orthogonal") -> None:
         """開始佈線: pick the connection / routing points in order, then the confirmation corner."""
-        if self.route_panel.mode != "idle" or self.mate_panel.mode != "idle" or self.controller.locked:
+        if self._busy_forms() or self.controller.locked:
             return
         self._open_route_panel()
         self.route_panel.begin_new(mode if isinstance(mode, str) else "orthogonal")
@@ -584,14 +905,60 @@ class AssemblyWindow(QMainWindow):
     def _corner_confirm(self) -> None:
         if self.route_panel.mode != "idle":
             self.route_panel.accept()
+        elif self.explode_panel.mode != "idle":
+            self.explode_panel.accept()
         else:
             self.mate_panel.accept()
 
     def _corner_cancel(self) -> None:
         if self.route_panel.mode != "idle":
             self.route_panel.cancel()
+        elif self.explode_panel.mode != "idle":
+            self.explode_panel.cancel()
         else:
             self.mate_panel.cancel()
+
+    # -- mouse: the explode triad and route via points ----------------------------------------------------
+
+    def _handle_begin(self, x: float, y_top: float) -> bool:
+        if self.explode_panel.mode == "open" and self.explode_triad.visible:
+            axis = self.explode_triad.pick_axis(x, y_top)
+            if axis is not None:
+                t = self.explode_triad.parameter_at(x, y_top, axis)
+                if t is not None:
+                    current = self.explode_panel.distance_spin.value()
+                    same = self.explode_triad.active == axis
+                    self._triad_drag = {"axis": axis, "press": t, "start": current if same else 0.0}
+                    return True
+        return self._via_drag_begin(x, y_top)
+
+    def _handle_move(self, x: float, y_top: float) -> None:
+        drag = self._triad_drag
+        if drag is None:
+            self._via_drag_move(x, y_top)
+            return
+        t = self.explode_triad.parameter_at(x, y_top, drag["axis"])
+        if t is None:
+            return
+        along_arrow = drag["start"] + (t - drag["press"])
+        flipped = drag["axis"] in ("x", "y", "z") and self.explode_panel.reverse_check.isChecked() and self.explode_triad.active == drag["axis"]
+        self.explode_panel.drag_axis(drag["axis"], -along_arrow if flipped else along_arrow)
+
+    def _handle_end(self) -> None:
+        if self._triad_drag is None:
+            self._via_drag_end()
+            return
+        self._triad_drag = None
+        self._refresh_picking()
+
+    def _explode_click(self, x: float, y_top: float) -> bool:
+        """A click on a triad arrow chooses its axis (no drag needed)."""
+        if self.explode_panel.mode != "open" or not self.explode_triad.visible:
+            return False
+        axis = self.explode_triad.pick_axis(x, y_top)
+        if axis in ("x", "y", "z"):
+            self.explode_panel.drag_axis(axis, self.explode_panel.distance_spin.value())
+        return axis is not None
 
     def _routing_click(self, x: float, y_top: float) -> bool:
         """A click while a route is being made picks its points; otherwise it selects the route under the cursor."""
@@ -777,7 +1144,7 @@ class AssemblyWindow(QMainWindow):
 
     def reload_changed_parts(self) -> bool:
         """When a part file changed on disk since it was loaded, reload it and solve again."""
-        if self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.motion_panel.playing:
+        if self._busy_forms() or self.motion_panel.playing:
             return False
         if not any(library.is_stale(c.part_path) for c in self.controller.assembly.components):
             return False
@@ -788,6 +1155,7 @@ class AssemblyWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
         self.motion_panel.stop()
+        self.stop_animation()
         if self.wire_dialog is not None:
             self.wire_dialog.close()
         if not self.confirm_discard():

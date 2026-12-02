@@ -16,6 +16,10 @@ from shincad.assembly.routing_model import Routing
 __all__ = [
     "Assembly",
     "Component",
+    "EXPLODE_AXES",
+    "ExplodeStep",
+    "ExplodeView",
+    "FEATURE_KINDS",
     "MATE_LABELS",
     "MATE_TYPES",
     "Mate",
@@ -41,8 +45,11 @@ MATE_LABELS = {
 }
 #: What a mate reference can point at: topology of a component's part, its datum planes/origin,
 #: the whole component (lock) -- ``component`` None means the assembly's own origin and planes.
-REF_KINDS = ("face", "edge", "vertex", "plane", "origin", "component")
+REF_KINDS = ("face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis")
+#: ``ref_plane`` / ``ref_axis``: the reference geometry features (基準面 / 基準軸) of a component's part.
+FEATURE_KINDS = ("ref_plane", "ref_axis")
 PLANE_NAMES = ("top", "front", "right")
+EXPLODE_AXES = ("x", "y", "z")
 
 
 def _identity() -> list[list[float]]:
@@ -103,12 +110,15 @@ class MateRef:
     ``face``/``edge``/``vertex``: ``selector`` is a persistent reference spec on the component's
     part (see ``kernel.references``). ``plane``: ``name`` is top/front/right. ``origin`` and
     ``component`` need nothing more. ``component`` None = the assembly's own origin / planes.
+    ``ref_plane``/``ref_axis``: ``feature`` is the id of the part's reference geometry feature
+    (``name`` then only caches its display name).
     """
 
     kind: str
     component: str | None = None
     selector: dict[str, Any] | None = None
     name: str = ""
+    feature: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {"kind": self.kind, "component": self.component}
@@ -116,6 +126,8 @@ class MateRef:
             data["selector"] = copy.deepcopy(self.selector)
         if self.name:
             data["name"] = self.name
+        if self.feature:
+            data["feature"] = self.feature
         return data
 
     @classmethod
@@ -138,7 +150,13 @@ class MateRef:
             raise ValueError(f"{kind} 參考需要 selector")
         if kind in ("face", "edge", "vertex", "origin", "component") and component is None and kind != "origin":
             raise ValueError(f"{kind} 參考需要指定零組件")
-        return cls(kind=kind, component=component, selector=copy.deepcopy(selector), name=name)
+        feature = d.get("feature", "") or ""
+        if kind in FEATURE_KINDS:
+            if component is None:
+                raise ValueError(f"{kind} 參考需要指定零組件")
+            if not isinstance(feature, str) or not feature:
+                raise ValueError(f"{kind} 參考需要 feature（零件裡基準面／基準軸特徵的 id）")
+        return cls(kind=kind, component=component, selector=copy.deepcopy(selector), name=name, feature=feature)
 
     def components(self) -> set[str]:
         return {self.component} if self.component else set()
@@ -253,6 +271,103 @@ class Motor:
         )
 
 
+def _check_direction(direction: Any) -> dict[str, Any]:
+    """A step direction: ``{"axis": "x"|"y"|"z"}``, ``{"vector": [x, y, z]}`` or ``{"ref": <MateRef>}``."""
+    if not isinstance(direction, dict):
+        raise ValueError("爆炸方向必須是物件")
+    if "axis" in direction:
+        if direction["axis"] not in EXPLODE_AXES:
+            raise ValueError(f"爆炸方向的軸 {direction['axis']!r} 不正確（可用：x、y、z）")
+        return {"axis": direction["axis"]}
+    if "vector" in direction:
+        vector = direction["vector"]
+        if not isinstance(vector, (list, tuple)) or len(vector) != 3:
+            raise ValueError("爆炸方向 vector 必須是 3 個數字")
+        values = [float(v) for v in vector]
+        if sum(v * v for v in values) < 1e-18:
+            raise ValueError("爆炸方向 vector 不可為零向量")
+        return {"vector": values}
+    if "ref" in direction:
+        return {"ref": MateRef.from_dict(direction["ref"]).to_dict()}
+    raise ValueError("爆炸方向需要 axis、vector 或 ref 其中之一")
+
+
+@dataclass
+class ExplodeStep:
+    """One 爆炸步驟: the components move ``distance`` mm along ``direction`` (display only, after the mates)."""
+
+    id: str
+    name: str
+    components: list[str]
+    direction: dict[str, Any]
+    distance: float = 50.0
+    reverse: bool = False
+    #: Several components: spread them ``spacing`` mm further apart each, in order along the direction.
+    auto_space: bool = False
+    spacing: float = 20.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "components": list(self.components),
+            "direction": copy.deepcopy(self.direction),
+            "distance": self.distance,
+            "reverse": self.reverse,
+            "auto_space": self.auto_space,
+            "spacing": self.spacing,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "ExplodeStep":
+        if not isinstance(d, dict):
+            raise ValueError("爆炸步驟必須是物件")
+        for key in ("id", "name"):
+            if not isinstance(d.get(key), str) or not d[key]:
+                raise ValueError(f"爆炸步驟缺少有效的 {key!r}")
+        components = d.get("components")
+        if not isinstance(components, list) or not components or not all(isinstance(c, str) for c in components):
+            raise ValueError("爆炸步驟需要至少一個零組件")
+        return cls(
+            id=d["id"],
+            name=d["name"],
+            components=list(components),
+            direction=_check_direction(d.get("direction")),
+            distance=float(d.get("distance", 50.0)),
+            reverse=bool(d.get("reverse", False)),
+            auto_space=bool(d.get("auto_space", False)),
+            spacing=float(d.get("spacing", 20.0)),
+        )
+
+
+@dataclass
+class ExplodeView:
+    """The 爆炸視圖: ordered steps and whether the assembly is shown exploded. Empty = not stored."""
+
+    steps: list[ExplodeStep] = field(default_factory=list)
+    active: bool = True
+
+    def is_empty(self) -> bool:
+        return not self.steps
+
+    def step(self, step_id: str) -> ExplodeStep:
+        for s in self.steps:
+            if s.id == step_id:
+                return s
+        raise KeyError(f"找不到爆炸步驟 '{step_id}'")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"steps": [s.to_dict() for s in self.steps], "active": self.active}
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "ExplodeView":
+        if d is None:
+            return cls()
+        if not isinstance(d, dict) or not isinstance(d.get("steps", []), list):
+            raise ValueError("爆炸視圖記錄不正確")
+        return cls(steps=[ExplodeStep.from_dict(s) for s in d.get("steps", [])], active=bool(d.get("active", True)))
+
+
 @dataclass
 class Assembly:
     components: list[Component] = field(default_factory=list)
@@ -260,6 +375,8 @@ class Assembly:
     motors: list[Motor] = field(default_factory=list)
     #: Electrical routes and wires (see ``routing_model``); empty for a mechanical-only assembly.
     routing: Routing = field(default_factory=Routing)
+    #: Display-only explosion steps (stored only when there are steps).
+    explode: ExplodeView = field(default_factory=ExplodeView)
 
     def component(self, component_id: str) -> Component:
         for c in self.components:
@@ -287,6 +404,8 @@ class Assembly:
         }
         if not self.routing.is_empty() or self.routing.extra_pct:
             data.update(self.routing.to_dict())
+        if not self.explode.is_empty():
+            data["explode"] = self.explode.to_dict()
         return data
 
     @classmethod
@@ -304,7 +423,11 @@ class Assembly:
                 raise ValueError(f"組合件的 {key} 必須是清單")
             target.extend(parser(item) for item in raw)
         out.routing = Routing.from_assembly_dict(d)
-        ids = [x.id for x in (*out.components, *out.mates, *out.motors, *out.routing.routes, *out.routing.wires)]
+        out.explode = ExplodeView.from_dict(d.get("explode"))
+        ids = [
+            x.id
+            for x in (*out.components, *out.mates, *out.motors, *out.routing.routes, *out.routing.wires, *out.explode.steps)
+        ]
         if len(ids) != len(set(ids)):
             raise ValueError("組合件內有重複的 id")
         return out

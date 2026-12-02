@@ -129,3 +129,19 @@ def build_crank_slider(session, folder: Path):
     add({"type": "coincident", "alignment": "aligned", "refs": [
         {"kind": "plane", "name": "front"}, {"kind": "plane", "name": "front", "component": ids["slider"]}]})
     return ids, shapes
+
+
+def make_part_with_datums(path: Path, *, box=(0, 0, 60, 40), thickness: float = 10.0, name: str = "零件") -> Path:
+    """A plate plus a reference plane 15 mm above the top datum plane and a reference axis along Z at (10, 10)."""
+    document = Document(name=name)
+    session = Session(document)
+    part_id = session.execute("part_create", {"name": name}).data["part_id"]
+    sketch = Sketch(SketchPlane.named("top"))
+    sketch.add_rectangle(*box)
+    sid = _add(session, part_id, "sketch", {"sketch": sketch.to_dict()})
+    _add(session, part_id, "extrude", {"sketch": sid, "depth": thickness, "mode": "add"})
+    _add(session, part_id, "ref_plane", {"mode": "offset", "base": {"kind": "datum", "name": "top"}, "offset": 15})
+    _add(session, part_id, "ref_axis", {
+        "mode": "points", "points": [{"kind": "point", "xyz": [10, 10, 0]}, {"kind": "point", "xyz": [10, 10, 5]}]})
+    save_document(document, path)
+    return path

@@ -25,15 +25,18 @@ from PySide6.QtWidgets import (
 from shincad.assembly.entities import MateReferenceError, describe_ref, entity_from_ref, make_ref
 from shincad.assembly.model import MATE_LABELS, MATE_TYPES, Mate, MateRef
 from shincad.assembly.problem import try_mate
-from shincad.assembly.solver import Constraint, Entity, mate_is_valid, residual
+from shincad.assembly.library import library
+from shincad.assembly.solver import Constraint, Entity, mate_is_valid, measure_angle, residual
 from shincad.gui.assembly.controller import AssemblyController
+from shincad.gui.assembly.datums import split_key
 from shincad.gui.assembly.tree import MATE_ICONS
 from shincad.gui.icons import icon
 from shincad.gui.selection import Pick, SelectionModel
 
 DEFAULT_DISTANCE = 10.0
 DEFAULT_ANGLE = 90.0
-_PICKABLE = ("face", "edge", "vertex", "component")
+_PICKABLE = ("face", "edge", "vertex", "component", "datum_plane", "origin", "ref_plane", "ref_axis")
+_PROMPT = "在圖形區或特徵樹選取兩個要結合的面、邊、頂點、基準面、原點或參考幾何（Ctrl＋點選可取消）。"
 
 
 def suggest_type(kind_a: str, kind_b: str, radius_a: bool, radius_b: bool) -> str:
@@ -86,7 +89,7 @@ class MatePanel(QWidget):
         header.addWidget(self.cancel_button)
         layout.addLayout(header)
 
-        self.prompt = QLabel("在圖形區選取兩個要結合的面、邊或頂點（Ctrl＋點選可取消）。")
+        self.prompt = QLabel(_PROMPT)
         self.prompt.setWordWrap(True)
         self.prompt.setStyleSheet("color: #55606e;")
         layout.addWidget(self.prompt)
@@ -173,7 +176,7 @@ class MatePanel(QWidget):
         self._user_alignment = None
         self._type = None
         self.title.setText("結合")
-        self.prompt.setText("在圖形區選取兩個要結合的面、邊或頂點（Ctrl＋點選可取消）。")
+        self.prompt.setText(_PROMPT)
         for button in self.type_buttons.values():
             button.setAutoExclusive(False)
             button.setChecked(False)
@@ -262,7 +265,7 @@ class MatePanel(QWidget):
         for pick in picks:
             try:
                 ref = self._ref_of(pick)
-                entity = entity_from_ref(ref, self._shape_of(pick.key))
+                entity = entity_from_ref(ref, self._shape_of(ref.component) if ref.component else None, self._datums_of(ref))
             except MateReferenceError as exc:
                 self._say(str(exc), error=True)
                 continue
@@ -273,9 +276,23 @@ class MatePanel(QWidget):
         self._update_options()
         self._preview()
 
+    def _datums_of(self, ref: MateRef) -> tuple:
+        if ref.kind not in ("ref_plane", "ref_axis") or ref.component is None:
+            return ()
+        return library.datums(self.controller.assembly.component(ref.component).part_path)
+
     def _ref_of(self, pick: Pick) -> MateRef:
+        """The persistent mate reference of a pick (topology of a component, reference geometry, or a whole component)."""
         if pick.kind == "component":
             return MateRef("component", pick.key)
+        if pick.kind in ("datum_plane", "origin", "ref_plane", "ref_axis"):
+            component, name = split_key(pick)
+            if pick.kind == "origin":
+                return MateRef("origin", component)
+            if pick.kind == "datum_plane":
+                return MateRef("plane", component, name=name)
+            datums = library.datums(self.controller.assembly.component(component or "").part_path)
+            return make_ref(None, component, {"kind": pick.kind, "feature": name}, datums)
         return make_ref(self._shape_of(pick.key), pick.key, {"kind": pick.kind, "index": pick.index})
 
     def _choose_default_type(self) -> None:
@@ -324,8 +341,7 @@ class MatePanel(QWidget):
             if self._type == "distance":
                 self.value_spin.setValue(round(float(r[-1]), 3))
             else:
-                cosine = max(-1.0, min(1.0, float(r[-1]) + 1.0))
-                self.value_spin.setValue(round(math.degrees(math.acos(cosine)), 3))
+                self.value_spin.setValue(round(abs(measure_angle(constraint, [pose(ids[0]), pose(ids[1])])), 3))
         finally:
             self._busy = False
 
@@ -420,6 +436,13 @@ class MatePanel(QWidget):
         for ref in self._refs:
             if self._type == "lock" or ref.kind == "component":
                 refs.append({"kind": "component", "component": ref.component})
+            elif ref.kind in ("plane", "origin", "ref_plane", "ref_axis"):
+                spec = {"kind": ref.kind, "component": ref.component}
+                if ref.feature:
+                    spec["feature"] = ref.feature
+                elif ref.kind == "plane":
+                    spec["name"] = ref.name
+                refs.append({k: v for k, v in spec.items() if v not in (None, "")})
             else:
                 refs.append({"kind": ref.kind, "component": ref.component, "selector": ref.selector})
         return {

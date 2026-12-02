@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import cadquery
 
-from shincad.assembly.model import MateRef
+from shincad.assembly.library import PartDatum
+from shincad.assembly.model import FEATURE_KINDS, MateRef
 from shincad.assembly.solver import Entity
 from shincad.kernel import references as refs
 from shincad.kernel.errors import KernelError
@@ -19,10 +22,17 @@ class MateReferenceError(Exception):
     """A mate reference cannot be turned into geometry; the message is user-facing (zh-TW)."""
 
 
-def entity_from_ref(ref: MateRef, shape: cadquery.Shape | None) -> Entity | None:
-    """Geometry of ``ref`` (``None`` for a whole-component reference, which carries none)."""
+def entity_from_ref(
+    ref: MateRef, shape: cadquery.Shape | None, datums: Sequence[PartDatum] | None = None
+) -> Entity | None:
+    """Geometry of ``ref`` (``None`` for a whole-component reference, which carries none).
+
+    ``datums`` are the reference planes/axes of the component's part (needed for ``ref_plane``/``ref_axis``).
+    """
     if ref.kind == "component":
         return None
+    if ref.kind in FEATURE_KINDS:
+        return _datum_entity(ref, datums)
     if ref.kind == "origin":
         return Entity("point", (0.0, 0.0, 0.0))
     if ref.kind == "plane":
@@ -40,6 +50,18 @@ def entity_from_ref(ref: MateRef, shape: cadquery.Shape | None) -> Entity | None
         return Entity("point", (vertex.X, vertex.Y, vertex.Z))
     except (KernelError, IndexError) as exc:
         raise MateReferenceError(str(exc)) from None
+
+
+def _datum_entity(ref: MateRef, datums: Sequence[PartDatum] | None) -> Entity:
+    wanted = "plane" if ref.kind == "ref_plane" else "axis"
+    label = "基準面" if wanted == "plane" else "基準軸"
+    datum = next((d for d in datums or () if d.id == ref.feature and d.kind == wanted), None)
+    if datum is None:
+        shown = f"「{ref.name}」" if ref.name else ""
+        raise MateReferenceError(f"零件裡找不到{label}{shown}（可能已被刪除、抑制或改了類型）")
+    if wanted == "plane":
+        return Entity("plane", datum.origin, datum.normal)
+    return Entity("line", datum.origin, datum.x_dir)
 
 
 def _face_entity(shape: cadquery.Shape, index: int) -> Entity:
@@ -68,15 +90,29 @@ def _edge_entity(shape: cadquery.Shape, index: int) -> Entity:
     raise MateReferenceError(f"不支援的邊類型「{info.curve_type}」（結合只能選直線或圓形的邊）")
 
 
-def make_ref(shape: cadquery.Shape | None, component: str | None, spec: dict) -> MateRef:
+def make_ref(
+    shape: cadquery.Shape | None, component: str | None, spec: dict, datums: Sequence[PartDatum] | None = None
+) -> MateRef:
     """Build a persistent reference from an AI/GUI description.
 
     ``spec``: ``{"kind": "face", "index": 3}`` (index into the part's current faces),
     ``{"kind": "edge", "index": 5}``, ``{"kind": "vertex", "index": 0}``, ``{"kind": "plane",
     "name": "top"}``, ``{"kind": "origin"}`` or ``{"kind": "component"}``; a ready-made
-    ``"selector"`` instead of ``"index"`` is kept as is.
+    ``"selector"`` instead of ``"index"`` is kept as is. ``{"kind": "ref_plane"|"ref_axis", "feature":
+    <id or name>}`` names a reference plane / axis feature of the part (``datums`` lists them).
     """
     kind = spec.get("kind")
+    if kind in FEATURE_KINDS:
+        wanted = "plane" if kind == "ref_plane" else "axis"
+        key = spec.get("feature", spec.get("name", ""))
+        pool = [d for d in datums or () if d.kind == wanted]
+        match = next((d for d in pool if d.id == key), None) or next((d for d in pool if d.name == key), None)
+        if match is None:
+            have = "、".join(f"{d.name}（{d.id}）" for d in pool) or "（沒有）"
+            raise MateReferenceError(
+                f"零件裡找不到{'基準面' if wanted == 'plane' else '基準軸'} {key!r}；可用：{have}"
+            )
+        return MateRef(kind, component, name=match.name, feature=match.id)
     if kind in ("origin", "component"):
         return MateRef(kind, component)
     if kind == "plane":
@@ -111,6 +147,8 @@ def describe_ref(ref: MateRef, component_name: str | None = None) -> str:
     if ref.kind == "plane":
         names = {"top": "上視基準面", "front": "前視基準面", "right": "右視基準面"}
         return f"{owner}{names[ref.name]}"
+    if ref.kind in FEATURE_KINDS:
+        return f"{owner}{ref.name or ('基準面' if ref.kind == 'ref_plane' else '基準軸')}"
     labels = {"face": "面", "edge": "邊", "vertex": "頂點", "origin": "原點", "component": "零組件"}
     if component_name is None and ref.kind == "origin":
         return "組合件原點"

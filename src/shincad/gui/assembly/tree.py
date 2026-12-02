@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
+from shincad.assembly.library import library
 from shincad.assembly.model import MATE_LABELS, Assembly
 from shincad.assembly.routing_solve import get_routing_result
 from shincad.gui.assembly.controller import AssemblyController
@@ -25,6 +26,14 @@ KIND_ROUTING = "routing"
 KIND_ROUTE = "route"
 KIND_WIRE = "wire"
 KIND_CLIP = "clip"
+#: Reference geometry of a component (value: ``"<component id>:<name>"``; origin: the component id).
+KIND_CPLANE = "cplane"
+KIND_CORIGIN = "corigin"
+KIND_CREF_PLANE = "cref_plane"
+KIND_CREF_AXIS = "cref_axis"
+KIND_EXPLODE = "explode"
+KIND_XSTEP = "xstep"
+DATUM_KINDS = (KIND_ORIGIN, KIND_PLANE, KIND_CPLANE, KIND_CORIGIN, KIND_CREF_PLANE, KIND_CREF_AXIS)
 
 MATE_ICONS = {
     "coincident": "coincident",
@@ -58,6 +67,10 @@ class AssemblyTree(QTreeWidget):
     edit_mate_requested = Signal(str)
     edit_route_requested = Signal(str)
     edit_wires_requested = Signal()
+    #: 編輯爆炸視圖 (the step id to select first, or "").
+    edit_explode_requested = Signal(str)
+    #: 動畫爆炸 (True) / 動畫解除爆炸 (False).
+    animate_explode_requested = Signal(bool)
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -89,6 +102,7 @@ class AssemblyTree(QTreeWidget):
                 prefix = component_prefix(component.fixed, state.dof if state else 0, status.solved)
                 label = f"{prefix}{component.name}"
                 item = self._item(root, KIND_COMPONENT, component.id, label, "part")
+                self._component_datums(item, component)
                 if component.suppressed:
                     item.setForeground(0, _GREY)
                     item.setIcon(0, faded_icon("part"))
@@ -110,11 +124,41 @@ class AssemblyTree(QTreeWidget):
                     item.setToolTip(0, message)
             for motor in assembly.motors:
                 self._item(root, KIND_MOTOR, motor.id, motor.name, "motor")
+            self._explode_items(root, assembly)
             self._routing_items(root, assembly)
             self.expandAll()
+            for i in range(root.childCount()):
+                child = root.child(i)
+                if child.data(0, KIND_ROLE) == KIND_COMPONENT:
+                    child.setExpanded(keep is not None and keep[1].split(":")[0] == child.data(0, VALUE_ROLE))
             self._restore(keep)
         finally:
             self._blocked = False
+
+    def _component_datums(self, parent: QTreeWidgetItem, component) -> None:  # type: ignore[no-untyped-def]
+        """Under a component: its 原點, 前／上／右基準面 and the 基準面／基準軸 features of its part (clickable in a mate)."""
+        self._item(parent, KIND_CORIGIN, component.id, "原點", "origin")
+        for name, text, icon_name in _PLANES:
+            self._item(parent, KIND_CPLANE, f"{component.id}:{name}", text, icon_name)
+        if component.suppressed:
+            return
+        for datum in library.datums(component.part_path):
+            kind = KIND_CREF_PLANE if datum.kind == "plane" else KIND_CREF_AXIS
+            self._item(parent, kind, f"{component.id}:{datum.id}", datum.name, "ref_plane" if datum.kind == "plane" else "ref_axis")
+
+    def _explode_items(self, root: QTreeWidgetItem, assembly: Assembly) -> None:
+        """爆炸視圖1 with its 爆炸步驟."""
+        view = assembly.explode
+        if view.is_empty():
+            return
+        names = {c.id: c.name for c in assembly.components}
+        item = self._item(root, KIND_EXPLODE, "", "爆炸視圖1", "assembly")
+        item.setToolTip(0, "已爆炸" if view.active else "已解除爆炸（右鍵可再爆炸）")
+        if not view.active:
+            item.setForeground(0, _GREY)
+        for step in view.steps:
+            members = "、".join(names.get(c, "?") for c in step.components)
+            self._item(item, KIND_XSTEP, step.id, f"{step.name}（{members}）", "distance")
 
     def _routing_items(self, root: QTreeWidgetItem, assembly: Assembly) -> None:
         """電氣佈線 folder: 佈線N with its 電線 and 線夾, then the wires that follow no route."""
@@ -222,6 +266,19 @@ class AssemblyTree(QTreeWidget):
         finally:
             self._blocked = False
 
+    def select_item(self, kind: str, value: str) -> None:
+        """Select one tree item without announcing it (the 3D view already did)."""
+        self._blocked = True
+        try:
+            self.clearSelection()
+            self._restore((kind, value))
+            item = self.currentItem()
+            parent = item.parent() if item is not None else None
+            if parent is not None:
+                parent.setExpanded(True)
+        finally:
+            self._blocked = False
+
     def select_component(self, component_id: str | None) -> None:
         self._blocked = True
         try:
@@ -248,6 +305,10 @@ class AssemblyTree(QTreeWidget):
             self.edit_route_requested.emit(value)
         elif kind == KIND_WIRE:
             self.edit_wires_requested.emit()
+        elif kind == KIND_EXPLODE:
+            self.edit_explode_requested.emit("")
+        elif kind == KIND_XSTEP:
+            self.edit_explode_requested.emit(value)
 
     # -- context menu -----------------------------------------------------------------------
 
@@ -286,6 +347,16 @@ class AssemblyTree(QTreeWidget):
             menu.addAction("解除抑制" if route.suppressed else "抑制", lambda: self.act_toggle_route(value))
             menu.addSeparator()
             menu.addAction("刪除", lambda: self.controller.execute("route_delete", {"route_id": value}))
+        elif kind == KIND_EXPLODE:
+            active = assembly.explode.active
+            menu.addAction("編輯爆炸視圖", lambda: self.edit_explode_requested.emit(""))
+            menu.addAction("解除爆炸" if active else "爆炸", lambda: self.controller.execute("explode_toggle", {}))
+            menu.addAction("動畫解除爆炸" if active else "動畫爆炸", lambda: self.animate_explode_requested.emit(not active))
+            menu.addSeparator()
+            menu.addAction("刪除", lambda: self.controller.execute("explode_clear", {}))
+        elif kind == KIND_XSTEP:
+            menu.addAction("編輯", lambda: self.edit_explode_requested.emit(value))
+            menu.addAction("刪除", lambda: self.controller.execute("explode_step_delete", {"step_id": value}))
         elif kind == KIND_WIRE:
             menu.addAction("電線指派…", self.edit_wires_requested.emit)
             menu.addAction("刪除", lambda: self.controller.execute("wire_delete", {"wire_id": value}))
