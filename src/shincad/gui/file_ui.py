@@ -16,6 +16,8 @@ from shincad.core.fileio import FILE_EXTENSION, FileFormatError
 from shincad.gui.document_controller import DocumentController
 
 NATIVE_FILTER = f"ShinCAD 專案 (*{FILE_EXTENSION})"
+ASSEMBLY_EXTENSION = ".shasm"
+OPEN_FILTER = f"ShinCAD 檔案 (*{FILE_EXTENSION} *{ASSEMBLY_EXTENSION});;零件 (*{FILE_EXTENSION});;組合件 (*{ASSEMBLY_EXTENSION})"
 
 SAVE = "save"
 DISCARD = "discard"
@@ -42,7 +44,7 @@ def _ask_save(parent: QWidget, name: str) -> str:
 
 
 def _pick_open_path(parent: QWidget) -> str:
-    path, _ = QFileDialog.getOpenFileName(parent, "開啟專案", "", NATIVE_FILTER)
+    path, _ = QFileDialog.getOpenFileName(parent, "開啟專案", "", OPEN_FILTER)
     return path
 
 
@@ -77,6 +79,8 @@ class FileUi:
         self.controller = controller
         #: Set by the owner to show short status-bar messages.
         self.notify = lambda text: None
+        #: Set by the owner: opens a ``.shasm`` file in an assembly window (returns True when it did).
+        self.open_assembly = lambda path: False
 
     def confirm_discard(self) -> bool:
         """True when it is fine to drop the current document (saved, or user said so)."""
@@ -101,7 +105,20 @@ class FileUi:
             return False
         return self.open_path(path)
 
+    def open_any(self) -> bool:
+        """開啟…: a part replaces this document, an assembly opens in a window of its own."""
+        path = _pick_open_path(self.parent)
+        if not path:
+            return False
+        if path.lower().endswith(ASSEMBLY_EXTENSION):
+            return bool(self.open_assembly(path))
+        if not self.confirm_discard():
+            return False
+        return self.open_path(path)
+
     def open_path(self, path: str) -> bool:
+        if str(path).lower().endswith(ASSEMBLY_EXTENSION):
+            return bool(self.open_assembly(path))
         try:
             self.controller.open(path)
         except FileFormatError as exc:

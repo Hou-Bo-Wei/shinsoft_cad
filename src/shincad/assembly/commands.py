@@ -1,0 +1,723 @@
+"""Assembly commands (undoable, schema-validated, shared by the GUI and the AI assistant).
+
+All of them work on a document that holds an assembly (``Document.assembly_data``); the Session
+re-solves the mates after every command (``problem.refresh``), so a handler only edits the data
+and, where the user's intent is a position (``component_move``), asks the solver for the closest
+position the mates allow.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from shincad.assembly import poses as P
+from shincad.assembly.entities import MateReferenceError, describe_ref, make_ref
+from shincad.assembly.interference import DEFAULT_TOLERANCE, check_interference
+from shincad.assembly.library import library
+from shincad.assembly.model import (
+    MATE_LABELS,
+    MATE_TYPES,
+    Assembly,
+    Component,
+    Mate,
+    MateRef,
+    Motor,
+    get_assembly,
+    set_assembly,
+)
+from shincad.assembly.problem import (
+    build_problem,
+    component_shapes,
+    get_status,
+    install_hook,
+    refresh,
+    settle_mate,
+    world_shape,
+)
+from shincad.assembly.solver import drag_pose
+from shincad.core.commands import CommandError, CommandRegistry, CommandSpec, DuplicateCommandError
+
+if TYPE_CHECKING:
+    from shincad.core.document import Document
+
+__all__ = ["register_commands"]
+
+PART_SUFFIX = ".shcad"
+_PLACE_GAP = 20.0  # mm between a newly inserted component and the ones already there
+
+_REF_SCHEMA = {
+    "type": "object",
+    "description": (
+        "結合的一個參考。kind：face（面）、edge（邊）、vertex（頂點）、plane（零組件的基準面，需 name）、"
+        "origin（零組件原點）、component（整個零組件，用於鎖定）。component：零組件 id；"
+        "省略表示組合件本身的原點與基準面（kind 只能是 plane 或 origin）。"
+        "face／edge／vertex 以零件目前的編號 index 指定（可用 component_geometry 查詢）。"
+        "name：top／front／right。"
+    ),
+    "properties": {
+        "kind": {"type": "string", "enum": ["face", "edge", "vertex", "plane", "origin", "component"]},
+        "component": {"type": "string", "description": "零組件 id（省略＝組合件本身）"},
+        "index": {"type": "integer", "description": "面／邊／頂點在零件上的編號"},
+        "name": {"type": "string", "enum": ["top", "front", "right"], "description": "基準面名稱"},
+    },
+    "required": ["kind"],
+}
+
+
+# ---------------------------------------------------------------------------
+# helpers
+
+
+def _assembly(document: "Document") -> Assembly:
+    try:
+        return get_assembly(document)
+    except ValueError as exc:
+        raise CommandError(str(exc)) from None
+
+
+def _component(assembly: Assembly, component_id: str) -> Component:
+    try:
+        return assembly.component(component_id)
+    except KeyError as exc:
+        raise CommandError(exc.args[0]) from None
+
+
+def _pose_from(params: dict, base: np.ndarray | None = None) -> np.ndarray | None:
+    """Pose from ``transform`` or ``position`` (mm) and ``rotation`` (degrees about X, Y, Z)."""
+    if params.get("transform") is not None:
+        try:
+            return P.from_list(params["transform"])
+        except ValueError as exc:
+            raise CommandError(str(exc)) from None
+    position, rotation = params.get("position"), params.get("rotation")
+    if position is None and rotation is None:
+        return None
+    pose = P.identity() if base is None else base.copy()
+    if rotation is not None:
+        rx, ry, rz = (math.radians(v) for v in rotation)
+        rot = P.rotation_exp(np.array([0.0, 0.0, rz])) @ P.rotation_exp(np.array([0.0, ry, 0.0]))
+        rot = rot @ P.rotation_exp(np.array([rx, 0.0, 0.0]))
+        pose[:3, :3] = rot
+    if position is not None:
+        pose[:3, 3] = position
+    return pose
+
+
+def _commit(document: "Document", assembly: Assembly) -> None:
+    set_assembly(document, assembly)
+
+
+def _solved(document: "Document"):  # noqa: ANN202
+    status = refresh(document)
+    assert status is not None
+    return status
+
+
+def _next_name(existing: list[str], stem: str) -> str:
+    used = {name for name in existing}
+    n = 1
+    while f"{stem}{n}" in used:
+        n += 1
+    return f"{stem}{n}"
+
+
+def _shape_of(assembly: Assembly, component_id: str | None, shapes: dict) -> Any:
+    return shapes.get(component_id) if component_id else None
+
+
+def _make_ref(assembly: Assembly, shapes: dict, spec: dict) -> MateRef:
+    component_id = spec.get("component")
+    if component_id is not None:
+        _component(assembly, component_id)
+    elif spec.get("kind") not in ("plane", "origin"):
+        raise CommandError("面、邊、頂點與整個零組件的參考需要指定零組件 (component)")
+    try:
+        return make_ref(_shape_of(assembly, component_id, shapes), component_id, spec)
+    except MateReferenceError as exc:
+        raise CommandError(str(exc)) from None
+
+
+def _placement_offset(assembly: Assembly, shape: Any, shapes: dict) -> float:
+    """X shift that puts a new component's box beside the existing ones."""
+    right = None
+    for component in assembly.components:
+        existing = shapes.get(component.id)
+        if component.suppressed or existing is None:
+            continue
+        moved = world_shape(existing, P.from_list(component.transform)).BoundingBox().xmax
+        right = moved if right is None else max(right, moved)
+    if right is None:
+        return 0.0
+    return right + _PLACE_GAP - shape.BoundingBox().xmin
+
+
+# ---------------------------------------------------------------------------
+# component commands
+
+
+def _cmd_component_insert(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    path = Path(params["path"])
+    if path.suffix.lower() != PART_SUFFIX:
+        raise CommandError(f"零件檔必須是 {PART_SUFFIX} 檔：'{path}'")
+    path = path.resolve()
+    shape, error = library.load(path)
+    if shape is None:
+        raise CommandError(error)
+    first = not assembly.components
+    pose = _pose_from(params)
+    if pose is None:
+        pose = P.identity()
+        if not first:
+            shapes, _ = component_shapes(assembly)
+            pose[0, 3] = _placement_offset(assembly, shape, shapes)
+    same = sum(1 for c in assembly.components if Path(c.part_path) == path)
+    name = (params.get("name") or "").strip() or f"{path.stem}-{same + 1}"
+    fixed = params.get("fixed")
+    component = Component(
+        id=document.new_id("comp"),
+        name=name,
+        part_path=str(path),
+        transform=P.to_list(pose),
+        fixed=first if fixed is None else bool(fixed),
+    )
+    assembly.components.append(component)
+    _commit(document, assembly)
+    _solved(document)
+    return {"component_id": component.id, "name": component.name, "fixed": component.fixed}
+
+
+def _cmd_component_move(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    component = _component(assembly, params["component_id"])
+    if component.fixed:
+        raise CommandError(f"零組件「{component.name}」是固定的，請先設為浮動再移動")
+    if component.suppressed:
+        raise CommandError(f"零組件「{component.name}」已被抑制")
+    target = _pose_from(params, P.from_list(component.transform))
+    if target is None:
+        raise CommandError("需要 position、rotation 或 transform")
+    problem = build_problem(assembly)
+    index = problem.index[component.id]
+    result = drag_pose(problem.bodies, problem.constraints, index, target)
+    if not result.converged:
+        raise CommandError("移動後結合無法滿足")
+    for body, pose in zip(problem.bodies, result.poses):
+        assembly.component(body.id).transform = P.to_list(pose)
+    _commit(document, assembly)
+    _solved(document)
+    pose = result.poses[index]
+    return {
+        "component_id": component.id,
+        "position": [float(v) for v in pose[:3, 3]],
+        "reached_target": bool(np.max(np.abs(pose - target)) < 1e-4),
+    }
+
+
+def _cmd_component_delete(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    component = _component(assembly, params["component_id"])
+    assembly.components.remove(component)
+    gone_mates = [m for m in assembly.mates if component.id in m.components()]
+    assembly.mates = [m for m in assembly.mates if m not in gone_mates]
+    assembly.motors = [m for m in assembly.motors if m.component != component.id]
+    _commit(document, assembly)
+    return {"removed_mates": [m.id for m in gone_mates]}
+
+
+def _cmd_component_fix(document: "Document", params: dict) -> dict:
+    return _set_fixed(document, params["component_id"], True)
+
+
+def _cmd_component_float(document: "Document", params: dict) -> dict:
+    return _set_fixed(document, params["component_id"], False)
+
+
+def _set_fixed(document: "Document", component_id: str, fixed: bool) -> dict:
+    assembly = _assembly(document)
+    _component(assembly, component_id).fixed = fixed
+    _commit(document, assembly)
+    return {"component_id": component_id, "fixed": fixed}
+
+
+def _cmd_component_suppress(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    _component(assembly, params["component_id"]).suppressed = params["suppressed"]
+    _commit(document, assembly)
+    return {"component_id": params["component_id"], "suppressed": params["suppressed"]}
+
+
+def _cmd_component_rename(document: "Document", params: dict) -> None:
+    assembly = _assembly(document)
+    name = params["name"].strip()
+    if not name:
+        raise CommandError("零組件名稱不可只有空白")
+    _component(assembly, params["component_id"]).name = name
+    _commit(document, assembly)
+
+
+# ---------------------------------------------------------------------------
+# mate commands
+
+
+def _mate_stem(mate_type: str) -> str:
+    return MATE_LABELS[mate_type]
+
+
+def _check_solved(document: "Document", assembly: Assembly, mate: Mate | None = None) -> None:
+    status = _solved(document)
+    if mate is not None:
+        state, message = status.mates.get(mate.id, ("ok", ""))
+        if state == "error":
+            raise CommandError(message)
+    if not status.solved:
+        raise CommandError(status.messages[-1] if status.messages else "結合無法求解")
+
+
+def _cmd_mate_add(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    mate_type = params["type"]
+    if len(params["refs"]) != 2:
+        raise CommandError("結合需要兩個參考 (refs)")
+    shapes, _ = component_shapes(assembly)
+    refs = [_make_ref(assembly, shapes, spec) for spec in params["refs"]]
+    if mate_type == "lock" and any(r.kind != "component" for r in refs):
+        refs = [MateRef("component", r.component) for r in refs]
+    mate = Mate(
+        id=document.new_id("mate"),
+        type=mate_type,
+        name=(params.get("name") or "").strip()
+        or _next_name([m.name for m in assembly.mates], _mate_stem(mate_type)),
+        refs=refs,
+        value=float(params.get("value", 0.0)),
+        flip=bool(params.get("flip", False)),
+    )
+    assembly.mates.append(mate)
+    error = settle_mate(assembly, mate, params.get("alignment", "auto"))
+    if error is not None:
+        raise CommandError(error)
+    _commit(document, assembly)
+    _check_solved(document, assembly, mate)
+    status = get_status(document)
+    return {
+        "mate_id": mate.id,
+        "name": mate.name,
+        "aligned": mate.aligned,
+        "degrees_of_freedom": status.total_dof,
+    }
+
+
+def _get_mate(assembly: Assembly, mate_id: str) -> Mate:
+    try:
+        return assembly.mate(mate_id)
+    except KeyError as exc:
+        raise CommandError(exc.args[0]) from None
+
+
+def _cmd_mate_edit(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    mate = _get_mate(assembly, params["mate_id"])
+    if "value" in params:
+        mate.value = float(params["value"])
+    if "flip" in params:
+        mate.flip = bool(params["flip"])
+    if "alignment" in params and params["alignment"] != "auto":
+        mate.aligned = params["alignment"] == "aligned"
+    if "name" in params:
+        name = params["name"].strip()
+        if not name:
+            raise CommandError("結合名稱不可只有空白")
+        mate.name = name
+    _commit(document, assembly)
+    _check_solved(document, assembly, mate)
+    return {"mate_id": mate.id, "degrees_of_freedom": get_status(document).total_dof}
+
+
+def _cmd_mate_delete(document: "Document", params: dict) -> None:
+    assembly = _assembly(document)
+    assembly.mates.remove(_get_mate(assembly, params["mate_id"]))
+    _commit(document, assembly)
+
+
+def _cmd_mate_suppress(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    mate = _get_mate(assembly, params["mate_id"])
+    mate.suppressed = params["suppressed"]
+    _commit(document, assembly)
+    if not mate.suppressed:
+        _check_solved(document, assembly, mate)
+    return {"mate_id": mate.id, "suppressed": mate.suppressed}
+
+
+# ---------------------------------------------------------------------------
+# motors, checks, information
+
+
+def _cmd_motor_add(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    component = _component(assembly, params["component_id"])
+    shapes, _ = component_shapes(assembly)
+    spec = {**params["axis"], "component": component.id}
+    ref = _make_ref(assembly, shapes, spec)
+    if ref.kind not in ("face", "edge"):
+        raise CommandError("馬達的旋轉軸必須是圓柱面或圓形邊")
+    from shincad.assembly.entities import entity_from_ref
+
+    try:
+        entity = entity_from_ref(ref, shapes.get(component.id))
+    except MateReferenceError as exc:
+        raise CommandError(str(exc)) from None
+    if entity is None or entity.kind != "line" or entity.radius is None:
+        raise CommandError("馬達的旋轉軸必須是圓柱面或圓形邊")
+    motor = Motor(
+        id=document.new_id("motor"),
+        name=(params.get("name") or "").strip() or _next_name([m.name for m in assembly.motors], "旋轉馬達"),
+        axis=ref,
+        speed=float(params["speed"]),
+        start=float(params["start"]),
+        end=float(params["end"]),
+    )
+    assembly.motors.append(motor)
+    _commit(document, assembly)
+    return {"motor_id": motor.id, "name": motor.name}
+
+
+def _cmd_motor_edit(document: "Document", params: dict) -> None:
+    assembly = _assembly(document)
+    try:
+        motor = assembly.motor(params["motor_id"])
+    except KeyError as exc:
+        raise CommandError(exc.args[0]) from None
+    for key in ("speed", "start", "end"):
+        if key in params:
+            setattr(motor, key, float(params[key]))
+    if "name" in params and params["name"].strip():
+        motor.name = params["name"].strip()
+    _commit(document, assembly)
+
+
+def _cmd_motor_delete(document: "Document", params: dict) -> None:
+    assembly = _assembly(document)
+    try:
+        assembly.motors.remove(assembly.motor(params["motor_id"]))
+    except KeyError as exc:
+        raise CommandError(exc.args[0]) from None
+    _commit(document, assembly)
+
+
+def _cmd_assembly_rebuild(document: "Document", params: dict) -> dict:
+    """Reload the part files and solve again."""
+    assembly = _assembly(document)
+    library.invalidate()
+    _commit(document, assembly)
+    status = _solved(document)
+    return {"solved": status.solved, "messages": list(status.messages), "degrees_of_freedom": status.total_dof}
+
+
+def _cmd_assembly_info(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    status = get_status(document)
+    return {
+        "components": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "part": c.part_path,
+                "fixed": c.fixed,
+                "suppressed": c.suppressed,
+                "position": [round(v, 4) for v in P.from_list(c.transform)[:3, 3]],
+                "state": status.components[c.id].state if c.id in status.components else "unknown",
+                "degrees_of_freedom": status.components[c.id].dof if c.id in status.components else None,
+            }
+            for c in assembly.components
+        ],
+        "mates": [
+            {
+                "id": m.id,
+                "name": m.name,
+                "type": m.type,
+                "suppressed": m.suppressed,
+                "state": status.mates.get(m.id, ("ok", ""))[0],
+                "detail": status.mates.get(m.id, ("ok", ""))[1],
+                "refs": [
+                    describe_ref(r, assembly.component(r.component).name if r.component else None) for r in m.refs
+                ],
+            }
+            for m in assembly.mates
+        ],
+        "motors": [{"id": m.id, "name": m.name, "component": m.component} for m in assembly.motors],
+        "total_degrees_of_freedom": status.total_dof,
+        "messages": list(status.messages),
+    }
+
+
+def _cmd_interference_check(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    names = {c.id: c.name for c in assembly.components}
+    found = check_interference(assembly, params["tolerance"])
+    return {
+        "interferences": [
+            {"first": f.first, "second": f.second, "volume": round(f.volume, 6),
+             "names": [names[f.first], names[f.second]]}
+            for f in found
+        ],
+        "count": len(found),
+    }
+
+
+def _cmd_component_geometry(document: "Document", params: dict) -> dict:
+    """Faces and edges of a component's part with their indices (for choosing mate references)."""
+    from shincad.kernel.topology import list_edges, list_faces
+
+    assembly = _assembly(document)
+    component = _component(assembly, params["component_id"])
+    shape, error = library.load(component.part_path)
+    if shape is None:
+        raise CommandError(error)
+
+    def r(v: tuple[float, ...]) -> list[float]:
+        return [round(x, 3) for x in v]
+
+    return {
+        "faces": [
+            {"index": f.index, "type": f.surface_type, "center": r(f.center),
+             "normal": r(f.normal) if f.normal else None, "radius": f.radius,
+             "axis": r(f.axis) if f.axis else None}
+            for f in list_faces(shape)
+        ],
+        "edges": [
+            {"index": e.index, "type": e.curve_type, "center": r(e.center), "length": round(e.length, 3),
+             "radius": e.radius}
+            for e in list_edges(shape)
+        ],
+        "note": "座標是零件自己的座標（尚未套用零組件的位置）",
+    }
+
+
+# ---------------------------------------------------------------------------
+# specs
+
+_COMPONENT_ID = {"type": "string", "description": "零組件 id（例如 comp1）"}
+_MATE_ID = {"type": "string", "description": "結合 id（例如 mate1）"}
+_VECTOR3 = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+
+
+def _schema(*required: str, **properties: dict) -> dict:
+    return {"type": "object", "properties": properties, "required": list(required)}
+
+
+_POSE_PROPERTIES = {
+    "position": {**_VECTOR3, "description": "零組件原點在組合件座標的位置 [x, y, z]（mm）"},
+    "rotation": {**_VECTOR3, "description": "繞 X、Y、Z 軸的旋轉角 [rx, ry, rz]（度）"},
+    "transform": {"type": "array", "description": "4×4 變換矩陣（進階；給了就忽略 position／rotation）"},
+}
+
+
+def _specs() -> list[CommandSpec]:
+    def spec(name: str, description: str, label: str, schema: dict, handler: Any, **flags: bool) -> CommandSpec:
+        return CommandSpec(
+            name=name, description=description, label=label, schema=schema, handler=handler,
+            assembly_only=True, **flags,
+        )
+
+    return [
+        spec(
+            "component_insert",
+            "把一個零件檔（.shcad）插入組合件成為零組件。第一個零組件自動「固定」在原點；之後的預設放在既有零組件旁邊。"
+            "參數 path：零件檔的完整路徑；position／rotation／transform：位置（可省略）；name：名稱（可省略）；"
+            "fixed：是否固定（可省略）。回傳 data.component_id。",
+            "插入零組件",
+            _schema(
+                "path",
+                path={"type": "string", "minLength": 1, "description": "零件檔 (.shcad) 的完整路徑"},
+                name={"type": "string", "description": "零組件名稱（可省略，預設「檔名-1」）"},
+                fixed={"type": "boolean", "description": "是否固定（第一個零組件預設固定，其餘預設浮動）"},
+                **_POSE_PROPERTIES,
+            ),
+            _cmd_component_insert,
+        ),
+        spec(
+            "component_move",
+            "移動／旋轉浮動的零組件。結合會被遵守：零組件只會移到結合允許的位置中最接近目標的那個。"
+            "參數 component_id；position／rotation／transform：目標位姿。回傳實際位置 data.position 與是否達到目標。",
+            "移動零組件",
+            _schema("component_id", component_id=_COMPONENT_ID, **_POSE_PROPERTIES),
+            _cmd_component_move,
+        ),
+        spec(
+            "component_delete",
+            "從組合件刪除零組件（同時刪除用到它的結合與馬達）。參數 component_id。",
+            "刪除零組件",
+            _schema("component_id", component_id=_COMPONENT_ID),
+            _cmd_component_delete,
+        ),
+        spec(
+            "component_fix",
+            "把零組件設為「固定」：它不會再被結合推動，其他零組件相對它求解。參數 component_id。",
+            "固定零組件",
+            _schema("component_id", component_id=_COMPONENT_ID),
+            _cmd_component_fix,
+        ),
+        spec(
+            "component_float",
+            "把固定的零組件改成「浮動」，它可以被移動或被結合推動。參數 component_id。",
+            "浮動零組件",
+            _schema("component_id", component_id=_COMPONENT_ID),
+            _cmd_component_float,
+        ),
+        spec(
+            "component_suppress",
+            "抑制或解除抑制零組件（抑制時不顯示、不參與結合與干涉檢查）。參數 component_id；suppressed（預設 true）。",
+            "抑制零組件",
+            _schema(
+                "component_id",
+                component_id=_COMPONENT_ID,
+                suppressed={"type": "boolean", "default": True, "description": "true 抑制、false 解除"},
+            ),
+            _cmd_component_suppress,
+        ),
+        spec(
+            "component_rename",
+            "重新命名零組件。參數 component_id；name。",
+            "重新命名零組件",
+            _schema("component_id", "name", component_id=_COMPONENT_ID, name={"type": "string", "minLength": 1}),
+            _cmd_component_rename,
+        ),
+        spec(
+            "mate_add",
+            "在兩個參考之間加入結合並立即求解。type：coincident 重合（面–面、基準面–基準面、點–面、邊–邊…）、"
+            "parallel 平行、perpendicular 垂直、tangent 相切（平面–圓柱面）、concentric 同軸心（圓柱面或圓形邊的軸線）、"
+            "distance 距離（value：mm）、angle 角度（value：度）、lock 鎖定（兩個 kind=component 的參考）。"
+            "refs：兩個參考（見 schema）。alignment：aligned 同向、anti_aligned 反向、auto（預設，依目前位置判斷）。"
+            "flip：距離方向反轉。若與既有結合衝突會失敗並指出是哪一個結合。回傳 data.mate_id 與剩餘自由度。",
+            "新增結合",
+            _schema(
+                "type",
+                "refs",
+                type={"type": "string", "enum": list(MATE_TYPES), "description": "結合類型"},
+                refs={"type": "array", "items": _REF_SCHEMA, "minItems": 2, "maxItems": 2},
+                alignment={
+                    "type": "string",
+                    "enum": ["auto", "aligned", "anti_aligned"],
+                    "default": "auto",
+                    "description": "對齊方式：aligned 同向、anti_aligned 反向、auto 依目前位置",
+                },
+                value={"type": "number", "default": 0, "description": "距離（mm）或角度（度）"},
+                flip={"type": "boolean", "default": False, "description": "反轉距離方向"},
+                name={"type": "string", "description": "結合名稱（可省略）"},
+            ),
+            _cmd_mate_add,
+        ),
+        spec(
+            "mate_edit",
+            "修改結合的距離／角度值、反轉、對齊方式或名稱，並重新求解（衝突時會失敗並還原）。參數 mate_id。",
+            "編輯結合",
+            _schema(
+                "mate_id",
+                mate_id=_MATE_ID,
+                value={"type": "number", "description": "新的距離（mm）或角度（度）"},
+                flip={"type": "boolean"},
+                alignment={"type": "string", "enum": ["aligned", "anti_aligned", "auto"]},
+                name={"type": "string", "minLength": 1},
+            ),
+            _cmd_mate_edit,
+        ),
+        spec(
+            "mate_delete", "刪除結合。參數 mate_id。", "刪除結合",
+            _schema("mate_id", mate_id=_MATE_ID), _cmd_mate_delete,
+        ),
+        spec(
+            "mate_suppress",
+            "抑制或解除抑制結合。參數 mate_id；suppressed（預設 true）。",
+            "抑制結合",
+            _schema(
+                "mate_id",
+                mate_id=_MATE_ID,
+                suppressed={"type": "boolean", "default": True, "description": "true 抑制、false 解除"},
+            ),
+            _cmd_mate_suppress,
+        ),
+        spec(
+            "motor_add",
+            "為零組件加入旋轉馬達（動作研究用）。axis：旋轉軸，零組件上的圓柱面或圓形邊（kind=face／edge，index）。"
+            "speed：度／秒；start、end：角度範圍（度）。回傳 data.motor_id。",
+            "新增旋轉馬達",
+            _schema(
+                "component_id",
+                "axis",
+                component_id=_COMPONENT_ID,
+                axis={
+                    "type": "object",
+                    "description": "旋轉軸：{kind: face 或 edge, index: 編號}",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["face", "edge"]},
+                        "index": {"type": "integer"},
+                    },
+                    "required": ["kind", "index"],
+                },
+                speed={"type": "number", "default": 60, "description": "轉速（度／秒）"},
+                start={"type": "number", "default": 0, "description": "起始角度（度）"},
+                end={"type": "number", "default": 360, "description": "結束角度（度）"},
+                name={"type": "string"},
+            ),
+            _cmd_motor_add,
+        ),
+        spec(
+            "motor_edit", "修改旋轉馬達的轉速（度／秒）、起始與結束角度或名稱。參數 motor_id。", "編輯馬達",
+            _schema(
+                "motor_id",
+                motor_id={"type": "string"},
+                speed={"type": "number", "minimum": 0.001},
+                start={"type": "number"},
+                end={"type": "number"},
+                name={"type": "string"},
+            ),
+            _cmd_motor_edit,
+        ),
+        spec(
+            "motor_delete", "刪除旋轉馬達。參數 motor_id。", "刪除馬達",
+            _schema("motor_id", motor_id={"type": "string"}), _cmd_motor_delete,
+        ),
+        spec(
+            "assembly_rebuild",
+            "重新計算組合件：重新讀取零件檔（零件改過時會更新）並重新求解所有結合。",
+            "重新計算組合件",
+            _schema(), _cmd_assembly_rebuild,
+        ),
+        spec(
+            "assembly_info",
+            "回報組合件目前的狀態：零組件（位置、固定、自由度）、結合（狀態與錯誤）、總自由度與訊息。不會修改文件。",
+            "組合件資訊",
+            _schema(), _cmd_assembly_info,
+        ),
+        spec(
+            "interference_check",
+            "干涉檢查：找出體積互相重疊的零組件對。參數 tolerance：小於此體積（mm³）視為接觸、不算干涉。",
+            "干涉檢查",
+            _schema(
+                tolerance={"type": "number", "minimum": 0, "default": DEFAULT_TOLERANCE, "description": "體積門檻 (mm³)"}
+            ),
+            _cmd_interference_check,
+        ),
+        spec(
+            "component_geometry",
+            "列出零組件所用零件的面與邊（含編號、類型、中心、法線、半徑），用來選結合的參考。參數 component_id。",
+            "查詢零組件幾何",
+            _schema("component_id", component_id=_COMPONENT_ID),
+            _cmd_component_geometry,
+        ),
+    ]
+
+
+def register_commands(registry: CommandRegistry) -> None:
+    """Register the assembly commands and hook the solver into document rebuilds (idempotent)."""
+    install_hook()
+    for command in _specs():
+        try:
+            registry.register(command)
+        except DuplicateCommandError:
+            pass

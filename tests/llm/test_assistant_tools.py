@@ -49,8 +49,8 @@ def test_every_command_except_feature_add_is_one_tool_and_feature_add_has_one_pe
     toolset = build_toolset()
     names = set(toolset.names())
     for spec in default_registry().specs():
-        if spec.feature_type_variants:
-            assert spec.name not in names
+        if spec.feature_type_variants or spec.assembly_only:
+            assert spec.name not in names  # assembly commands are only offered to an assembly assistant
         else:
             assert spec.name in names
     type_names = {ft.name for ft in list_feature_types()}

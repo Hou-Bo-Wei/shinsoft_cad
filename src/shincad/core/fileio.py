@@ -19,7 +19,9 @@ __all__ = [
     "FORMAT_VERSION",
     "FileFormatError",
     "load_document",
+    "read_archive",
     "save_document",
+    "write_archive",
 ]
 
 FORMAT_NAME = "shincad"
@@ -68,10 +70,16 @@ def save_document(document: Document, path: str | os.PathLike) -> None:
     """Write ``document`` to ``path`` as a ``.shcad`` zip archive, atomically."""
     if not isinstance(document, Document):
         raise TypeError(f"save_document expects a Document, got {type(document).__name__}")
+    write_archive(path, _payload(document))
+
+
+def write_archive(path: str | os.PathLike, payload: dict[str, Any]) -> None:
+    """Write ``payload`` (JSON-safe) as ``document.json`` in a zip archive at ``path``, atomically.
+
+    The container shared by the project file (``.shcad``) and the assembly file (``.shasm``).
+    """
     target = Path(path)
-    payload = json.dumps(
-        _payload(document), ensure_ascii=False, indent=1, sort_keys=False
-    ).encode("utf-8")
+    data = json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=False).encode("utf-8")
 
     handle: BinaryIO | None = None
     tmp_name: str | None = None
@@ -86,7 +94,7 @@ def save_document(document: Document, path: str | os.PathLike) -> None:
         tmp_name = handle.name
         with handle:
             with zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(JSON_MEMBER, payload)
+                zf.writestr(JSON_MEMBER, data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, target)
@@ -140,8 +148,8 @@ def _read_member(zf: zipfile.ZipFile, name: str, file_path: Path) -> bytes:
         raise _fail_opening(file_path, f"讀取成員 {name} 失敗：{exc}") from exc
 
 
-def load_document(path: str | os.PathLike) -> Document:
-    """Load a ``.shcad`` zip archive into a rebuilt :class:`Document`."""
+def read_archive(path: str | os.PathLike, extension: str = FILE_EXTENSION) -> dict[str, Any]:
+    """The JSON object of ``document.json`` in the zip archive at ``path``; ``FileFormatError`` otherwise."""
     file_path = Path(path)
     if not file_path.is_file():
         raise _fail_opening(file_path, "找不到專案檔")
@@ -150,7 +158,7 @@ def load_document(path: str | os.PathLike) -> Document:
             raw = _read_member(zf, JSON_MEMBER, file_path)
     except zipfile.BadZipFile:
         raise _fail_opening(
-            file_path, f"此檔案不是有效的 {FILE_EXTENSION} 專案檔（不是合法的 zip）"
+            file_path, f"此檔案不是有效的 {extension} 專案檔（不是合法的 zip）"
         ) from None
     except FileFormatError:
         raise
@@ -167,6 +175,13 @@ def load_document(path: str | os.PathLike) -> Document:
         raise _fail_opening(file_path, f"{JSON_MEMBER} 內容不是有效的 JSON：{exc}") from None
     if not isinstance(data, dict):
         raise _fail_opening(file_path, f"{JSON_MEMBER} 的頂層內容必須是物件（object）")
+    return data
+
+
+def load_document(path: str | os.PathLike) -> Document:
+    """Load a ``.shcad`` zip archive into a rebuilt :class:`Document`."""
+    file_path = Path(path)
+    data = read_archive(file_path)
 
     fmt = data.get("format")
     if fmt != FORMAT_NAME:

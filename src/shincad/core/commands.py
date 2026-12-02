@@ -66,6 +66,9 @@ class CommandSpec:
     ``view_only``: the command only changes display state (``Document.view``):
     no rebuild, no undo entry, ``Document.notify_view`` instead of ``notify``.
 
+    ``assembly_only``: the command works on assembly documents; the part window's assistant does
+    not get it as a tool (``build_toolset(include_assembly=True)`` does).
+
     ``feature_type_variants``: the schema has a ``type`` property naming a
     feature type and a ``params`` object holding that type's parameters. Tool
     generators may then publish one variant per feature type, with ``type``
@@ -80,6 +83,7 @@ class CommandSpec:
     touches_files: bool = False
     feature_type_variants: bool = False
     view_only: bool = False
+    assembly_only: bool = False
 
     def get_schema(self) -> dict:
         """Resolve the schema; callables are invoked lazily."""
@@ -151,4 +155,20 @@ def default_registry() -> CommandRegistry:
         from shincad.core import builtin_commands
 
         builtin_commands.register_builtin_commands(registry)
+        _register_optional_commands(registry)
     return registry
+
+
+#: Packages above ``core`` in the dependency direction that add commands (imported by name, not statically).
+_COMMAND_PROVIDERS = ("shincad.assembly.commands",)
+
+
+def _register_optional_commands(target: CommandRegistry) -> None:
+    import importlib
+    import logging
+
+    for module_name in _COMMAND_PROVIDERS:
+        try:
+            importlib.import_module(module_name).register_commands(target)
+        except Exception:  # noqa: BLE001  (a broken optional package must not take the core commands down)
+            logging.getLogger("shincad.core").exception("command provider %r failed to load", module_name)

@@ -1,0 +1,222 @@
+"""Mouse interaction in the assembly view: hover, select, and drag components within their mates."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+
+import numpy as np
+from PySide6.QtCore import QObject, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
+
+from shincad.assembly.drag import DragError, DragSession
+from shincad.assembly.model import Assembly
+from shincad.gui.assembly.picking import AssemblyPickScene, local_mesh
+from shincad.gui.highlight import HOVER_COLOR, SELECT_COLOR, HighlightLayer
+from shincad.gui.pick_scene import View
+from shincad.gui.selection import Pick, SelectionModel
+from shincad.gui.viewport import ViewportWidget
+
+_logger = logging.getLogger("shincad.gui")
+
+#: Radians of rotation per pixel while turning a component with the mouse.
+ROTATE_PER_PIXEL = 0.012
+
+
+class AssemblyPicker(QObject):
+    """Selection of faces, edges, vertices and whole components, plus the drag tools."""
+
+    def __init__(self, viewport: ViewportWidget, selection: SelectionModel) -> None:
+        super().__init__(viewport)
+        self.viewport = viewport
+        self.selection = selection
+        self.scene = AssemblyPickScene()
+        self.enabled = True
+        #: "move" drags the grabbed point, "rotate" turns the component about its centre.
+        self.drag_tool = "move"
+        self.drag_enabled = True
+        #: ``() -> Assembly`` the drag solves against (set by the window).
+        self.assembly_source: Callable[[], Assembly] | None = None
+        #: Called with the poses of every component while dragging.
+        self.on_drag_poses: Callable[[dict[str, np.ndarray]], None] | None = None
+        #: Called with (component id, final pose) when the drag ends.
+        self.on_drag_finished: Callable[[str, np.ndarray], None] | None = None
+        self.on_drag_error: Callable[[str], None] | None = None
+        self.on_clear: list[Callable[[], None]] = []
+        #: ``(x, y_top) -> bool`` consulted first on a click; True means it took the click (placing a part).
+        self.click_override: Callable[[float, float], bool] | None = None
+        self._hover_target: Pick | None = None
+        self._drag: DragSession | None = None
+        self._drag_press: tuple[float, float] | None = None
+        self._drag_plane: tuple[np.ndarray, np.ndarray] | None = None
+        self._components: set[str] = set()
+        renderer = viewport.scene.renderer
+        self._hover_layer = HighlightLayer(renderer, HOVER_COLOR)
+        self._select_layer = HighlightLayer(renderer, SELECT_COLOR)
+        style = viewport.interaction_style
+        style.on_left_click = self._on_click
+        style.on_hover = self._on_hover
+        style.on_left_drag_begin = self._begin_drag
+        style.on_left_drag = self._drag_to
+        style.on_left_drag_end = self._end_drag
+        self._style = style
+        self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), viewport)
+        self._escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._escape.activated.connect(self._on_escape)
+        selection.changed.connect(self._update_selection_layer)
+
+    # -- content -----------------------------------------------------------------------------
+
+    def refresh(self, shapes: dict, poses: dict[str, np.ndarray]) -> None:
+        """Rebuild what can be picked from the drawn components."""
+        items = []
+        for cid, shape in shapes.items():
+            if shape is None or cid not in poses:
+                continue
+            try:
+                items.append((cid, local_mesh(shape), poses[cid]))
+            except Exception:  # noqa: BLE001  (picking must never break the display)
+                _logger.exception("could not prepare component %s for picking", cid)
+        self.scene.set_components(items)
+        self._components = {cid for cid, _, _ in items}
+        self.selection.retain(self._still_valid)
+        self._hover_target = None
+        self._draw_hover()
+        self._update_selection_layer()
+
+    def _still_valid(self, pick: Pick) -> bool:
+        if pick.kind == "component":
+            return pick.key in self._components
+        return self.scene.to_global_pick(pick) is not None
+
+    # -- picking -------------------------------------------------------------------------------
+
+    def pick_at(self, x: float, y_top: float) -> Pick | None:
+        view = View(self.viewport.scene.renderer)
+        return self.scene.pick_component(view, x, view.height - 1 - y_top)
+
+    def _safe_pick(self, x: float, y_top: float) -> Pick | None:
+        try:
+            return self.pick_at(x, y_top)
+        except Exception:  # noqa: BLE001
+            _logger.exception("picking failed")
+            return None
+
+    def _on_hover(self, x: float, y_top: float) -> None:
+        if self.enabled and self._drag is None:
+            self.set_hover(self._safe_pick(x, y_top))
+
+    def set_hover(self, pick: Pick | None) -> None:
+        if pick == self._hover_target:
+            return
+        self._hover_target = pick
+        self._draw_hover()
+
+    def _draw_hover(self) -> None:
+        target = self._hover_target
+        shown = target if target is not None and target not in self.selection else None
+        self._hover_layer.set_geometry([] if shown is None else [self.scene.geometry_of(shown)])
+        self.viewport.render()
+
+    def _on_click(self, x: float, y_top: float) -> None:
+        if self.click_override is not None and self.click_override(x, y_top):
+            return
+        if self.enabled:
+            self.click(self._safe_pick(x, y_top), ctrl=self._style.control_down())
+
+    def click(self, pick: Pick | None, *, ctrl: bool = False) -> None:
+        """Apply a click on ``pick`` (None = empty space) to the selection."""
+        if pick is None:
+            if not ctrl:
+                self.selection.clear()
+                self._announce_clear()
+        elif ctrl:
+            self.selection.toggle(pick)
+        else:
+            self.selection.set([pick])
+
+    def _on_escape(self) -> None:
+        if self.enabled:
+            self.selection.clear()
+            self._announce_clear()
+
+    def _announce_clear(self) -> None:
+        for callback in list(self.on_clear):
+            callback()
+
+    def _update_selection_layer(self) -> None:
+        if self.enabled:
+            self._select_layer.set_geometry([self.scene.geometry_of(p) for p in self.selection.items()])
+        self._draw_hover()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self._escape.setEnabled(enabled)
+        if not enabled:
+            self.set_hover(None)
+            self._select_layer.set_geometry([])
+        else:
+            self._update_selection_layer()
+        self.viewport.render()
+
+    # -- dragging components ----------------------------------------------------------------------
+
+    @property
+    def dragging(self) -> bool:
+        return self._drag is not None
+
+    def _begin_drag(self, x: float, y_top: float) -> bool:
+        if not (self.enabled and self.drag_enabled) or self.assembly_source is None:
+            return False
+        view = View(self.viewport.scene.renderer)
+        hit = self.scene.face_point_of(view, x, view.height - 1 - y_top)
+        if hit is None:
+            return False
+        cid, point = hit
+        try:
+            self._drag = DragSession(self.assembly_source(), cid, np.array(point))
+        except DragError as exc:
+            if self.on_drag_error is not None:
+                self.on_drag_error(str(exc))
+            return False
+        self._drag_press = (x, view.height - 1 - y_top)
+        origin = np.array(point)
+        self._drag_plane = (origin, view.direction.copy())
+        self.set_hover(None)
+        return True
+
+    def _drag_to(self, x: float, y_top: float) -> None:
+        drag = self._drag
+        if drag is None:
+            return
+        view = View(self.viewport.scene.renderer)
+        y = view.height - 1 - y_top
+        try:
+            if self.drag_tool == "rotate":
+                assert self._drag_press is not None
+                dx, dy = x - self._drag_press[0], y - self._drag_press[1]
+                camera = self.viewport.scene.renderer.GetActiveCamera()
+                up = np.array(camera.GetViewUp(), dtype=float)
+                right = np.cross(view.direction, up)
+                right /= np.linalg.norm(right)
+                poses = drag.rotate_by(ROTATE_PER_PIXEL * (dx * up - dy * right))
+            else:
+                assert self._drag_plane is not None
+                origin, normal = self._drag_plane
+                ray_origin, ray_dir = view.ray(x, y)
+                denominator = float(ray_dir @ normal)
+                if abs(denominator) < 1e-9:
+                    return
+                target = ray_origin + ray_dir * float((origin - ray_origin) @ normal / denominator)
+                poses = drag.drag_to(target)
+        except Exception:  # noqa: BLE001  (a failed step just leaves the component where it was)
+            _logger.exception("drag step failed")
+            return
+        if self.on_drag_poses is not None:
+            self.on_drag_poses(poses)
+
+    def _end_drag(self) -> None:
+        drag, self._drag = self._drag, None
+        self._drag_plane = self._drag_press = None
+        if drag is not None and self.on_drag_finished is not None:
+            self.on_drag_finished(drag.component_id, drag.final_pose)

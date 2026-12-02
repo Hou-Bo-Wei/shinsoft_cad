@@ -368,6 +368,11 @@ class Document:
         # Display state saved with the file but outside the undo history:
         # ``{"hidden": [datum token or reference feature id, ...]}``.
         self.view: dict[str, Any] = {"hidden": []}
+        #: Assembly content (components, mates, motors) as plain JSON, or None for a part document.
+        #: Typed access lives in ``shincad.assembly.model``; keeping it a dict makes undo snapshots free.
+        self.assembly_data: dict[str, Any] | None = None
+        #: Derived, never serialized (assembly solve status, warnings ...), refreshed by the rebuild hooks.
+        self.runtime: dict[str, Any] = {}
 
     def _all_ids(self) -> set[str]:
         ids: set[str] = set()
@@ -375,6 +380,11 @@ class Document:
             ids.add(part.id)
             for feature in part.features:
                 ids.add(feature.id)
+        if self.assembly_data is not None:
+            for key in ("components", "mates", "motors"):
+                for item in self.assembly_data.get(key, []):
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        ids.add(item["id"])
         return ids
 
     def _bump_counters_to_cover_existing_ids(self) -> None:
@@ -433,9 +443,15 @@ class Document:
                 return part
         raise KeyError(f"unknown part id: {part_id!r}")
 
+    #: Called with the document at the end of every ``rebuild_all`` (the assembly package adds its solver here).
+    rebuild_hooks: list[Callable[["Document"], None]] = []
+
     def rebuild_all(self) -> dict[str, RebuildResult]:
-        """Rebuild every part, keyed by part id."""
-        return {part.id: part.rebuild() for part in self.parts}
+        """Rebuild every part, keyed by part id (and refresh derived assembly state)."""
+        results = {part.id: part.rebuild() for part in self.parts}
+        for hook in list(Document.rebuild_hooks):
+            hook(self)
+        return results
 
     def to_dict(self, *, with_view: bool = False) -> dict[str, Any]:
         """JSON-safe dict; counters survive roundtrips so ids never repeat.
@@ -449,6 +465,8 @@ class Document:
             "counters": dict(self._counters.by_prefix),
             "parts": [part.to_dict() for part in self.parts],
         }
+        if self.assembly_data is not None:
+            data["assembly"] = copy.deepcopy(self.assembly_data)
         if with_view and self.view["hidden"]:
             data["view"] = copy.deepcopy(self.view)
         return data
@@ -518,6 +536,11 @@ class Document:
             document.parts.append(part)
         document._bump_counters_to_cover_existing_ids()
         document.view = cls._view_from_dict(d.get("view"))
+        assembly = d.get("assembly")
+        if assembly is not None:
+            if not isinstance(assembly, dict):
+                raise ValueError("document record: assembly must be an object")
+            document.assembly_data = copy.deepcopy(assembly)
         return document
 
     def load_state(self, d: dict[str, Any]) -> None:
@@ -526,6 +549,7 @@ class Document:
         self.name = replacement.name
         self.parts = replacement.parts
         self._counters = replacement._counters
+        self.assembly_data = replacement.assembly_data
         # the display state is not part of snapshots; ``self.view`` stays
 
     def add_listener(self, cb: Callable[[Document], None]) -> None:

@@ -1,0 +1,520 @@
+"""Mate solver for rigid bodies (6 DOF each), pure numpy.
+
+Every body has a 4x4 pose (body-local to world). A :class:`Constraint` ties a geometric
+:class:`Entity` of one body (``-1`` = the world) to an entity of another one and contributes
+residuals that are zero when the mate is satisfied. :func:`solve` runs Levenberg-Marquardt on
+the poses of the non-fixed bodies (translation plus a rotation vector applied from the left each
+step, so there is no rotation-vector singularity). :func:`analyze` counts the remaining degrees
+of freedom from the rank of the Jacobian, and :func:`diagnose` names the mate that cannot be
+satisfied together with the ones before it.
+
+Conventions: plane normals point out of the material; ``aligned`` means "same direction".
+Distances are mm, angles degrees (in the constraint ``value``), radians internally.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from shincad.assembly.poses import rotation_exp
+
+__all__ = [
+    "Body",
+    "BodyDof",
+    "Constraint",
+    "Diagnosis",
+    "DofReport",
+    "Entity",
+    "MATE_KINDS",
+    "SolveResult",
+    "analyze",
+    "diagnose",
+    "drag_pose",
+    "drag_point",
+    "mate_is_valid",
+    "solve",
+]
+
+#: Residual tolerance (mm / unitless) under which a mate counts as satisfied.
+SATISFIED_TOL = 1e-6
+_SOLVE_TOL = 1e-9
+_FD_EPS = 1e-6
+_RANK_TOL = 1e-6
+_HOLD_TURN = 1.0
+_HOLD_SLIDE = 1e-3
+_RANK_ORDER = {"plane": 0, "line": 1, "point": 2}
+
+
+@dataclass
+class Entity:
+    """Geometry a mate refers to, in the coordinates of its body.
+
+    ``plane``: ``point`` on the plane, ``direction`` = outward normal. ``line``: ``point`` and
+    ``direction`` (an axis, optionally of a cylinder/circle with ``radius``). ``point``.
+    """
+
+    kind: str
+    point: np.ndarray
+    direction: np.ndarray | None = None
+    radius: float | None = None
+
+    def __post_init__(self) -> None:
+        self.point = np.asarray(self.point, dtype=float)
+        if self.direction is not None:
+            d = np.asarray(self.direction, dtype=float)
+            norm = float(np.linalg.norm(d))
+            self.direction = d / norm if norm > 1e-15 else d
+        if self.kind not in _RANK_ORDER:
+            raise ValueError(f"未知的幾何類型 {self.kind!r}")
+        if self.kind != "point" and self.direction is None:
+            raise ValueError(f"{self.kind} 需要方向")
+
+
+@dataclass
+class Body:
+    id: str
+    pose: np.ndarray
+    fixed: bool = False
+
+
+@dataclass
+class Constraint:
+    """One mate. ``a``/``b`` are body indices (``-1`` = world, entity then in world coordinates)."""
+
+    id: str
+    type: str
+    a: int
+    b: int
+    ea: Entity | None = None
+    eb: Entity | None = None
+    value: float = 0.0
+    flip: bool = False
+    aligned: bool = True
+    relative: np.ndarray | None = None  # lock: pose of b in the frame of a
+
+
+#: type -> allowed (kind, kind) pairs (unordered).
+MATE_KINDS: dict[str, set[frozenset[str]]] = {
+    "coincident": {
+        frozenset(p)
+        for p in (("plane",), ("plane", "line"), ("plane", "point"), ("line",), ("line", "point"), ("point",))
+    },
+    "parallel": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
+    "perpendicular": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
+    "tangent": {frozenset(("plane", "line"))},
+    "concentric": {frozenset(("line",))},
+    "distance": {
+        frozenset(p)
+        for p in (("plane",), ("plane", "line"), ("plane", "point"), ("line",), ("line", "point"), ("point",))
+    },
+    "angle": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
+    "lock": set(),
+}
+
+
+def mate_is_valid(mate_type: str, kind_a: str | None, kind_b: str | None) -> bool:
+    """True when ``mate_type`` can join entities of these kinds (lock needs none)."""
+    if mate_type == "lock":
+        return True
+    pairs = MATE_KINDS.get(mate_type)
+    if not pairs or kind_a is None or kind_b is None:
+        return False
+    return frozenset((kind_a, kind_b)) in pairs
+
+
+# ---------------------------------------------------------------------------
+# residuals
+
+
+def _world(entity: Entity, pose: np.ndarray | None) -> tuple[np.ndarray, np.ndarray | None]:
+    if pose is None:
+        return entity.point, entity.direction
+    rot = pose[:3, :3]
+    direction = None if entity.direction is None else rot @ entity.direction
+    return rot @ entity.point + pose[:3, 3], direction
+
+
+def _soft_norm(vector: np.ndarray) -> float:
+    return math.sqrt(float(vector @ vector) + 1e-18)
+
+
+def _pose_of(poses: Sequence[np.ndarray], index: int) -> np.ndarray | None:
+    return None if index < 0 else poses[index]
+
+
+def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
+    """Residual vector of ``c`` (zero when satisfied); its length depends only on the mate."""
+    pose_a, pose_b = _pose_of(poses, c.a), _pose_of(poses, c.b)
+    if c.type == "lock":
+        base_a = np.eye(4) if pose_a is None else pose_a
+        base_b = np.eye(4) if pose_b is None else pose_b
+        assert c.relative is not None
+        return (base_b[:3] - (base_a @ c.relative)[:3]).ravel()
+    assert c.ea is not None and c.eb is not None
+    ea, eb, pa, pb = c.ea, c.eb, pose_a, pose_b
+    if _RANK_ORDER[ea.kind] > _RANK_ORDER[eb.kind]:
+        ea, eb, pa, pb = eb, ea, pb, pa
+    p1, d1 = _world(ea, pa)
+    p2, d2 = _world(eb, pb)
+    sign = 1.0 if c.aligned else -1.0
+    kinds = (ea.kind, eb.kind)
+    delta = p2 - p1
+    gap = -c.value if c.flip else c.value
+    t = c.type
+    if t in ("coincident", "concentric"):
+        if kinds == ("plane", "plane"):
+            return np.concatenate([d1 - sign * d2, [d1 @ delta]])
+        if kinds == ("plane", "line"):
+            return np.array([d1 @ d2, d1 @ delta])
+        if kinds == ("plane", "point"):
+            return np.array([d1 @ delta])
+        if kinds == ("line", "line"):
+            return np.concatenate([d1 - sign * d2, np.cross(d1, delta)])
+        if kinds == ("line", "point"):
+            return np.cross(d1, delta)
+        return delta
+    if t == "parallel":
+        if kinds == ("plane", "line"):
+            return np.array([d1 @ d2])
+        return d1 - sign * d2
+    if t == "perpendicular":
+        if kinds == ("plane", "line"):
+            return np.cross(d1, d2)
+        return np.array([d1 @ d2])
+    if t == "tangent":
+        radius = eb.radius if eb.radius is not None else 0.0
+        return np.array([d1 @ d2, d1 @ delta - sign * radius])
+    if t == "distance":
+        if kinds == ("plane", "plane"):
+            return np.concatenate([d1 - sign * d2, [d1 @ delta - gap]])
+        if kinds == ("plane", "line"):
+            return np.array([d1 @ d2, d1 @ delta - gap])
+        if kinds == ("plane", "point"):
+            return np.array([d1 @ delta - gap])
+        if kinds == ("line", "line"):
+            return np.concatenate([d1 - sign * d2, [_soft_norm(np.cross(d1, delta)) - abs(gap)]])
+        if kinds == ("line", "point"):
+            return np.array([_soft_norm(np.cross(d1, delta)) - abs(gap)])
+        return np.array([_soft_norm(delta) - abs(gap)])
+    if t == "angle":
+        theta = math.radians(c.value)
+        if kinds == ("plane", "line"):
+            return np.array([d1 @ d2 - math.sin(theta)])
+        return np.array([d1 @ (sign * d2) - math.cos(theta)])
+    raise ValueError(f"未知的結合類型 {c.type!r}")
+
+
+# ---------------------------------------------------------------------------
+# core Levenberg-Marquardt
+
+
+@dataclass
+class SolveResult:
+    poses: list[np.ndarray]
+    converged: bool
+    max_residual: float
+    iterations: int
+    #: constraint id -> largest absolute residual
+    residuals: dict[str, float] = field(default_factory=dict)
+
+
+Extra = Callable[[Sequence[np.ndarray]], np.ndarray]
+
+
+def _stack(constraints: Sequence[Constraint], extras: Sequence[Extra], poses: Sequence[np.ndarray]) -> np.ndarray:
+    parts = [residual(c, poses) for c in constraints]
+    parts.extend(extra(poses) for extra in extras)
+    return np.concatenate(parts) if parts else np.zeros(0)
+
+
+def _moved(poses: Sequence[np.ndarray], free: Sequence[int], step: np.ndarray) -> list[np.ndarray]:
+    out = list(poses)
+    for slot, index in enumerate(free):
+        delta = step[6 * slot : 6 * slot + 6]
+        pose = out[index].copy()
+        pose[:3, :3] = rotation_exp(delta[3:]) @ pose[:3, :3]
+        pose[:3, 3] = pose[:3, 3] + delta[:3]
+        out[index] = pose
+    return out
+
+
+def _jacobian(
+    fun: Callable[[Sequence[np.ndarray]], np.ndarray],
+    poses: Sequence[np.ndarray],
+    free: Sequence[int],
+    base: np.ndarray,
+    *,
+    central: bool = False,
+    eps: float = _FD_EPS,
+) -> np.ndarray:
+    n = 6 * len(free)
+    jac = np.zeros((base.size, n))
+    for k in range(n):
+        step = np.zeros(n)
+        step[k] = eps
+        plus = fun(_moved(poses, free, step))
+        if central:
+            minus = fun(_moved(poses, free, -step))
+            jac[:, k] = (plus - minus) / (2.0 * eps)
+        else:
+            jac[:, k] = (plus - base) / eps
+    return jac
+
+
+def _levenberg_marquardt(
+    fun: Callable[[Sequence[np.ndarray]], np.ndarray],
+    poses: list[np.ndarray],
+    free: list[int],
+    *,
+    max_iter: int,
+    tol: float,
+) -> tuple[list[np.ndarray], np.ndarray, int]:
+    r = fun(poses)
+    n = 6 * len(free)
+    if n == 0 or r.size == 0:
+        return poses, r, 0
+    lam = 1e-3
+    iterations = 0
+    for iterations in range(1, max_iter + 1):
+        if float(np.max(np.abs(r))) < tol:
+            iterations -= 1
+            break
+        jac = _jacobian(fun, poses, free, r)
+        grad = jac.T @ r
+        hess = jac.T @ jac
+        cost = 0.5 * float(r @ r)
+        accepted = False
+        for _ in range(14):
+            try:
+                step = np.linalg.solve(hess + lam * np.eye(n), -grad)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            trial = _moved(poses, free, step)
+            trial_r = fun(trial)
+            if 0.5 * float(trial_r @ trial_r) < cost:
+                poses, r = trial, trial_r
+                lam = max(lam * 0.3, 1e-12)
+                accepted = True
+                break
+            lam *= 10.0
+        if not accepted:
+            break
+    return poses, r, iterations
+
+
+def _result(
+    poses: list[np.ndarray], constraints: Sequence[Constraint], extras: Sequence[Extra], iterations: int
+) -> SolveResult:
+    residuals = {c.id: float(np.max(np.abs(residual(c, poses)), initial=0.0)) for c in constraints}
+    worst = max(residuals.values(), default=0.0)
+    for extra in extras:
+        worst = max(worst, float(np.max(np.abs(extra(poses)), initial=0.0)))
+    return SolveResult(poses, worst < SATISFIED_TOL, worst, iterations, residuals)
+
+
+def solve(
+    bodies: Sequence[Body],
+    constraints: Sequence[Constraint],
+    extras: Sequence[Extra] = (),
+    *,
+    max_iter: int = 100,
+    tol: float = _SOLVE_TOL,
+) -> SolveResult:
+    """Move the non-fixed bodies so every constraint holds; the input poses are not modified."""
+    poses = [b.pose.copy() for b in bodies]
+    free = [i for i, b in enumerate(bodies) if not b.fixed]
+
+    def fun(p: Sequence[np.ndarray]) -> np.ndarray:
+        return _stack(constraints, extras, p)
+
+    poses, _, iterations = _levenberg_marquardt(fun, poses, free, max_iter=max_iter, tol=tol)
+    return _result(poses, constraints, extras, iterations)
+
+
+# ---------------------------------------------------------------------------
+# dragging
+
+
+def _drag(
+    bodies: Sequence[Body],
+    constraints: Sequence[Constraint],
+    soft: Extra,
+    extras: Sequence[Extra],
+    mate_weight: float,
+    exempt: int | None = None,
+) -> SolveResult:
+    start = [b.pose.copy() for b in bodies]
+    free = [i for i, b in enumerate(bodies) if not b.fixed]
+
+    def fun(p: Sequence[np.ndarray]) -> np.ndarray:
+        hard = _stack(constraints, extras, p) * mate_weight
+        # A pull back to where everything was keeps the bodies that are not dragged still. Turning is
+        # priced much higher than sliding, so a free component follows the mouse by translating
+        # instead of tilting about a far-away point.
+        hold = (
+            np.concatenate(
+                [
+                    np.concatenate([_HOLD_TURN * (p[i][:3, :3] - start[i][:3, :3]).ravel(),
+                                    _HOLD_SLIDE * (p[i][:3, 3] - start[i][:3, 3])])
+                    for i in free
+                    if i != exempt
+                ]
+            )
+            if any(i != exempt for i in free)
+            else np.zeros(0)
+        )
+        return np.concatenate([hard, soft(p), hold])
+
+    poses, _, _ = _levenberg_marquardt(fun, start, free, max_iter=25, tol=1e-7)
+    # project back onto the mates exactly; the drag residual no longer takes part
+    polished = [Body(b.id, poses[i], b.fixed) for i, b in enumerate(bodies)]
+    return solve(polished, constraints, extras, max_iter=40)
+
+
+def drag_point(
+    bodies: Sequence[Body],
+    constraints: Sequence[Constraint],
+    index: int,
+    local_point: Sequence[float],
+    target: Sequence[float],
+    extras: Sequence[Extra] = (),
+    *,
+    mate_weight: float = 30.0,
+) -> SolveResult:
+    """Pull ``local_point`` of body ``index`` toward the world point ``target`` within the mates."""
+    local = np.asarray(local_point, dtype=float)
+    goal = np.asarray(target, dtype=float)
+
+    def soft(p: Sequence[np.ndarray]) -> np.ndarray:
+        return p[index][:3, :3] @ local + p[index][:3, 3] - goal
+
+    return _drag(bodies, constraints, soft, extras, mate_weight)
+
+
+def drag_pose(
+    bodies: Sequence[Body],
+    constraints: Sequence[Constraint],
+    index: int,
+    target: np.ndarray,
+    extras: Sequence[Extra] = (),
+    *,
+    mate_weight: float = 30.0,
+) -> SolveResult:
+    """Pull body ``index`` toward the pose ``target`` (rotation and position) within the mates."""
+    goal = np.asarray(target, dtype=float)[:3]
+
+    def soft(p: Sequence[np.ndarray]) -> np.ndarray:
+        return (p[index][:3] - goal).ravel()
+
+    return _drag(bodies, constraints, soft, extras, mate_weight, exempt=index)
+
+
+# ---------------------------------------------------------------------------
+# degrees of freedom and conflicts
+
+
+@dataclass
+class BodyDof:
+    id: str
+    dof: int
+    rotational: int
+    translational: int
+    #: "fixed" | "fully_defined" | "under_defined"
+    status: str
+
+
+@dataclass
+class DofReport:
+    total: int
+    rank: int
+    bodies: dict[str, BodyDof]
+    #: motion basis of the free bodies: columns are unit (dx, dy, dz, wx, wy, wz) per body slot
+    null_space: np.ndarray
+    free: list[int]
+    redundant: list[str] = field(default_factory=list)
+
+
+def _rank(jac: np.ndarray) -> tuple[int, np.ndarray, np.ndarray]:
+    if jac.size == 0:
+        return 0, np.zeros(0), np.eye(jac.shape[1])
+    _, sv, vt = np.linalg.svd(jac, full_matrices=True)
+    rank = int(np.sum(sv > _RANK_TOL * max(1.0, float(sv[0]))))
+    return rank, sv, vt
+
+
+def analyze(
+    bodies: Sequence[Body],
+    constraints: Sequence[Constraint],
+    extras: Sequence[Extra] = (),
+    *,
+    find_redundant: bool = False,
+) -> DofReport:
+    """Degrees of freedom of every body at the current poses (call after :func:`solve`)."""
+    poses = [b.pose for b in bodies]
+    free = [i for i, b in enumerate(bodies) if not b.fixed]
+
+    def fun(p: Sequence[np.ndarray]) -> np.ndarray:
+        return _stack(constraints, extras, p)
+
+    base = fun(poses)
+    n = 6 * len(free)
+    jac = _jacobian(fun, poses, free, base, central=True, eps=1e-5) if n else np.zeros((base.size, 0))
+    rank, _, vt = _rank(jac) if n else (0, np.zeros(0), np.zeros((0, 0)))
+    null = vt[rank:].T if n else np.zeros((0, 0))
+    report: dict[str, BodyDof] = {}
+    for slot, index in enumerate(free):
+        rows = null[6 * slot : 6 * slot + 6, :]
+        dof = _matrix_rank(rows)
+        rotational = _matrix_rank(rows[3:6, :])
+        status = "fully_defined" if dof == 0 else "under_defined"
+        report[bodies[index].id] = BodyDof(bodies[index].id, dof, rotational, dof - rotational, status)
+    for b in bodies:
+        if b.fixed:
+            report[b.id] = BodyDof(b.id, 0, 0, 0, "fixed")
+    redundant: list[str] = []
+    if find_redundant and constraints and n:
+        for skip, c in enumerate(constraints):
+            rest = [k for k in constraints if k is not c]
+            sub = _jacobian(lambda p, rest=rest: _stack(rest, extras, p), poses, free, _stack(rest, extras, poses), central=True, eps=1e-5)
+            if _rank(sub)[0] == rank:
+                redundant.append(c.id)
+    return DofReport(n - rank, rank, report, null, free, redundant)
+
+
+def _matrix_rank(matrix: np.ndarray) -> int:
+    if matrix.size == 0:
+        return 0
+    sv = np.linalg.svd(matrix, compute_uv=False)
+    return int(np.sum(sv > 1e-6))
+
+
+@dataclass
+class Diagnosis:
+    ok: bool
+    #: id of the first mate that cannot hold together with the ones before it
+    conflict: str | None = None
+    #: ids of the earlier mates that touch the same bodies as the conflicting one
+    related: list[str] = field(default_factory=list)
+
+
+def diagnose(bodies: Sequence[Body], constraints: Sequence[Constraint]) -> Diagnosis:
+    """Add the mates one by one (in order) and report the first one that cannot be satisfied."""
+    full = solve(bodies, constraints)
+    if full.converged:
+        return Diagnosis(True)
+    accepted: list[Constraint] = []
+    for c in constraints:
+        trial = [*accepted, c]
+        if not solve(bodies, trial).converged:
+            touched = {c.a, c.b} - {-1}
+            related = [k.id for k in accepted if touched & {k.a, k.b}]
+            return Diagnosis(False, c.id, related)
+        accepted.append(c)
+    # each prefix solved but the whole did not (local minimum): blame the last mate
+    last = constraints[-1]
+    return Diagnosis(False, last.id, [k.id for k in constraints[:-1] if {last.a, last.b} & {k.a, k.b} - {-1}])

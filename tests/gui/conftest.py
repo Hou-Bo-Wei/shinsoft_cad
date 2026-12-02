@@ -7,8 +7,13 @@ offscreen vtkRenderWindow and are unaffected by the Qt platform.
 """
 
 import os
+import sys
+from pathlib import Path
 
 import pytest
+
+# assembly tests (engine and GUI) share their part builders
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assembly"))
 
 if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
     del os.environ["QT_QPA_PLATFORM"]
@@ -41,3 +46,13 @@ def _chat_panel_never_reads_real_settings(monkeypatch):
         return
     monkeypatch.setattr(chat_panel, "_default_key_check", lambda: False)
     monkeypatch.setattr(chat_panel, "_default_model_name", lambda: "")
+
+
+@pytest.fixture(autouse=True)
+def _new_document_dialog_never_blocks(monkeypatch):
+    """The 新建 dialog is modal; tests that trigger the new action get a part unless they choose otherwise."""
+    try:
+        from shincad.gui import windows
+    except ImportError:
+        return
+    monkeypatch.setattr(windows, "ask_new_kind", lambda parent: "part")

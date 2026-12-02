@@ -249,6 +249,7 @@ class Session:
             for feature_id, status in part.statuses.items():
                 if status.state == "error":
                     warnings.append(f"{part.id}/{feature_id}: {status.message}")
+        warnings.extend(self.document.runtime.get("warnings", []))
         return warnings
 
     # -- undo / redo -----------------------------------------------------------

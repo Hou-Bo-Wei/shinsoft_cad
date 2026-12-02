@@ -133,7 +133,8 @@ class Scene:
         specular: float = 0.4,
         specular_power: int = 40,
         edge_line_width: float = 1.2,
-    ) -> None:
+    ) -> tuple[vtk.vtkActor, vtk.vtkActor]:
+        """Add ``shape`` to the scene; returns its (surface, edge) actors (an assembly moves them)."""
         vertices, triangles = tessellate(shape, tolerance, angular_tolerance)
         poly = to_polydata(vertices, triangles)
 
@@ -181,6 +182,25 @@ class Scene:
         self._edge_actors.append(edge_actor)
         self._apply_appearance()
         self.update_datum_size()
+        return actor, edge_actor
+
+    def remove_shape_actors(self, surface_actor: vtk.vtkActor, edge_actor: vtk.vtkActor) -> None:
+        """Take one shape added by ``show_shape`` out of the scene again."""
+        for actor in (surface_actor, edge_actor):
+            self.renderer.RemoveActor(actor)
+            if actor in self._actors:
+                self._actors.remove(actor)
+        if surface_actor in self._surface_actors:
+            self._surface_actors.remove(surface_actor)
+        if edge_actor in self._edge_actors:
+            self._edge_actors.remove(edge_actor)
+        self._base_looks.pop(id(surface_actor), None)
+
+    def set_shape_color(self, surface_actor: vtk.vtkActor, color: tuple[float, float, float]) -> None:
+        """Change the base colour of one shape (hover/selection of whole components, interference marks)."""
+        _, specular = self._base_looks.get(id(surface_actor), (color, 0.4))
+        self._base_looks[id(surface_actor)] = (tuple(color), specular)
+        self._apply_appearance()
 
     def clear(self) -> None:
         for actor in list(self._actors):

@@ -652,6 +652,14 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self.on_hover: Callable[[float, float], None] | None = None
         #: ``f()`` when the user starts to use the camera with the mouse (cancels a view animation).
         self.on_camera_input: Callable[[], None] | None = None
+        #: Left-button drags (assembly: move a component). ``on_left_drag_begin(x, y)`` gets the press
+        #: position (y from the top) once the mouse has moved past the click threshold and returns
+        #: True to take the drag; then ``on_left_drag(x, y)`` follows every move and ``on_left_drag_end()``
+        #: ends it (no click is reported). Without a begin hook a left drag does nothing, as before.
+        self.on_left_drag_begin: Callable[[float, float], bool] | None = None
+        self.on_left_drag: Callable[[float, float], None] | None = None
+        self.on_left_drag_end: Callable[[], None] | None = None
+        self._left_drag_state: str | None = None  # None | "declined" | "active"
         self._drag_mode: str | None = None
         self._last_pos: tuple[int, int] | None = None
         # Press positions are tracked per button so mixed presses (e.g.
@@ -730,8 +738,33 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         """True while Ctrl is held (for click callbacks)."""
         return bool(self._interactor is not None and self._interactor.GetControlKey())
 
+    def _left_drag_move(self) -> bool:
+        """Handle a mouse move while the left button is down; True when a custom drag consumed it."""
+        press = self._press_pos.get("left")
+        if self.on_left_drag_begin is None or press is None or self._interactor is None:
+            return False
+        if self._left_drag_state == "declined":
+            return False
+        x, _ = self._interactor.GetEventPosition()
+        y_top = _event_y_top(self._interactor)
+        if self._left_drag_state is None:
+            current = tuple(self._interactor.GetEventPosition())
+            if math.dist(current, press) <= self.DRAG_THRESHOLD_PX:
+                return True
+            height = self._interactor.GetRenderWindow().GetSize()[1]
+            if self.on_left_drag_begin(press[0], height - 1 - press[1]):
+                self._left_drag_state = "active"
+            else:
+                self._left_drag_state = "declined"
+                return False
+        if self.on_left_drag is not None:
+            self.on_left_drag(x, y_top)
+        return True
+
     def _on_mouse_move(self, obj: vtk.vtkObject, event: str) -> None:
         if self._drag_mode is None:
+            if self._left_drag_move():
+                return
             if self.on_hover is not None and self._interactor is not None and not self._press_pos:
                 self.on_hover(self._interactor.GetEventPosition()[0], _event_y_top(self._interactor))
             return
@@ -772,6 +805,7 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self._wheel(True)
 
     def _on_left_press(self, obj: vtk.vtkObject, event: str) -> None:
+        self._left_drag_state = None
         self._press_pos["left"] = tuple(self._interactor.GetEventPosition())  # type: ignore[union-attr]
         if self.on_double_click is not None and self._interactor.GetRepeatCount() > 0:  # type: ignore[union-attr]
             x, _ = self._interactor.GetEventPosition()  # type: ignore[union-attr]
@@ -788,6 +822,12 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
             callback(end_pos[0], _event_y_top(self._interactor))
 
     def _on_left_release(self, obj: vtk.vtkObject, event: str) -> None:
+        state, self._left_drag_state = self._left_drag_state, None
+        if state == "active":
+            self._press_pos.pop("left", None)
+            if self.on_left_drag_end is not None:
+                self.on_left_drag_end()
+            return
         self._dispatch_release("on_left_click", "left")
 
     def _on_right_press(self, obj: vtk.vtkObject, event: str) -> None:

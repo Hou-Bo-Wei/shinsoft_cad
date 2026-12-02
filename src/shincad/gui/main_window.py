@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 import shincad
 from shincad.core.solid_features import HOLE_SIZES
+from shincad.gui import windows
 from shincad.gui.actions import make_action
 from shincad.gui.command_manager import CommandGroup, CommandManager, CommandMenu, CommandStack
 from shincad.gui.confirmation_corner import ConfirmationCorner
@@ -82,6 +83,7 @@ class MainWindow(QMainWindow):
         self.controller = DocumentController(self)
         self.file_ui = FileUi(self, self.controller)
         self.file_ui.notify = lambda text: self.statusBar().showMessage(text, 5000)
+        self.file_ui.open_assembly = lambda path: windows.open_assembly_window(self._settings, path, self) is not None
         self._rebuild_error_shown = False
         self.selection = SelectionModel(self)
         step("建立圖形視窗與面板…")
@@ -233,8 +235,8 @@ class MainWindow(QMainWindow):
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("檔案")
-        self.new_action = self._add_enabled(file_menu, "新建", self.file_ui.new, "new", "建立新文件", ["Ctrl+N"])
-        self.open_action = self._add_enabled(file_menu, "開啟…", self.file_ui.open, "open", "開啟既有文件", ["Ctrl+O"])
+        self.new_action = self._add_enabled(file_menu, "新建", self.new_document, "new", "建立新的零件或組合件", ["Ctrl+N"])
+        self.open_action = self._add_enabled(file_menu, "開啟…", self.file_ui.open_any, "open", "開啟既有的零件或組合件", ["Ctrl+O"])
         self.save_action = self._add_enabled(file_menu, "儲存", self.file_ui.save, "save", "儲存目前的文件", ["Ctrl+S"])
         self.save_as_action = self._add_enabled(
             file_menu, "另存新檔…", self.file_ui.save_as, "save_as", "以新的檔名儲存", ["Ctrl+Shift+S"]
@@ -552,6 +554,14 @@ class MainWindow(QMainWindow):
             self.sketch_editor.fit_view()
         else:
             self.viewport.fit_all()
+
+    def new_document(self) -> None:
+        """新建: ask for 零件 or 組合件; a part replaces this document, an assembly gets its own window."""
+        kind = windows.ask_new_kind(self)
+        if kind == "assembly":
+            windows.open_assembly_window(self._settings, None, self)
+        elif kind == "part":
+            self.file_ui.new()
 
     def rebuild(self) -> None:
         """重新計算 (Ctrl+B)."""
