@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, ClassVar, Mapping
 
+from . import spline as spl
 from .errors import SketchError
 from .plane import SketchPlane, _short_repr
 
@@ -130,13 +131,105 @@ class Arc:
             raise SketchError(f"弧 {self.id} 的 construction 必須是 bool，收到：{_short_repr(self.construction)}")
 
 
-Entity = Point | Line | Circle | Arc
+@dataclass(frozen=True)
+class Spline:
+    """Interpolating cubic spline (雲形線) through ``points``; see :mod:`shincad.sketch.spline`.
+
+    ``tangents`` is empty or parallel to ``points``: a point id (tangent handle: the tangent at the
+    through-point is ``handle - point``) or ``""`` for the automatic tangent.
+    """
+
+    id: str
+    points: tuple[str, ...]
+    closed: bool = False
+    tangents: tuple[str, ...] = ()
+    construction: bool = False
+    kind: ClassVar[str] = "spline"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", _check_id(self.id, "Spline id"))
+        if not isinstance(self.points, (tuple, list)) or isinstance(self.points, str):
+            raise SketchError(f"雲形線 {self.id} 的 points 必須是點 id 清單，收到：{_short_repr(self.points)}")
+        pts = tuple(_check_id(p, f"雲形線 {self.id} 的點") for p in self.points)
+        minimum = 3 if self.closed else 2
+        if len(pts) < minimum:
+            raise SketchError(f"雲形線 {self.id} 至少需要 {minimum} 個點，收到 {len(pts)} 個")
+        if len(set(pts)) != len(pts):
+            raise SketchError(f"雲形線 {self.id} 的點不可重複")
+        object.__setattr__(self, "points", pts)
+        if not isinstance(self.closed, bool):
+            raise SketchError(f"雲形線 {self.id} 的 closed 必須是 bool，收到：{_short_repr(self.closed)}")
+        tangents = tuple(self.tangents) if isinstance(self.tangents, (tuple, list)) else None
+        if tangents is None or any(not isinstance(t, str) for t in tangents):
+            raise SketchError(f"雲形線 {self.id} 的 tangents 必須是字串清單，收到：{_short_repr(self.tangents)}")
+        if tangents and len(tangents) != len(pts):
+            raise SketchError(f"雲形線 {self.id} 的 tangents 必須與 points 等長（沒有切線控制點的位置給空字串）")
+        if any(t in pts for t in tangents if t):
+            raise SketchError(f"雲形線 {self.id} 的切線控制點不可是它的通過點")
+        object.__setattr__(self, "tangents", tangents if any(tangents) else ())
+        if not isinstance(self.construction, bool):
+            raise SketchError(f"雲形線 {self.id} 的 construction 必須是 bool，收到：{_short_repr(self.construction)}")
+
+    def handle_of(self, index: int) -> str:
+        return self.tangents[index] if self.tangents else ""
+
+
+@dataclass(frozen=True)
+class Ellipse:
+    """Ellipse (橢圓) or, with ``start`` and ``end``, partial ellipse (部分橢圓, counterclockwise start -> end).
+
+    ``center``, ``major`` and ``minor`` are points: the ends of the two radii. The minor radius is the
+    component of ``minor - center`` perpendicular to the major axis (the solver keeps the axes square).
+    ``major_axis`` / ``minor_axis`` are the construction lines center -> major / minor (so the radii and the
+    axis angle can be dimensioned); they belong to the ellipse and are deleted with it.
+    """
+
+    id: str
+    center: str
+    major: str
+    minor: str
+    major_axis: str = ""
+    minor_axis: str = ""
+    start: str = ""
+    end: str = ""
+    construction: bool = False
+    kind: ClassVar[str] = "ellipse"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", _check_id(self.id, "Ellipse id"))
+        for name in ("center", "major", "minor"):
+            object.__setattr__(self, name, _check_id(getattr(self, name), f"橢圓 {self.id} 的 {name}"))
+        if len({self.center, self.major, self.minor}) != 3:
+            raise SketchError(f"橢圓 {self.id} 的中心、長軸端點、短軸端點必須是三個不同的點")
+        for name in ("major_axis", "minor_axis", "start", "end"):
+            if not isinstance(getattr(self, name), str):
+                raise SketchError(f"橢圓 {self.id} 的 {name} 必須是字串（沒有時給空字串）")
+        if bool(self.start) != bool(self.end):
+            raise SketchError(f"部分橢圓 {self.id} 的 start 與 end 必須同時給")
+        if self.start and self.start == self.end:
+            raise SketchError(f"部分橢圓 {self.id} 的 start 與 end 不可是同一點")
+        if not isinstance(self.construction, bool):
+            raise SketchError(f"橢圓 {self.id} 的 construction 必須是 bool，收到：{_short_repr(self.construction)}")
+
+    @property
+    def partial(self) -> bool:
+        return bool(self.start)
+
+
+Entity = Point | Line | Circle | Arc | Spline | Ellipse
 
 _KIND_FIELDS: dict[str, frozenset[str]] = {
     "point": frozenset({"kind", "id", "x", "y"}),
     "line": frozenset({"kind", "id", "p1", "p2", "construction"}),
     "circle": frozenset({"kind", "id", "center", "radius", "construction"}),
     "arc": frozenset({"kind", "id", "center", "start", "end", "construction"}),
+    "spline": frozenset({"kind", "id", "points", "closed", "tangents", "construction"}),
+    "ellipse": frozenset({"kind", "id", "center", "major", "minor", "major_axis", "minor_axis", "start", "end", "construction"}),
+}
+#: Keys a record may leave out (the dataclass defaults apply), so sketches saved before they existed still load.
+_OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
+    "spline": frozenset({"closed", "tangents", "construction"}),
+    "ellipse": frozenset({"major_axis", "minor_axis", "start", "end", "construction"}),
 }
 
 
@@ -147,7 +240,7 @@ def _entity_from_dict(record: Any, context: str) -> Entity:
     if not isinstance(kind, str) or kind not in _KIND_FIELDS:
         raise SketchError(f"{context} 有未知 kind：{_short_repr(kind)}")
     fields = _KIND_FIELDS[kind]
-    missing = fields - set(record)
+    missing = fields - set(record) - _OPTIONAL_FIELDS.get(kind, frozenset())
     if missing:
         raise SketchError(f"{context} 缺少鍵：{sorted(map(str, missing))}")
     unknown = set(record) - fields
@@ -169,6 +262,26 @@ def _entity_from_dict(record: Any, context: str) -> Entity:
                 center=record["center"],
                 radius=record["radius"],
                 construction=record["construction"],
+            )
+        if kind == "spline":
+            return Spline(
+                id=record["id"],
+                points=record["points"],
+                closed=record.get("closed", False),
+                tangents=record.get("tangents", ()),
+                construction=record.get("construction", False),
+            )
+        if kind == "ellipse":
+            return Ellipse(
+                id=record["id"],
+                center=record["center"],
+                major=record["major"],
+                minor=record["minor"],
+                major_axis=record.get("major_axis", ""),
+                minor_axis=record.get("minor_axis", ""),
+                start=record.get("start", ""),
+                end=record.get("end", ""),
+                construction=record.get("construction", False),
             )
         return Arc(
             id=record["id"],
@@ -268,6 +381,12 @@ CONSTRAINT_SPECS: Mapping[str, ConstraintSpec] = MappingProxyType({
             ("circle", "circle"),
             ("arc", "line"),
             ("circle", "line"),
+            # a spline end tangent to a line / arc / spline that it touches at an end point
+            ("spline", "line"),
+            ("line", "spline"),
+            ("spline", "arc"),
+            ("arc", "spline"),
+            ("spline", "spline"),
         ),
     ),
     "equal": _specs(
@@ -406,6 +525,17 @@ def _entity_point_refs(entity: Entity) -> tuple[str, ...]:
         return (entity.center,)
     if isinstance(entity, Arc):
         return (entity.center, entity.start, entity.end)
+    if isinstance(entity, Spline):
+        return (*entity.points, *(t for t in entity.tangents if t))
+    if isinstance(entity, Ellipse):
+        return tuple(p for p in (entity.center, entity.major, entity.minor, entity.start, entity.end) if p)
+    return ()
+
+
+def _entity_owned_lines(entity: Entity) -> tuple[str, ...]:
+    """Ids of the lines that belong to the entity (an ellipse's construction axes)."""
+    if isinstance(entity, Ellipse):
+        return tuple(l for l in (entity.major_axis, entity.minor_axis) if l)
     return ()
 
 
@@ -457,6 +587,8 @@ class Sketch:
         self._counters: dict[str, int] = {}
         # entity id -> source record of an external reference (see ``add_external``)
         self._externals: dict[str, dict[str, Any]] = {}
+        # ids of the externals that are converted model geometry (ordinary, non-construction entities)
+        self._converted: set[str] = set()
 
     @property
     def plane(self) -> SketchPlane:
@@ -489,6 +621,14 @@ class Sketch:
     @property
     def arcs(self) -> list[Arc]:
         return [e for e in self._entities.values() if isinstance(e, Arc)]
+
+    @property
+    def splines(self) -> list[Spline]:
+        return [e for e in self._entities.values() if isinstance(e, Spline)]
+
+    @property
+    def ellipses(self) -> list[Ellipse]:
+        return [e for e in self._entities.values() if isinstance(e, Ellipse)]
 
     def get(self, id: str) -> Entity:
         if not isinstance(id, str) or id not in self._entities:
@@ -611,6 +751,202 @@ class Sketch:
             self._check_arc_geometry(c, s, e, (arc_id, start, end))
             return self._register(Arc(id=arc_id, center=center, start=start, end=end, construction=construction))
         except SketchError:
+            self._restore_counters(snapshot)
+            raise
+
+    # -- splines and ellipses -------------------------------------------------------------------
+
+    def _xy_of(self, pid: str) -> tuple[float, float]:
+        point = self._entities[pid]
+        return (point.x, point.y)  # type: ignore[union-attr]
+
+    def spline_segments(self, spline: "Spline | str") -> list[spl.Bezier]:
+        """The cubic Bezier segments of a spline at its current point positions."""
+        entity = self.get(spline) if isinstance(spline, str) else spline
+        assert isinstance(entity, Spline)
+        explicit = None
+        if entity.tangents:
+            explicit = []
+            for pid, handle in zip(entity.points, entity.tangents):
+                if handle:
+                    p, h = self._xy_of(pid), self._xy_of(handle)
+                    explicit.append((h[0] - p[0], h[1] - p[1]))
+                else:
+                    explicit.append(None)
+        try:
+            return spl.bezier_segments([self._xy_of(p) for p in entity.points], entity.closed, explicit)
+        except spl.SplineError as exc:
+            raise SketchError(f"雲形線 {entity.id}：{exc}") from exc
+
+    def ellipse_geometry(self, ellipse: "Ellipse | str") -> spl.EllipseGeom:
+        entity = self.get(ellipse) if isinstance(ellipse, str) else ellipse
+        assert isinstance(entity, Ellipse)
+        try:
+            return spl.EllipseGeom(self._xy_of(entity.center), self._xy_of(entity.major), self._xy_of(entity.minor))
+        except spl.SplineError as exc:
+            raise SketchError(f"橢圓 {entity.id}：{exc}") from exc
+
+    def ellipse_span(self, ellipse: "Ellipse | str") -> tuple[float, float]:
+        """(start parameter, counterclockwise sweep) of an ellipse; a full ellipse starts at the major end."""
+        entity = self.get(ellipse) if isinstance(ellipse, str) else ellipse
+        assert isinstance(entity, Ellipse)
+        if not entity.partial:
+            return (0.0, spl.TWO_PI)
+        geom = self.ellipse_geometry(entity)
+        t0 = geom.param(self._xy_of(entity.start))
+        t1 = geom.param(self._xy_of(entity.end))
+        return (t0, spl.arc_sweep(t0, t1))
+
+    def add_spline(
+        self, points: Any, closed: bool = False, tangents: Any = None, construction: bool = False
+    ) -> str:
+        """A spline through existing points (in order); ``closed`` joins the last one back to the first."""
+        snapshot = self._snapshot_counters()
+        try:
+            if isinstance(points, str) or not isinstance(points, (list, tuple)):
+                raise SketchError(f"points 必須是點 id 清單，收到：{_short_repr(points)}")
+            ids = [self._require_point_ref(p, "雲形線的點") for p in points]
+            handles = tuple(tangents) if tangents else ()
+            for handle in handles:
+                if handle:
+                    self._require_point(handle, "雲形線的切線控制點")
+            entity = Spline(
+                id=self.new_id("sp"), points=tuple(ids), closed=closed, tangents=handles, construction=construction
+            )
+            self.spline_segments(entity)  # validates (coincident neighbours, ...)
+            return self._register(entity)
+        except SketchError:
+            self._restore_counters(snapshot)
+            raise
+
+    def add_spline_xy(
+        self, xy_points: Any, closed: bool = False, construction: bool = False
+    ) -> tuple[str, list[str]]:
+        """A spline through new points; returns ``(spline id, point ids)``."""
+        snapshot = self._snapshot_counters()
+        created: list[str] = []
+        try:
+            for item in xy_points:
+                x, y = _unpack_xy(item, "雲形線的點")
+                created.append(self.add_point(x, y))
+            return (self.add_spline(created, closed, None, construction), created)
+        except SketchError:
+            for pid in created:
+                self._entities.pop(pid, None)
+            self._restore_counters(snapshot)
+            raise
+
+    def add_tangent_handle(self, spline_id: str, index: int, vector: Any = None) -> str:
+        """Give through-point ``index`` of a spline a tangent handle point and return its id.
+
+        ``vector`` is ``handle - point``; by default the handle sits on the automatic tangent, so the
+        curve does not change until the handle is moved. An existing handle is returned as it is.
+        """
+        spline = self.get(spline_id)
+        if not isinstance(spline, Spline):
+            raise SketchError(f"「{spline_id}」不是雲形線")
+        if not 0 <= index < len(spline.points):
+            raise SketchError(f"雲形線 {spline_id} 沒有第 {index} 個點")
+        existing = spline.handle_of(index)
+        if existing:
+            return existing
+        pts = [self._xy_of(p) for p in spline.points]
+        if vector is None:
+            try:
+                vec = spl.natural_handle(pts, spline.closed, index)
+            except spl.SplineError as exc:
+                raise SketchError(f"雲形線 {spline_id}：{exc}") from exc
+        else:
+            vec = _unpack_xy(vector, "切線向量")
+        base = pts[index]
+        snapshot = self._snapshot_counters()
+        handle = ""
+        try:
+            handle = self.add_point(base[0] + vec[0], base[1] + vec[1])
+            tangents = list(spline.tangents) if spline.tangents else [""] * len(spline.points)
+            tangents[index] = handle
+            self._entities[spline_id] = replace(spline, tangents=tuple(tangents))
+            self.spline_segments(spline_id)
+        except SketchError:
+            self._entities.pop(handle, None)
+            self._entities[spline_id] = spline
+            self._restore_counters(snapshot)
+            raise
+        return handle
+
+    def add_ellipse(
+        self, center: str, major: str, minor: str, *, start: str = "", end: str = "", axes: bool = True,
+        construction: bool = False,
+    ) -> str:
+        """An ellipse from three existing points: the centre and the ends of the two radii.
+
+        With ``start`` and ``end`` (points on the ellipse) it is a partial ellipse, counterclockwise from
+        ``start`` to ``end``. ``axes`` also adds the two construction axis lines that carry the radii.
+        """
+        snapshot = self._snapshot_counters()
+        added: list[str] = []
+        try:
+            ids = [self._require_point_ref(p, "橢圓的點") for p in (center, major, minor)]
+            for extra in (start, end):
+                if extra:
+                    self._require_point(extra, "部分橢圓的端點")
+            ellipse_id = self.new_id("el")
+            major_axis = minor_axis = ""
+            if axes:
+                major_axis = self.add_line(ids[0], ids[1], construction=True)
+                added.append(major_axis)
+                minor_axis = self.add_line(ids[0], ids[2], construction=True)
+                added.append(minor_axis)
+            entity = Ellipse(
+                id=ellipse_id, center=ids[0], major=ids[1], minor=ids[2], major_axis=major_axis,
+                minor_axis=minor_axis, start=start, end=end, construction=construction,
+            )
+            geom = self.ellipse_geometry(entity)  # validates the radii
+            if entity.partial:
+                t0 = geom.param(self._xy_of(start))
+                t1 = geom.param(self._xy_of(end))
+                p0, p1 = geom.point(t0), geom.point(t1)
+                if math.hypot(p0[0] - p1[0], p0[1] - p1[1]) < 1e-9:
+                    raise SketchError("部分橢圓的起點與終點不可重合")
+            return self._register(entity)
+        except SketchError:
+            for line_id in added:
+                self._entities.pop(line_id, None)
+            self._restore_counters(snapshot)
+            raise
+
+    def add_ellipse_xy(
+        self, center: Any, major: Any, minor: Any, start: Any = None, end: Any = None, construction: bool = False
+    ) -> str:
+        """An ellipse from positions: centre, major-radius end, minor-radius end (SolidWorks' click order).
+
+        ``start`` / ``end`` (optional positions) make a partial ellipse; they are moved onto the ellipse
+        along the line to its centre. The minor point is moved so the axes are perpendicular.
+        """
+        snapshot = self._snapshot_counters()
+        created: list[str] = []
+        try:
+            c = _unpack_xy(center, "橢圓中心")
+            a_xy = _unpack_xy(major, "長軸端點")
+            b_xy = _unpack_xy(minor, "短軸端點")
+            try:
+                geom = spl.EllipseGeom(c, a_xy, b_xy)
+            except spl.SplineError as exc:
+                raise SketchError(f"橢圓：{exc}") from exc
+            normal = (-geom.uy, geom.ux)
+            b_xy = (c[0] + normal[0] * geom.b, c[1] + normal[1] * geom.b)
+            pids = [self.add_point(*xy) for xy in (c, a_xy, b_xy)]
+            created.extend(pids)
+            start_id = end_id = ""
+            if start is not None and end is not None:
+                for xy in (start, end):
+                    t = geom.param(_unpack_xy(xy, "部分橢圓的端點"))
+                    created.append(self.add_point(*geom.point(t)))
+                start_id, end_id = created[-2], created[-1]
+            return self.add_ellipse(*pids, start=start_id, end=end_id, construction=construction)
+        except SketchError:
+            for pid in created:
+                self._entities.pop(pid, None)
             self._restore_counters(snapshot)
             raise
 
@@ -787,6 +1123,7 @@ class Sketch:
         placement: Any = None,
         reference: Any = False,
         conditions: Any = None,
+        check_contact: bool = True,
     ) -> Constraint:
         if not isinstance(type, str) or type not in CONSTRAINT_SPECS:
             available = "、".join(sorted(CONSTRAINT_SPECS))
@@ -827,6 +1164,8 @@ class Sketch:
             )
         if type == "tangent" and len(ref_ids) == 2 and ref_ids[0] == ref_ids[1]:
             raise SketchError(f"相切約束的兩個實體不可相同：{ref_ids[0]}")
+        if type == "tangent" and "spline" in kinds and check_contact:
+            self.spline_tangent_contacts(ref_ids[0], ref_ids[1])
         duplicate: Constraint | None = None
         key = frozenset(ref_ids)
         for existing in self._constraints.values():
@@ -883,12 +1222,75 @@ class Sketch:
         conditions: Any = None,
     ) -> str:
         snapshot = self._snapshot_counters()
+        before = copy.deepcopy((self._entities, self._counters)) if type == "tangent" else None
         try:
             constraint = self._check_constraint(type, refs, value, None, placement, reference, conditions)
+            if type == "tangent" and not constraint.reference:
+                self._ensure_tangent_handles(constraint.refs)
             return self._register_constraint(constraint)
         except SketchError:
-            self._restore_counters(snapshot)
+            if before is not None:
+                self._entities, self._counters = before
+            else:
+                self._restore_counters(snapshot)
             raise
+
+    def spline_tangent_contacts(self, first: str, second: str) -> list[tuple[str, int, str]]:
+        """Where a tangent between two entities, at least one of them a spline, acts.
+
+        Returns ``(spline id, index of the touching through-point, other entity's touching point id)``
+        for each spline of the pair; raises a Chinese ``SketchError`` when the spline end does not touch
+        an end of the other entity (a spline is only tangent at an end it shares).
+        """
+        out: list[tuple[str, int, str]] = []
+        entities = [self._entities[first], self._entities[second]]
+        for index, entity in enumerate(entities):
+            if not isinstance(entity, Spline):
+                continue
+            other = entities[1 - index]
+            ends = (0, len(entity.points) - 1)
+            if entity.closed:
+                raise SketchError(f"封閉的雲形線 {entity.id} 沒有端點，不能加相切；請改在 through 點上用切線控制")
+            if isinstance(other, Line):
+                candidates = [other.p1, other.p2]
+            elif isinstance(other, Arc):
+                candidates = [other.start, other.end]
+            elif isinstance(other, Spline):
+                if other.closed:
+                    raise SketchError(f"封閉的雲形線 {other.id} 沒有端點，不能加相切")
+                candidates = [other.points[0], other.points[-1]]
+            else:
+                raise SketchError(f"雲形線只能和直線、圓弧、雲形線相切，收到 {other.kind}")
+            found: tuple[int, str] | None = None
+            for end in ends:
+                for cand in candidates:
+                    if self._points_touch(entity.points[end], cand):
+                        found = (end, cand)
+                        break
+                if found is not None:
+                    break
+            if found is None:
+                raise SketchError(
+                    f"雲形線 {entity.id} 的端點要先與 {other.id} 的端點重合（加上「重合」限制條件），才能加入相切"
+                )
+            out.append((entity.id, found[0], found[1]))
+        return out
+
+    def _points_touch(self, a: str, b: str) -> bool:
+        if a == b:
+            return True
+        pa, pb = self._xy_of(a), self._xy_of(b)
+        if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) <= 1e-6:
+            return True
+        return any(
+            c.type == "coincident" and set(c.refs) == {a, b} for c in self._constraints.values()
+        )
+
+    def _ensure_tangent_handles(self, refs: tuple[str, ...]) -> None:
+        if len(refs) != 2 or not any(isinstance(self._entities[r], Spline) for r in refs):
+            return
+        for spline_id, index, _other in self.spline_tangent_contacts(refs[0], refs[1]):
+            self.add_tangent_handle(spline_id, index)
 
     def _register_constraint(self, constraint: Constraint) -> str:
         if constraint.id in self._entities or constraint.id in self._constraints:
@@ -1084,16 +1486,29 @@ class Sketch:
         if not isinstance(id, str) or id not in self._entities:
             raise SketchError(f"找不到圖元 id「{id}」")
         doomed: set[str] = {id}
+        stripped: dict[str, set[str]] = {}  # spline id -> tangent handles that went away with their points
         while True:
-            grown = {
-                eid
-                for eid, ent in self._entities.items()
-                if eid not in doomed
-                and any(ref in doomed for ref in _entity_point_refs(ent))
-            }
+            grown: set[str] = set()
+            for eid, ent in self._entities.items():
+                if eid in doomed:
+                    continue
+                if isinstance(ent, Spline):
+                    if any(p in doomed for p in ent.points):
+                        grown.add(eid)
+                    else:
+                        gone = {t for t in ent.tangents if t and t in doomed}
+                        if gone:
+                            stripped[eid] = gone
+                    continue
+                if any(ref in doomed for ref in _entity_point_refs(ent)) or any(l in doomed for l in _entity_owned_lines(ent)):
+                    grown.add(eid)
+            for eid in doomed:
+                grown |= {l for l in _entity_owned_lines(self._entities[eid]) if l in self._entities and l not in doomed}
             if not grown:
                 break
             doomed |= grown
+        for eid in [e for e in stripped if e in doomed]:
+            del stripped[eid]
         removed_constraints: list[str] = []
         for cid, constraint in list(self._constraints.items()):
             if any(ref in doomed for ref in constraint.refs):
@@ -1118,6 +1533,13 @@ class Sketch:
                     continue
                 if pid not in surviving_refs and pid not in surviving_con_refs:
                     orphans.append(pid)
+        for sid, gone in stripped.items():  # the spline stays, only without those handles (and tangent relations)
+            spline = self._entities[sid]
+            assert isinstance(spline, Spline)
+            self._entities[sid] = replace(spline, tangents=tuple("" if t in gone else t for t in spline.tangents))
+            for cid, constraint in list(self._constraints.items()):
+                if constraint.type == "tangent" and sid in constraint.refs and cid not in removed_constraints:
+                    removed_constraints.append(cid)
         removed_entities = [eid for eid in self._entities if eid in doomed]
         removed_all = removed_entities + removed_constraints + orphans
         for cid in removed_constraints:
@@ -1129,6 +1551,7 @@ class Sketch:
                 self._entities.pop(pid, None)
         for eid in removed_entities:
             self._externals.pop(eid, None)
+            self._converted.discard(eid)
         return removed_all
 
     def remove_constraint(self, id: str) -> None:
@@ -1157,32 +1580,68 @@ class Sketch:
     def is_external(self, id: str) -> bool:
         return id in self.external_members()
 
+    @property
+    def converted(self) -> set[str]:
+        """Ids of the linked converted entities (model edges / other-sketch geometry brought in with 轉換圖元)."""
+        return {eid for eid in self._converted if eid in self._entities}
+
+    def reference_members(self) -> set[str]:
+        """Like :meth:`external_members` but only the pure references (the converted entities are ordinary geometry)."""
+        members: set[str] = set()
+        for eid in self._externals:
+            entity = self._entities.get(eid)
+            if entity is None or eid in self._converted:
+                continue
+            members.add(eid)
+            members.update(_entity_point_refs(entity))
+        return members
+
+    def break_links(self, ids: Any = None) -> list[str]:
+        """Make converted entities ordinary ones (SolidWorks 「中斷連結」); returns the ids that were unlinked.
+
+        With ``ids`` None every converted entity is unlinked. They keep their geometry and stay where they
+        are, but the model no longer drives them.
+        """
+        wanted = set(self._converted) if ids is None else set(ids)
+        freed = sorted(eid for eid in wanted if eid in self._converted)
+        for eid in freed:
+            self._converted.discard(eid)
+            self._externals.pop(eid, None)
+        return freed
+
     def external_source(self, id: str) -> dict[str, Any] | None:
         source = self._externals.get(id)
         return copy.deepcopy(source) if source is not None else None
 
-    def find_external(self, source: Mapping[str, Any]) -> str | None:
-        """Id of the external entity made from the same ``source``, if the sketch has one."""
+    def find_external(self, source: Mapping[str, Any], convert: bool = False) -> str | None:
+        """Id of the external entity made from the same ``source``, if the sketch has one.
+
+        ``convert`` looks among the converted entities, otherwise among the pure references.
+        """
         for eid, existing in self._externals.items():
-            if existing == source and eid in self._entities:
+            if existing == source and eid in self._entities and (eid in self._converted) == convert:
                 return eid
         return None
 
-    def add_external(self, geometry: tuple, source: Mapping[str, Any]) -> str:
+    def add_external(self, geometry: tuple, source: Mapping[str, Any], convert: bool = False) -> str:
         """Add a linked external reference and return the id of its entity.
 
         ``geometry`` is ``("point", (x, y))``, ``("line", a, b)``, ``("circle", centre, r)`` or
         ``("arc", centre, start, end)`` in sketch coordinates; the entity is a construction one,
         fixed for the solver, and ``source`` (a JSON-safe dict, see ``sketch.external``) is how
         its position is found again at every rebuild. The same source gives the same entity.
+
+        With ``convert`` the entity is ordinary (non-construction) geometry that stays linked to the
+        model: a converted entity (SolidWorks 「轉換圖元」, relation 「在邊線上」).
         """
         if not isinstance(source, Mapping) or not isinstance(source.get("type"), str):
             raise SketchError(f"外部參考的來源必須是含 type 的物件，收到：{_short_repr(source)}")
         source = copy.deepcopy(dict(source))
-        existing = self.find_external(source)
+        existing = self.find_external(source, convert)
         if existing is not None:
             return existing
         kind = geometry[0]
+        construction = not convert
         snapshot = self._snapshot_counters()
         added: list[str] = []
         try:
@@ -1190,16 +1649,16 @@ class Sketch:
                 eid = self.add_point(*geometry[1])
                 added.append(eid)
             elif kind == "line":
-                eid, p1, p2 = self.add_line_xy(*geometry[1], *geometry[2], construction=True)
+                eid, p1, p2 = self.add_line_xy(*geometry[1], *geometry[2], construction=construction)
                 added += [eid, p1, p2]
             elif kind == "circle":
-                eid, center = self.add_circle_xy(*geometry[1], geometry[2], construction=True)
+                eid, center = self.add_circle_xy(*geometry[1], geometry[2], construction=construction)
                 added += [eid, center]
             elif kind == "arc":
                 center = self.add_point(*geometry[1])
                 start = self.add_point(*geometry[2])
                 end = self.add_point(*geometry[3])
-                eid = self.add_arc(center, start, end, construction=True)
+                eid = self.add_arc(center, start, end, construction=construction)
                 added += [eid, center, start, end]
             else:
                 raise SketchError(f"未知的外部參考幾何：{_short_repr(kind)}")
@@ -1209,6 +1668,8 @@ class Sketch:
             self._restore_counters(snapshot)
             raise
         self._externals[eid] = source
+        if convert:
+            self._converted.add(eid)
         return eid
 
     def remove_unused_externals(self, keep: Any = ()) -> list[str]:
@@ -1221,14 +1682,17 @@ class Sketch:
             entity = self._entities.get(eid)
             if entity is None:
                 del self._externals[eid]
+                self._converted.discard(eid)
                 continue
+            if eid in self._converted:
+                continue  # converted geometry is part of the sketch, not a reference nothing uses
             members = {eid, *_entity_point_refs(entity)}
             if not (members & used):
                 removed.extend(self.remove_entity(eid))
         return removed
 
     def bounding_box(self) -> tuple[float, float, float, float] | None:
-        external = self.external_members()
+        external = self.reference_members()
         if not any(eid not in external for eid in self._entities):
             return None
         xmin = ymin = math.inf
@@ -1261,6 +1725,15 @@ class Sketch:
                 ex, ey, ex2, ey2 = _arc_extremes((c.x, c.y), (s.x, s.y), (e.x, e.y))
                 include(ex, ey)
                 include(ex2, ey2)
+            elif isinstance(entity, Spline):
+                bx0, by0, bx1, by1 = spl.segments_bbox(self.spline_segments(entity))
+                include(bx0, by0)
+                include(bx1, by1)
+            elif isinstance(entity, Ellipse):
+                t0, sweep = self.ellipse_span(entity)
+                bx0, by0, bx1, by1 = self.ellipse_geometry(entity).bbox(t0, sweep)
+                include(bx0, by0)
+                include(bx1, by1)
         return (xmin, ymin, xmax, ymax)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1280,6 +1753,20 @@ class Sketch:
                 record["construction"] = entity.construction
             elif isinstance(entity, Arc):
                 record["center"] = entity.center
+                record["start"] = entity.start
+                record["end"] = entity.end
+                record["construction"] = entity.construction
+            elif isinstance(entity, Spline):
+                record["points"] = list(entity.points)
+                record["closed"] = entity.closed
+                record["tangents"] = list(entity.tangents)
+                record["construction"] = entity.construction
+            elif isinstance(entity, Ellipse):
+                record["center"] = entity.center
+                record["major"] = entity.major
+                record["minor"] = entity.minor
+                record["major_axis"] = entity.major_axis
+                record["minor_axis"] = entity.minor_axis
                 record["start"] = entity.start
                 record["end"] = entity.end
                 record["construction"] = entity.construction
@@ -1304,9 +1791,12 @@ class Sketch:
             "counters": dict(self._counters),
         }
         if self._externals:  # written only when used, so sketches without references stay as before
-            data["externals"] = [
-                {"id": eid, "source": copy.deepcopy(source)} for eid, source in self._externals.items()
-            ]
+            data["externals"] = []
+            for eid, source in self._externals.items():
+                item: dict[str, Any] = {"id": eid, "source": copy.deepcopy(source)}
+                if eid in self._converted:  # written only for converted entities, so older files read the same
+                    item["convert"] = True
+                data["externals"].append(item)
         return data
 
     @classmethod
@@ -1350,6 +1840,10 @@ class Sketch:
                     raise SketchError(
                         f"entities[{index}]（{entity.id}）的參考「{ref}」必須是 Point，實際是 {target.kind}"
                     )
+            for line_ref in _entity_owned_lines(entity):
+                owned = sketch._entities.get(line_ref)
+                if owned is None or owned.kind != "line":
+                    raise SketchError(f"entities[{index}]（{entity.id}）的軸線「{line_ref}」必須是存在的 Line")
         for index, record in enumerate(d["entities"]):
             entity = sketch._entities[record["id"]]
             if isinstance(entity, Arc):
@@ -1382,6 +1876,7 @@ class Sketch:
                 constraint = sketch._check_constraint(
                     record["type"], record["refs"], record["value"], cid,
                     record.get("placement"), record.get("reference", False), record.get("conditions"),
+                    check_contact=False,
                 )
             except SketchError as exc:
                 raise SketchError(f"constraints[{index}] 無效：{exc}") from exc
@@ -1392,7 +1887,7 @@ class Sketch:
         for index, record in enumerate(raw_externals):
             if (
                 not isinstance(record, dict)
-                or set(record) != {"id", "source"}
+                or not {"id", "source"} <= set(record) <= {"id", "source", "convert"}
                 or not isinstance(record["source"], dict)
                 or not isinstance(record["source"].get("type"), str)
             ):
@@ -1400,6 +1895,8 @@ class Sketch:
             if record["id"] not in sketch._entities:
                 raise SketchError(f"externals[{index}] 的圖元「{record['id']}」不存在")
             sketch._externals[record["id"]] = copy.deepcopy(record["source"])
+            if record.get("convert"):
+                sketch._converted.add(record["id"])
         counters = d["counters"]
         if not isinstance(counters, dict):
             raise SketchError(f"counters 必須是物件，收到：{_short_repr(counters)}")

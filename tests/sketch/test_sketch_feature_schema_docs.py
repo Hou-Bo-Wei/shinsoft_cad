@@ -33,7 +33,7 @@ def test_documented_schema_flags_what_from_dict_rejects() -> None:
     with pytest.raises(SchemaError):
         validate({"sketch": data}, _doc_schema())
     data = Sketch(SketchPlane.named("top")).to_dict()
-    data["entities"] = [{"kind": "spline", "id": "s1"}]
+    data["entities"] = [{"kind": "hyperbola", "id": "s1"}]
     with pytest.raises(SchemaError):
         validate({"sketch": data}, _doc_schema())
 

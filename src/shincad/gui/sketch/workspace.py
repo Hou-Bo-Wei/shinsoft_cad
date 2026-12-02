@@ -21,8 +21,9 @@ from collections.abc import Callable
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
 from shincad.sketch import curves as cv
 from shincad.sketch import external, ops
+from shincad.sketch import spline as spl
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Line, Point, Sketch
+from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Ellipse, Line, Point, Sketch, Spline
 from shincad.sketch.solver import SolveResult, solve_sketch
 
 #: Where a point goes: an existing/virtual snap target or a free position.
@@ -44,6 +45,8 @@ CONSTRAINT_GLYPHS = {
 }
 
 MIN_SIZE = 1e-6
+#: Id prefix of the glyph labels of linked converted entities (they are not constraints).
+LINK_PREFIX = "link:"
 #: Length of the hidden construction line along +X that line angles are measured from.
 AXIS_REF_LENGTH = 10.0
 
@@ -333,6 +336,94 @@ class SketchWorkspace:
             else:
                 arc_id = self.sketch.add_arc(center_id, end_id, start_id)
         return arc_id
+
+    def add_spline(self, through: list[Where], closed: bool = False) -> str:
+        """雲形線 through the given positions (snapped ones reuse their points); ``closed`` joins the ends."""
+        if len(through) < (3 if closed else 2):
+            raise SketchError("雲形線至少需要 3 個點" if closed else "雲形線至少需要 2 個點")
+        with self.transaction(apply=False):
+            ids: list[str] = []
+            for where in through:
+                point_id = self._point(where)
+                if point_id in ids:
+                    raise SketchError("雲形線的點不可重複使用同一個點")
+                ids.append(point_id)
+            return self.sketch.add_spline(ids, closed)
+
+    @staticmethod
+    def ellipse_minor_end(center: Vec2, major: Vec2, minor_toward: Vec2) -> Vec2:
+        """The minor-radius end that ``minor_toward`` stands for: perpendicular to the major axis, on that side."""
+        length = dist(center, major)
+        if length < MIN_SIZE:
+            raise SketchError("橢圓的長軸半徑必須大於 0")
+        normal = (-(major[1] - center[1]) / length, (major[0] - center[0]) / length)
+        side = (minor_toward[0] - center[0]) * normal[0] + (minor_toward[1] - center[1]) * normal[1]
+        distance = abs(side)
+        if distance < MIN_SIZE:
+            raise SketchError("橢圓的短軸半徑必須大於 0")
+        sign = 1.0 if side >= 0.0 else -1.0
+        return (center[0] + sign * distance * normal[0], center[1] + sign * distance * normal[1])
+
+    def add_ellipse(
+        self, center: Where, major: Where, minor_toward: Vec2, start: Vec2 | None = None, end: Vec2 | None = None
+    ) -> str:
+        """橢圓 from the centre, the end of the major radius and a position on the minor side.
+
+        With ``start`` and ``end`` (positions; each is moved onto the ellipse) it is a 部分橢圓, counterclockwise
+        from the start to the end. The two axes are added as construction lines so the radii can be dimensioned.
+        """
+        c = center.xy if isinstance(center, Snap) else center
+        a = major.xy if isinstance(major, Snap) else major
+        b = self.ellipse_minor_end(c, a, minor_toward)
+        try:
+            geom = spl.EllipseGeom(c, a, b)
+        except spl.SplineError as exc:
+            raise SketchError(f"橢圓：{exc}") from exc
+        ends: list[Vec2] = [geom.point(geom.param(pos)) for pos in (start, end) if pos is not None]
+        if len(ends) == 1:
+            raise SketchError("部分橢圓需要起點與終點")
+        if len(ends) == 2 and dist(ends[0], ends[1]) < MIN_SIZE:
+            raise SketchError("部分橢圓的起點與終點不可重合")
+        with self.transaction(apply=False):
+            center_id = self._point(center)
+            major_id = self._point(major)
+            minor_id = self.sketch.add_point(*b)
+            start_id = end_id = ""
+            if ends:
+                start_id = self.sketch.add_point(*ends[0])
+                end_id = self.sketch.add_point(*ends[1])
+            return self.sketch.add_ellipse(center_id, major_id, minor_id, start=start_id, end=end_id)
+
+    def add_tangent_handle(self, spline_id: str, index: int) -> str:
+        """Give a through-point of a spline a tangent handle (切線控制點); returns the handle point."""
+        with self.transaction(apply=False):
+            return self.sketch.add_tangent_handle(spline_id, index)
+
+    def remove_tangent_handle(self, spline_id: str, index: int) -> None:
+        """Take the tangent handle of a through-point away (the curve goes back to its automatic tangent)."""
+        spline = self.sketch.get(spline_id)
+        if not isinstance(spline, Spline) or not spline.handle_of(index):
+            raise SketchError("這個點沒有切線控制點")
+        handle = spline.handle_of(index)
+        with self.transaction(apply=False):
+            self.sketch.remove_entity(handle)
+        self._forget_missing()
+
+    def break_links(self, ids: list[str] | None = None) -> list[str]:
+        """Make linked converted entities ordinary ones (中斷連結); returns the ids that were freed."""
+        targets = self.sketch.converted if ids is None else {i for i in ids if i in self.sketch.converted}
+        if not targets:
+            raise SketchError("沒有連結的轉換圖元")
+        with self.transaction(apply=False):
+            return self.sketch.break_links(sorted(targets))
+
+    def converted_in(self, ids: Iterable[str]) -> list[str]:
+        """The linked converted entities among ``ids`` (an entity of theirs, or one of their points)."""
+        converted = self.sketch.converted
+        if not converted:
+            return []
+        points = {pid for cid in converted for pid in self.sketch.point_ids_of(cid)}
+        return [i for i in ids if i in converted or i in points]
 
     def add_rectangle(self, corner1: Where, corner2: Where) -> str:
         """Axis-aligned rectangle; corners that snapped get a coincident constraint."""
@@ -625,8 +716,10 @@ class SketchWorkspace:
             return entity.id
         if isinstance(entity, Line):
             return entity.p1
-        if isinstance(entity, (Circle, Arc)):
+        if isinstance(entity, (Circle, Arc, Ellipse)):
             return entity.center
+        if isinstance(entity, Spline):
+            return entity.points[0]
         return None
 
     def applicable_constraints(self, ids: list[str]) -> list[tuple[str, tuple[str, ...]]]:
@@ -874,6 +967,8 @@ class SketchWorkspace:
         """References follow the model; editing their geometry would only be undone by the next rebuild."""
         members = self.sketch.external_members()
         if any(i in members for i in ids):
+            if self.converted_in(ids):
+                raise SketchError("轉換圖元連動於模型，不能移動、旋轉、縮放或修剪；先在右鍵選單選「中斷連結」就可以像一般圖元編輯")
             raise SketchError("連動的模型參考（紫色虛線）會隨模型改變，不能移動、旋轉、縮放或修剪；要移除請選取後刪除")
 
     def move(self, ids: list[str], dx: float, dy: float, copy: bool = False) -> list[str]:
@@ -901,6 +996,13 @@ class SketchWorkspace:
         with self.transaction(apply=False):
             return ops.add_projected_curves(self.sketch, curves)
 
+    def convert_linked(self, items: list[tuple[tuple, dict | None]]) -> list[str]:
+        """轉換圖元: model / sketch geometry as linked entities (``(curve, source)`` pairs, see ``ops.add_linked_curves``)."""
+        if not items:
+            raise SketchError("沒有可轉換的圖元")
+        with self.transaction(apply=False):
+            return ops.add_linked_curves(self.sketch, items)
+
     def _forget_missing(self) -> None:
         alive = set(self.sketch.entities) | {c.id for c in self.sketch.constraints}
         self.selection = [i for i in self.selection if i in alive]
@@ -922,7 +1024,22 @@ class SketchWorkspace:
             except (SketchError, dimensioning.DimensionError, AssertionError):
                 continue
             labels.append(label)
+        if self.show_relations:
+            labels.extend(self._link_labels(mm_per_px))
         return labels
+
+    def _link_labels(self, mm_per_px: float) -> list[Label]:
+        """The 「在邊線上」 glyph of each linked converted entity (not a constraint: ids start with ``link:``)."""
+        out: list[Label] = []
+        sketch = self.sketch
+        for entity_id in sorted(sketch.converted):
+            entity = sketch.entities.get(entity_id)
+            if entity is None or isinstance(entity, Point):
+                continue
+            base = entity_anchor(sketch, entity_id)
+            shift = 17.0 * mm_per_px * 0.7071
+            out.append(Label(f"{LINK_PREFIX}{entity_id}", "", (base[0] + shift, base[1] + shift), False, False, "on_edge"))
+        return out
 
     def _label(self, constraint: Constraint, mm_per_px: float, stacked: dict, conflicting: bool) -> Label:
         sketch = self.sketch
@@ -973,6 +1090,8 @@ class SketchWorkspace:
         """Id of the constraint whose glyph or dimension lies within ``tol`` mm of ``pos``."""
         best: tuple[float, str] | None = None
         for label in self.labels(mm_per_px):
+            if label.constraint_id.startswith(LINK_PREFIX):
+                continue
             if label.shape is not None:
                 distance = dimensioning.shape_hit(label.shape, pos, tol)
             else:

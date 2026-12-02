@@ -850,6 +850,9 @@ class ConvertItem:
     label: str
     curves: tuple
     polyline: tuple[Vec2, ...]
+    #: Per curve the persistent source that keeps its converted copy linked to the model (None: a plain copy).
+    #: Empty: nothing is linked (no model behind it).
+    sources: tuple = ()
 
 
 @dataclass
@@ -889,7 +892,7 @@ class ConvertTool(Tool):
 
     @property
     def prompt(self) -> str:
-        return "點選要轉換的模型邊線（可多個），再按「轉換」；也可按下方按鈕轉換 3D 選取的面或邊"
+        return "點選要轉換的模型邊線（可多個），再按「轉換」；轉換出的直線／圓／圓弧會連動模型（在邊線上），可在右鍵選單「中斷連結」"
 
     def actions(self) -> list[tuple[str, str]]:
         buttons: list[tuple[str, str]] = []
@@ -960,9 +963,16 @@ class ConvertTool(Tool):
         if not self.chosen:
             self.message = "請先點選要轉換的邊線"
             return False
-        curves = [c for key in self.chosen if key in self.items for c in self.items[key].curves]
+        pairs: list[tuple[tuple, dict | None]] = []
+        for key in self.chosen:
+            item = self.items.get(key)
+            if item is None:
+                continue
+            for index, curve in enumerate(item.curves):
+                source = item.sources[index] if index < len(item.sources) else None
+                pairs.append((curve, source))
         try:
-            self.ws.convert(curves)
+            self.ws.convert_linked(pairs)
         except SketchError as exc:
             self._fail(exc)
             return False

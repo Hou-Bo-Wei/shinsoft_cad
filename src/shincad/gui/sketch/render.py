@@ -18,10 +18,10 @@ from vtkmodules.util import numpy_support
 
 from shincad.gui import icons
 from shincad.gui.sketch import dimensioning
-from shincad.gui.sketch.geometry2d import Vec2, arc_polyline, circle_polyline, entity_polyline
+from shincad.gui.sketch.geometry2d import Vec2, arc_polyline, circle_polyline, entity_polyline, xy
 from shincad.gui.sketch.tools import Hint, Tool
-from shincad.gui.sketch.workspace import SketchWorkspace
-from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
+from shincad.gui.sketch.workspace import LINK_PREFIX, SketchWorkspace
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
 from shincad.sketch.plane import SketchPlane
 
 Color = tuple[float, float, float]
@@ -400,7 +400,8 @@ class SketchRenderer:
         bad_entities = {ref for c in sketch.constraints if c.id in conflicts for ref in c.refs}
         selected = set(ws.selection) | set(tool.highlight() if tool is not None else [])
         hover = ws.hover
-        members = sketch.external_members()
+        # Linked converted entities (轉換圖元) are ordinary geometry: only pure references are purple.
+        members = sketch.reference_members()
         normal: list[list[Vec2]] = []
         construction: list[list[Vec2]] = []
         external_lines: list[list[Vec2]] = []
@@ -430,6 +431,11 @@ class SketchRenderer:
                 construction.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
             else:
                 normal.append(polyline)
+        for spline in sketch.splines:  # tangent handles: a dashed line from the through-point
+            for index, handle in enumerate(spline.tangents):
+                if handle and handle in sketch.entities and spline.points[index] in sketch.entities:
+                    a, b = xy(sketch, spline.points[index]), xy(sketch, handle)
+                    construction.extend(dash_polyline([a, b], DASH_PX * mm_per_px, GAP_PX * mm_per_px))
         self.geometry.set_data(self._lines3(normal))
         self.construction.set_data(self._lines3(construction))
         self.external.set_data(self._lines3(external_lines))
@@ -528,7 +534,10 @@ class SketchRenderer:
             texts.append((shape.text, shape.text_pos, DIM_COLORS[key]))
 
         for label in labels:
-            active = label.constraint_id in selected or label.constraint_id == ws.hover
+            owner = label.constraint_id.removeprefix(LINK_PREFIX)
+            active = label.constraint_id in selected or label.constraint_id == ws.hover or (
+                owner != label.constraint_id and owner in selected
+            )
             if label.shape is not None:
                 if label.conflicting:
                     key = "conflict"
@@ -584,9 +593,10 @@ def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:
     except Exception:  # noqa: BLE001  (a broken sketch must not break the view)
         return []
     polylines = []
-    references = sketch.external_members()  # model references are not part of the sketch's own wire
+    references = sketch.reference_members()  # model references are not part of the sketch's own wire
+    axes = {a for e in sketch.ellipses for a in (e.major_axis, e.minor_axis) if a}
     for entity_id, entity in sketch.entities.items():
-        if isinstance(entity, (Line, Circle, Arc)) and entity_id not in references:
+        if isinstance(entity, (Line, Circle, Arc, Spline, Ellipse)) and entity_id not in references and entity_id not in axes:
             polylines.append([sketch.plane.to_3d(x, y) for x, y in entity_polyline(sketch, entity_id)])
     return polylines
 

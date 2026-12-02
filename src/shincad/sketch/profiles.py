@@ -13,8 +13,9 @@ from typing import Any, NoReturn
 
 import cadquery as cq
 
+from . import spline as spl
 from .errors import SketchError, SketchProfileError
-from .model import Arc, Circle, Line, Point, Sketch
+from .model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
 
 _TWO_PI = 2.0 * math.pi
 _CONTACT_TOL = 1e-9
@@ -85,18 +86,54 @@ class _Curve:
     radius: float = 0.0
     a0: float = 0.0
     sweep: float = 0.0
+    #: kind "poly" (spline, ellipse): dense polyline from ``a`` to ``b`` and the exact
+    #: integral of 1/2 (x dy - y dx) along the true curve (origin (0, 0)).
+    pts: tuple[tuple[float, float], ...] = ()
+    green: float = 0.0
 
     @property
     def is_full_circle(self) -> bool:
-        return self.sweep >= _TWO_PI - _FULL_SWEEP_ANGLE_TOL
+        return self.kind == "arc" and self.sweep >= _TWO_PI - _FULL_SWEEP_ANGLE_TOL
 
 
-def _curve_of(sketch: Sketch, entity: Line | Arc | Circle) -> _Curve:
+#: Chords per Bezier segment / per full turn of an ellipse in the polylines used for loop checks.
+_SPLINE_SAMPLES = 24
+_ELLIPSE_SAMPLES = 128
+
+
+def _poly_curve(sketch: Sketch, entity: Spline | Ellipse, point_xy) -> _Curve:  # type: ignore[no-untyped-def]
+    try:
+        if isinstance(entity, Spline):
+            segments = sketch.spline_segments(entity)
+            pts = spl.sample_segments(segments, _SPLINE_SAMPLES)
+            a = point_xy(entity.points[0])
+            b = a if entity.closed else point_xy(entity.points[-1])
+            green = spl.segments_area(segments)
+        else:
+            geom = sketch.ellipse_geometry(entity)
+            t0, sweep = sketch.ellipse_span(entity)
+            pts = geom.sample(t0, sweep, _ELLIPSE_SAMPLES)
+            if entity.partial:
+                a, b = point_xy(entity.start), point_xy(entity.end)
+            else:
+                a = b = point_xy(entity.major)
+            green = geom.area_integral(t0, sweep)
+    except SketchError as exc:
+        raise SketchProfileError(str(exc)) from exc
+    pts_list = list(pts)
+    pts_list[0], pts_list[-1] = a, b
+    return _Curve(entity_id=entity.id, kind="poly", a=a, b=b, pts=tuple(pts_list), green=green)
+
+
+def _curve_of(sketch: Sketch, entity: Line | Arc | Circle | Spline | Ellipse) -> _Curve:
     def point_xy(pid: str) -> tuple[float, float]:
         pt = sketch.get(pid)
         if not isinstance(pt, Point):
             raise SketchProfileError(f"實體 {entity.id} 引用的「{pid}」不是 Point")
         return (pt.x, pt.y)
+
+    if isinstance(entity, (Spline, Ellipse)):
+        return _poly_curve(sketch, entity, point_xy)
 
     if isinstance(entity, Line):
         a = point_xy(entity.p1)
@@ -132,7 +169,7 @@ def _curve_of(sketch: Sketch, entity: Line | Arc | Circle) -> _Curve:
             a0=a0,
             sweep=sweep,
         )
-    raise SketchProfileError(f"實體 {entity.id} 不是可組成輪廓的 Line/Arc/Circle")
+    raise SketchProfileError(f"實體 {entity.id} 不是可組成輪廓的 Line/Arc/Circle/Spline/Ellipse")
 
 
 class _Clusterer:
@@ -326,7 +363,42 @@ def _arc_arc_distance(u: _Curve, v: _Curve) -> float:
     return best
 
 
+def _poly_segments(curve: _Curve) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    return list(zip(curve.pts, curve.pts[1:]))
+
+
+def _poly_distance(u: _Curve, v: _Curve) -> float:
+    """Distance between curves of which at least one is a polyline (spline / ellipse)."""
+    bu, bv = _curves_bbox(u), _curves_bbox(v)
+    gap_x = max(bu[0] - bv[2], bv[0] - bu[2], 0.0)
+    gap_y = max(bu[1] - bv[3], bv[1] - bu[3], 0.0)
+    if gap_x > 0.0 or gap_y > 0.0:
+        return math.hypot(gap_x, gap_y)
+    if u.kind != "poly":
+        u, v = v, u
+    best = math.inf
+    for a, b in _poly_segments(u):
+        lo_x, hi_x, lo_y, hi_y = min(a[0], b[0]), max(a[0], b[0]), min(a[1], b[1]), max(a[1], b[1])
+        if v.kind == "poly":
+            for c, d in _poly_segments(v):
+                if (
+                    min(c[0], d[0]) > hi_x + best or max(c[0], d[0]) < lo_x - best
+                    or min(c[1], d[1]) > hi_y + best or max(c[1], d[1]) < lo_y - best
+                ):
+                    continue
+                best = min(best, _seg_seg_distance(a, b, c, d))
+        elif v.kind == "line":
+            best = min(best, _seg_seg_distance(a, b, v.a, v.b))
+        else:
+            best = min(best, _seg_arc_distance(a, b, v))
+        if best <= 0.0:
+            return 0.0
+    return best
+
+
 def _curves_distance(u: _Curve, v: _Curve) -> float:
+    if u.kind == "poly" or v.kind == "poly":
+        return _poly_distance(u, v)
     if u.kind == "line" and v.kind == "line":
         return _seg_seg_distance(u.a, u.b, v.a, v.b)
     if u.kind == "line":
@@ -337,6 +409,10 @@ def _curves_distance(u: _Curve, v: _Curve) -> float:
 
 
 def _curves_bbox(curve: _Curve) -> tuple[float, float, float, float]:
+    if curve.kind == "poly":
+        xs = [p[0] for p in curve.pts]
+        ys = [p[1] for p in curve.pts]
+        return (min(xs), min(ys), max(xs), max(ys))
     if curve.kind == "line":
         return (
             min(curve.a[0], curve.b[0]),
@@ -381,6 +457,9 @@ def _loop_area(curves: dict[str, _Curve], segments: list[LoopSegment]) -> float:
         if curve.kind == "line":
             a, b = (curve.b, curve.a) if seg.reversed else (curve.a, curve.b)
             total += 0.5 * ((a[0] - ox) * (b[1] - oy) - (b[0] - ox) * (a[1] - oy))
+        elif curve.kind == "poly":
+            forward = curve.green - 0.5 * (ox * (curve.b[1] - curve.a[1]) - oy * (curve.b[0] - curve.a[0]))
+            total += -forward if seg.reversed else forward
         else:
             forward = _arc_shoelace(curve.center, curve.radius, curve.a0, curve.sweep, ox, oy)
             total += -forward if seg.reversed else forward
@@ -856,6 +935,8 @@ def _check_adjacent_arc_arc(
 def _check_adjacent_pair(
     u: _Curve, v: _Curve, u_rev: bool, v_rev: bool, tol: float
 ) -> None:
+    if u.kind == "poly" or v.kind == "poly":
+        return  # a spline / ellipse only meets its neighbour at the joint (checked against itself separately)
     junctions = _adjacent_junctions(u, u_rev, v, v_rev)
     kinds = (u.kind, v.kind)
     if kinds == ("line", "line"):
@@ -866,8 +947,31 @@ def _check_adjacent_pair(
         _check_adjacent_arc_arc(u, v, u_rev, v_rev, junctions, tol)
 
 
+def _segments_cross(a, b, c, d) -> bool:  # type: ignore[no-untyped-def]
+    def orient(p, q, r) -> float:  # type: ignore[no-untyped-def]
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    d1, d2, d3, d4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+    return d1 * d2 < 0.0 and d3 * d4 < 0.0
+
+
+def _check_poly_self_intersection(curve: _Curve) -> None:
+    segs = _poly_segments(curve)
+    closed = math.hypot(curve.a[0] - curve.b[0], curve.a[1] - curve.b[1]) <= _CONTACT_TOL
+    count = len(segs)
+    for i in range(count):
+        for j in range(i + 2, count):
+            if closed and i == 0 and j == count - 1:
+                continue
+            if _segments_cross(*segs[i], *segs[j]):
+                raise SketchProfileError(f"輪廓自交：曲線 {curve.entity_id} 與自己相交")
+
+
 def _normalize_and_validate(curves: dict[str, _Curve], loops: list[Loop], tol: float) -> None:
     for loop in loops:
+        for eid in loop.entity_ids:
+            if curves[eid].kind == "poly":
+                _check_poly_self_intersection(curves[eid])
         if not loop.is_circle:
             loop.area = _loop_area(curves, loop.segments)
             if loop.area < 0.0:
@@ -962,6 +1066,12 @@ def _ray_loop_crossings(
             if part is None:
                 return None
             total += 1 if part else 0
+        elif curve.kind == "poly":
+            for a, b in _poly_segments(curve):
+                crossing = _ray_seg_crossing(origin, d, a, b)
+                if crossing is None:
+                    return None
+                total += 1 if crossing else 0
         else:
             part = _ray_arc_crossings(origin, d, curve)
             if part is None:
@@ -1083,15 +1193,76 @@ def _loop_snap(
             attach(eid, "b", (e.x, e.y))
         elif isinstance(entity, Circle):
             continue
+        elif isinstance(entity, (Spline, Ellipse)):
+            curve = _curve_of(sketch, entity)
+            attach(eid, "a", curve.a)
+            attach(eid, "b", curve.b)
         else:
             raise SketchProfileError(f"實體 {eid} 不能用於輪廓")
     return snap, shift
+
+
+def _spline_edge(sketch: Sketch, entity: Spline, snap: dict[str, dict[str, tuple[float, float]]] | None) -> cq.Edge:
+    """One B-spline edge (degree 3, C1 joints) made of the spline's Bezier segments."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.Geom import Geom_BSplineCurve
+    from OCP.gp import gp_Pnt
+    from OCP.TColgp import TColgp_Array1OfPnt
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+
+    try:
+        segments = sketch.spline_segments(entity)
+    except SketchError as exc:
+        raise SketchProfileError(str(exc)) from exc
+    poles: list[tuple[float, float]] = [segments[0][0]]
+    for seg in segments:
+        poles.extend([seg[1], seg[2], seg[3]])
+    if snap is not None and entity.id in snap:
+        poles[0] = snap[entity.id]["a"]
+        poles[-1] = snap[entity.id]["b"]
+    if entity.closed:
+        poles[-1] = poles[0]
+    count = len(segments)
+    pole_array = TColgp_Array1OfPnt(1, len(poles))
+    for i, (x, y) in enumerate(poles, start=1):
+        px, py, pz = sketch.plane.to_3d(x, y)
+        pole_array.SetValue(i, gp_Pnt(px, py, pz))
+    knots = TColStd_Array1OfReal(1, count + 1)
+    mults = TColStd_Array1OfInteger(1, count + 1)
+    for i in range(count + 1):
+        knots.SetValue(i + 1, float(i))
+        mults.SetValue(i + 1, 4 if i in (0, count) else 3)
+    curve = Geom_BSplineCurve(pole_array, knots, mults, 3)
+    return cq.Edge(BRepBuilderAPI_MakeEdge(curve).Edge())
+
+
+def _ellipse_edge(sketch: Sketch, entity: Ellipse) -> cq.Edge:
+    try:
+        geom = sketch.ellipse_geometry(entity)
+        t0, sweep = sketch.ellipse_span(entity)
+    except SketchError as exc:
+        raise SketchProfileError(str(exc)) from exc
+    plane = sketch.plane
+    center3 = plane.to_3d(geom.cx, geom.cy)
+    along = plane.to_3d(geom.cx + geom.ux, geom.cy + geom.uy)
+    xdir = cq.Vector(along[0] - center3[0], along[1] - center3[1], along[2] - center3[2])
+    if entity.partial:
+        angle1, angle2 = math.degrees(t0), math.degrees(t0 + sweep)
+    else:
+        angle1 = angle2 = 360.0
+    return cq.Edge.makeEllipse(
+        geom.a, geom.b, cq.Vector(*center3), cq.Vector(*plane.normal), xdir, angle1, angle2
+    )
 
 
 def _edge_for(
     sketch: Sketch, eid: str, snap: dict[str, dict[str, tuple[float, float]]] | None = None
 ) -> cq.Edge:
     entity = sketch.get(eid)
+    if isinstance(entity, Spline):
+        return _spline_edge(sketch, entity, snap)
+    if isinstance(entity, Ellipse):
+        return _ellipse_edge(sketch, entity)
     if isinstance(entity, Circle):
         c = sketch.get(entity.center)
         if not isinstance(c, Point):
@@ -1150,6 +1321,36 @@ def _extent_of(sketch: Sketch, profile: Profile) -> float:
     return max(max(xs) - min(xs), max(ys) - min(ys))
 
 
+def _precise_area(face: cq.Face) -> float:
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(face.wrapped, props, 1e-10, True)
+    return float(props.Mass())
+
+
+def _assemble(edges: list[cq.Edge], tol: float) -> cq.Wire:
+    """Wire of the edges; spline / ellipse ends may miss their neighbours by a solver-sized hair."""
+    try:
+        wire = cq.Wire.assembleEdges(edges)
+        if wire.isValid() and wire.IsClosed():
+            return wire
+    except Exception:  # noqa: BLE001 - OCC raises assorted low level types
+        pass
+    from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
+    from OCP.TopTools import TopTools_HSequenceOfShape
+
+    sequence = TopTools_HSequenceOfShape()
+    for edge in edges:
+        sequence.Append(edge.wrapped)
+    joined = TopTools_HSequenceOfShape()
+    ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(sequence, tol * 10.0, False, joined)
+    if joined.Length() != 1:
+        raise SketchProfileError("輪廓的邊沒有接成一圈（雲形線／橢圓的端點與鄰邊對不上）")
+    return cq.Wire(joined.Value(1))
+
+
 def profile_to_face(profile: Profile, sketch: Sketch, tol: float = 1e-6) -> cq.Face:
     """Build one OCC face from a profile on the sketch's plane."""
     if not isinstance(profile, Profile):
@@ -1169,14 +1370,14 @@ def profile_to_face(profile: Profile, sketch: Sketch, tol: float = 1e-6) -> cq.F
         outer_edges = [
             _edge_for(sketch, eid, outer_snap) for eid in profile.outer.entity_ids
         ]
-        outer_wire = cq.Wire.assembleEdges(outer_edges)
+        outer_wire = _assemble(outer_edges, tol)
         hole_wires: list[cq.Wire] = []
         shift = outer_shift
         for hole in profile.holes:
             hole_snap, hole_shift = _loop_snap(sketch, hole, tol)
             shift += hole_shift
             hole_edges = [_edge_for(sketch, eid, hole_snap) for eid in hole.entity_ids]
-            hole_wires.append(cq.Wire.assembleEdges(hole_edges))
+            hole_wires.append(_assemble(hole_edges, tol))
         face = cq.Face.makeFromWires(outer_wire, hole_wires)
     except SketchProfileError:
         raise
@@ -1189,9 +1390,14 @@ def profile_to_face(profile: Profile, sketch: Sketch, tol: float = 1e-6) -> cq.F
         max(_AREA_ABS_TOL, _AREA_REL_TOL * max(abs(expected), 1.0))
         + _SNAP_AREA_FACTOR * shift * max(1.0, _extent_of(sketch, profile))
     )
-    if abs(face.Area() - expected) > tolerance:
+    curved = any(
+        isinstance(sketch.get(eid), (Spline, Ellipse)) for loop in (profile.outer, *profile.holes) for eid in loop.entity_ids
+    )
+    # OCC's default surface integration is only good to ~1e-5 on spline boundaries
+    area = _precise_area(face) if curved else face.Area()
+    if abs(area - expected) > tolerance:
         raise SketchProfileError(
-            f"面積驗證失敗：預期 {expected:.9g} mm²，實際 {face.Area():.9g} mm²"
+            f"面積驗證失敗：預期 {expected:.9g} mm²，實際 {area:.9g} mm²"
         )
     normal = face.normalAt()
     plane_normal = sketch.plane.normal
@@ -1221,7 +1427,7 @@ def sketch_to_wire(sketch: Sketch, tol: float = 1e-6) -> cq.Wire:
     ids = [
         entity.id
         for entity in sketch.entities.values()
-        if isinstance(entity, (Line, Arc, Circle)) and not entity.construction
+        if isinstance(entity, (Line, Arc, Circle, Spline, Ellipse)) and not entity.construction
     ]
     if not ids:
         raise SketchProfileError("草圖裡沒有線、弧或圓可以組成路徑")

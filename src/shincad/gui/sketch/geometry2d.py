@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
+from shincad.sketch import spline as spl
+from shincad.sketch.errors import SketchError
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
 
 Vec2 = tuple[float, float]
 
@@ -93,8 +95,26 @@ def xy(sketch: Sketch, point_id: str) -> Vec2:
     return (point.x, point.y)
 
 
+def spline_polyline(sketch: Sketch, spline: Spline, per_segment: int = 16) -> list[Vec2]:
+    """The curve of a spline as a polyline (the through-points when it cannot be built)."""
+    try:
+        return spl.sample_segments(sketch.spline_segments(spline), per_segment)
+    except (SketchError, spl.SplineError):
+        pts = [xy(sketch, p) for p in spline.points]
+        return pts + [pts[0]] if spline.closed else pts
+
+
+def ellipse_polyline(sketch: Sketch, ellipse: Ellipse, segments: int = CIRCLE_SEGMENTS) -> list[Vec2]:
+    """The curve of an ellipse (or its partial span) as a polyline (the three points when it cannot be built)."""
+    try:
+        t0, sweep = sketch.ellipse_span(ellipse)
+        return sketch.ellipse_geometry(ellipse).sample(t0, sweep, segments)
+    except (SketchError, spl.SplineError):
+        return [xy(sketch, ellipse.center), xy(sketch, ellipse.major), xy(sketch, ellipse.minor)]
+
+
 def entity_polyline(sketch: Sketch, entity_id: str) -> list[Vec2]:
-    """Polyline of a line, circle or arc (a single vertex for a point)."""
+    """Polyline of a line, circle, arc, spline or ellipse (a single vertex for a point)."""
     entity = sketch.get(entity_id)
     if isinstance(entity, Point):
         return [(entity.x, entity.y)]
@@ -102,6 +122,10 @@ def entity_polyline(sketch: Sketch, entity_id: str) -> list[Vec2]:
         return [xy(sketch, entity.p1), xy(sketch, entity.p2)]
     if isinstance(entity, Circle):
         return circle_polyline(xy(sketch, entity.center), entity.radius)
+    if isinstance(entity, Spline):
+        return spline_polyline(sketch, entity)
+    if isinstance(entity, Ellipse):
+        return ellipse_polyline(sketch, entity)
     assert isinstance(entity, Arc)
     return arc_polyline(xy(sketch, entity.center), xy(sketch, entity.start), xy(sketch, entity.end))
 
@@ -118,6 +142,9 @@ def entity_anchor(sketch: Sketch, entity_id: str) -> Vec2:
         c = xy(sketch, entity.center)
         r = entity.radius * math.sqrt(0.5)
         return (c[0] + r, c[1] + r)
+    if isinstance(entity, (Spline, Ellipse)):
+        poly = entity_polyline(sketch, entity_id)
+        return poly[len(poly) // 2]
     assert isinstance(entity, Arc)
     c = xy(sketch, entity.center)
     s, e = xy(sketch, entity.start), xy(sketch, entity.end)
@@ -141,6 +168,8 @@ def entity_distance(sketch: Sketch, entity_id: str, pos: Vec2) -> float:
         return point_segment_distance(pos, xy(sketch, entity.p1), xy(sketch, entity.p2))
     if isinstance(entity, Circle):
         return abs(dist(pos, xy(sketch, entity.center)) - entity.radius)
+    if isinstance(entity, (Spline, Ellipse)):
+        return spl.closest_on_polyline(entity_polyline(sketch, entity_id), pos)[0]
     assert isinstance(entity, Arc)
     return point_arc_distance(pos, xy(sketch, entity.center), xy(sketch, entity.start), xy(sketch, entity.end))
 
@@ -179,10 +208,12 @@ class Snap:
 
 
 def closest_point_on(sketch: Sketch, entity_id: str, pos: Vec2) -> Vec2:
-    """The point of a line, circle or arc nearest to ``pos``."""
+    """The point of a line, circle, arc, spline or ellipse nearest to ``pos``."""
     from shincad.sketch import curves as cv
     from shincad.sketch.ops import curve_of
 
+    if isinstance(sketch.get(entity_id), (Spline, Ellipse)):
+        return spl.closest_on_polyline(entity_polyline(sketch, entity_id), pos)[1]
     curve = curve_of(sketch, entity_id)
     assert curve is not None
     return cv.point_at(curve, cv.closest_param(curve, pos))
@@ -232,7 +263,7 @@ def snap_point(
             return best[1]
     if edges:
         for entity_id, entity in sketch.entities.items():
-            if isinstance(entity, Point) or entity_id in skip_entities:
+            if isinstance(entity, (Point, Spline, Ellipse)) or entity_id in skip_entities:
                 continue
             distance = entity_distance(sketch, entity_id, pos)
             if distance <= tol and (best is None or distance < best[0]):

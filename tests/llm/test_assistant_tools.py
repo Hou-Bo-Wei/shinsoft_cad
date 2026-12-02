@@ -88,7 +88,7 @@ def test_schemas_describe_units_planes_and_sketch_and_extrude_formats() -> None:
     sketch = _tool(toolset, "feature_add__sketch")["function"]["parameters"]["properties"]["params"]
     data = sketch["properties"]["sketch"]
     assert set(data["required"]) == {"version", "name", "plane", "entities", "constraints", "counters"}
-    assert data["properties"]["entities"]["items"]["properties"]["kind"]["enum"] == ["point", "line", "circle", "arc"]
+    assert data["properties"]["entities"]["items"]["properties"]["kind"]["enum"] == ["point", "line", "circle", "arc", "spline", "ellipse"]
 
 
 def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:

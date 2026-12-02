@@ -27,7 +27,7 @@ from shincad.gui.sketch.geometry2d import (
 )
 from shincad.gui.sketch.workspace import SketchWorkspace, Where
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import Arc, Circle, Line, Point
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Spline
 
 #: Pixels of pointer travel before a press turns into a drag.
 DRAG_THRESHOLD_PX = 3.0
@@ -659,6 +659,10 @@ class SelectTool(Tool):
             ids = [entity.center, entity.start, entity.end]
         elif isinstance(entity, Circle):
             ids = []
+        elif isinstance(entity, Spline):
+            ids = [*entity.points, *(h for h in entity.tangents if h)]
+        elif isinstance(entity, Ellipse):
+            ids = [entity.center, entity.major, entity.minor, *(e for e in (entity.start, entity.end) if e)]
         else:
             ids = [target]
         self._origins = {i: xy(sketch, i) for i in ids}
@@ -912,7 +916,7 @@ class DimensionTool(Tool):
         """The sketch entity under the pointer; else, model geometry (made a reference when ``adopt``)."""
         target = pick(self.ws.sketch, p.pos, p.tol)
         if target is not None:
-            return target
+            return self._dimensionable(target, p, adopt)
         item = self.ws.pick_external(p.pos, p.tol)
         if item is None:
             return None
@@ -924,6 +928,27 @@ class DimensionTool(Tool):
         except SketchError as exc:
             self._fail(exc)
             return None
+
+    def _dimensionable(self, target: str, p: Pointer, adopt: bool) -> str | None:
+        """What a click on ``target`` dimensions: an ellipse stands for its nearer axis line (the radius),
+        a spline for nothing (its through-points are dimensioned instead)."""
+        sketch = self.ws.sketch
+        entity = sketch.entities.get(target)
+        if isinstance(entity, Ellipse):
+            if not entity.major_axis:
+                if adopt:
+                    self.message = "這個橢圓沒有長短軸建構線，無法標註半徑"
+                return None
+            major, minor = xy(sketch, entity.major), xy(sketch, entity.minor)
+            axis = entity.major_axis if dist(p.pos, major) <= dist(p.pos, minor) else entity.minor_axis
+            if adopt:
+                self.message = "橢圓的尺寸標在長軸／短軸線上（半徑），已選取最近的軸線"
+            return axis
+        if isinstance(entity, Spline):
+            if adopt:
+                self.message = "雲形線請標註它經過的點（點與點、點與原點的距離），或選取點加入限制條件"
+            return None
+        return target
 
     def move(self, p: Pointer) -> None:
         self.cursor = p.pos

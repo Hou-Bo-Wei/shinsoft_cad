@@ -159,6 +159,8 @@ def _entity_geometry(plane: SketchPlane, other: Sketch, entity_id: str) -> Geome
         if math.dist(a, b) < _LEN_TOL:
             return ("point", a)
         return ("line", a, b)
+    if not isinstance(entity, (Circle, Arc)):
+        raise ExternalReferenceError("雲形線與橢圓不能當作連動參考（可改選它的點）")
     face_on = sum(u * v for u, v in zip(plane.normal, other.plane.normal))
     if abs(abs(face_on) - 1.0) > 1e-9:
         raise ExternalReferenceError("該草圖與本草圖不平行，圓與圓弧無法投影成圓，請改選圓心或端點")
@@ -261,17 +263,23 @@ def refresh_externals(sketch: Sketch, env: ExternalEnv) -> list[str]:
     points: dict[str, Vec2] = {}
     radii: dict[str, float] = {}
     moved: list[str] = []
+    converted = sketch.converted
     for eid, source in sketch.externals.items():
         label = describe_source(source, env)
         try:
             geometry = resolve_source(source, sketch.plane, env)
         except ExternalReferenceError as exc:
+            if eid in converted:
+                raise ExternalReferenceError(
+                    f"轉換圖元的來源「{label}」失效（懸置）：{exc}；可選取該圖元按右鍵「中斷連結」，或刪除後重新轉換"
+                ) from None
             raise ExternalReferenceError(f"外部參考「{label}」失效（懸置）：{exc}") from None
         entity = sketch.get(eid)
         if geometry[0] != entity.kind:
+            what = "轉換圖元的來源" if eid in converted else "外部參考"
             raise ExternalReferenceError(
-                f"外部參考「{label}」的形狀已改變（原本是{_KIND_LABELS[entity.kind]}，現在是{_KIND_LABELS[geometry[0]]}），"
-                "請刪除這個參考後重新選取"
+                f"{what}「{label}」的形狀已改變（原本是{_KIND_LABELS[entity.kind]}，現在是{_KIND_LABELS[geometry[0]]}），"
+                "請刪除後重新選取"
             )
         before = entity_geometry(sketch, eid)
         if isinstance(entity, Point):
@@ -504,3 +512,22 @@ def pick_item(items: list[ExternalItem], pos: Vec2, tol: float) -> ExternalItem 
         if best is None or (rank, d) < (best[0], best[1]):
             best = (rank, d, item)
     return best[2] if best else None
+
+
+# -- linked 轉換圖元 (convert entities) ---------------------------------------------------------------
+
+
+def convert_sources_for_edge(shape: cadquery.Shape, plane: SketchPlane, index: int, curves: tuple) -> list[tuple[tuple, dict | None]]:
+    """Pair the projected ``curves`` of model edge ``index`` with the persistent source that keeps them linked.
+
+    An edge that projects to exactly one line, circle or arc gets the ``edge`` source (and the geometry the
+    rebuild will find again); anything else (an ellipse seen at an angle, a spline) stays a plain copy.
+    """
+    if len(curves) == 1 and curves[0][0] in ("line", "circle", "arc"):
+        try:
+            geometry = _edge_geometry(plane, shape.Edges()[index])
+            if geometry[0] == curves[0][0]:
+                return [(geometry, _edge_source(shape, index))]
+        except (ExternalReferenceError, IndexError, KernelError, refs.StaleReferenceError):
+            pass
+    return [(curve, None) for curve in curves]

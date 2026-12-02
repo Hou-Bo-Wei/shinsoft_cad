@@ -977,7 +977,7 @@ def test_from_dict_duplicate_entity_id(rectangle_sketch: Sketch) -> None:
 
 def test_from_dict_unknown_entity_kind(rectangle_sketch: Sketch) -> None:
     data = rectangle_sketch.to_dict()
-    data["entities"].append({"kind": "spline", "id": "sp1"})
+    data["entities"].append({"kind": "hyperbola", "id": "sp1"})
     with pytest.raises(SketchError, match="kind"):
         Sketch.from_dict(data)
 

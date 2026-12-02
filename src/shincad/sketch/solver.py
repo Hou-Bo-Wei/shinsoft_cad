@@ -72,6 +72,20 @@ kernel handles exactly:
   level corruption (e.g. an arc whose three points all collapse onto one
   spot) still raises :class:`SketchSolverError`.
 
+Splines and ellipses
+--------------------
+A spline (``Spline``) is only a function of its through-points and tangent-handle points, which are
+ordinary solver points: nothing special is emitted for it. ``tangent(spline, line|arc|spline)`` acts at
+a spline end that touches an end of the other entity and is built from the end's tangent handle: a
+hidden line end-point -> handle is made parallel to the line (or to the other spline's handle line) or
+perpendicular to the radius to the arc end.
+
+An ellipse (``Ellipse``) is a function of its three points (centre, major end, minor end); the solver
+keeps its axes perpendicular (a hidden ``perpendicular`` unless the sketch has one). The end points of a
+partial ellipse must lie on the ellipse: that is built as a trammel of Archimedes, i.e. hidden points
+A', B' that slide on the major / minor axis lines with ``|A'P| = b``, ``|PB'| = a`` and P on the line
+A'B'; P then has exactly one degree of freedom, along the ellipse.
+
 Curve sizes
 -----------
 Radii are free variables: a circle/arc whose size is not decided by user
@@ -126,6 +140,7 @@ from typing import Any
 from python_solvespace import slvs
 
 from .errors import SketchError
+from . import spline as spl
 from .model import (
     _RADIUS_ABS_TOL,
     _RADIUS_REL_TOL,
@@ -376,6 +391,98 @@ class _Context:
             self.system.dragged(self.points[pid], self.wp)
 
 
+def _patch_ellipse_ends(
+    sketch: Sketch, coords: dict[str, tuple[float, float]], drag_map: Mapping[str, tuple[float, float]]
+) -> None:
+    """Put the end points of every partial ellipse on the ellipse (the trammel starts from a consistent state)."""
+    for ellipse in sketch.ellipses:
+        if not ellipse.partial:
+            continue
+        try:
+            geom = spl.EllipseGeom(coords[ellipse.center], coords[ellipse.major], coords[ellipse.minor])
+        except spl.SplineError:
+            continue
+        for pid in (ellipse.start, ellipse.end):
+            if pid not in drag_map:
+                coords[pid] = geom.point(geom.param(coords[pid]))
+
+
+def _add_ellipse_support(ctx: _Context, sketch: Sketch) -> None:
+    """Hidden constraints that make an ellipse an ellipse (see the module docstring)."""
+    system, wp = ctx.system, ctx.wp
+    for ellipse in sketch.ellipses:
+        try:
+            geom = spl.EllipseGeom(ctx.coords[ellipse.center], ctx.coords[ellipse.major], ctx.coords[ellipse.minor])
+        except spl.SplineError as exc:
+            raise SketchSolverError(f"橢圓 {ellipse.id} 無法求解：{exc}") from exc
+        major_line = ctx.lines.get(ellipse.major_axis) or system.add_line_2d(ctx.points[ellipse.center], ctx.points[ellipse.major], wp)
+        minor_line = ctx.lines.get(ellipse.minor_axis) or system.add_line_2d(ctx.points[ellipse.center], ctx.points[ellipse.minor], wp)
+        already = any(
+            c.type == "perpendicular" and not c.reference and set(c.refs) == {ellipse.major_axis, ellipse.minor_axis}
+            for c in sketch.constraints
+        )
+        if not already:
+            system.perpendicular(major_line, minor_line, wp)
+        if not ellipse.partial:
+            continue
+        length = geom.a + geom.b
+        normal = (-geom.uy, geom.ux)
+        for pid in (ellipse.start, ellipse.end):
+            t = geom.param(ctx.coords[pid])
+            c = (geom.cx, geom.cy)
+            a_slide = system.add_point_2d(
+                c[0] + length * math.cos(t) * geom.ux, c[1] + length * math.cos(t) * geom.uy, wp
+            )
+            b_slide = system.add_point_2d(
+                c[0] + length * math.sin(t) * normal[0], c[1] + length * math.sin(t) * normal[1], wp
+            )
+            rod = system.add_line_2d(a_slide, b_slide, wp)
+            near = system.add_line_2d(a_slide, ctx.points[pid], wp)  # |A'P| = b
+            far = system.add_line_2d(ctx.points[pid], b_slide, wp)  # |PB'| = a
+            for point, line in ((a_slide, major_line), (b_slide, minor_line), (ctx.points[pid], rod)):
+                system.add_constraint(
+                    int(slvs.Constraint.PT_ON_LINE), wp, 0.0, point, slvs.Entity.NONE, line, slvs.Entity.NONE
+                )
+            system.equal(near, minor_line, wp)
+            system.equal(far, major_line, wp)
+
+
+def _tangent_spline(ctx: _Context, sketch: Sketch, refs: Sequence[str]) -> int | None:
+    """Tangency of a spline end with a line, an arc or another spline, built from the tangent handles."""
+    system, wp = ctx.system, ctx.wp
+    try:
+        contacts = sketch.spline_tangent_contacts(refs[0], refs[1])
+    except SketchError:
+        return None
+    handle_lines: dict[str, Any] = {}
+    for spline_id, index, _other_point in contacts:
+        spline = sketch.get(spline_id)
+        handle = spline.handle_of(index)  # type: ignore[union-attr]
+        if not handle:
+            return None
+        handle_lines[spline_id] = system.add_line_2d(
+            ctx.points[spline.points[index]], ctx.points[handle], wp  # type: ignore[union-attr]
+        )
+    first, second = sketch.get(refs[0]), sketch.get(refs[1])
+    if first.kind == "spline" and second.kind == "spline":
+        system.parallel(handle_lines[refs[0]], handle_lines[refs[1]], wp)
+        return 1
+    spline_id, _index, other_point = contacts[0]
+    other = second if refs[0] == spline_id else first
+    hl = handle_lines[spline_id]
+    if other.kind == "line":
+        system.parallel(hl, ctx.lines[other.id], wp)
+        return 1
+    assert other.kind == "arc"
+    center = ctx.coords[other.center]  # type: ignore[union-attr]
+    contact = ctx.coords[other_point]
+    if math.hypot(contact[0] - center[0], contact[1] - center[1]) <= _ZERO_RADIUS_TOL:
+        return None
+    radial = system.add_line_2d(ctx.points[other.center], ctx.points[other_point], wp)  # type: ignore[union-attr]
+    system.perpendicular(hl, radial, wp)
+    return 1
+
+
 def _pin_externals(ctx: _Context, sketch: Sketch, drag_map: Mapping[str, tuple[float, float]]) -> None:
     """External references follow the model, not the solver: their points and radii are held fixed."""
     members = sketch.external_members()
@@ -482,6 +589,8 @@ def _convert_tangent(
     """Dispatch a tangent constraint over its curve kinds."""
     if "point" in signature:
         return None
+    if "spline" in signature:
+        return _tangent_spline(ctx, sketch, refs)
     curve_idx = next(
         (i for i, kind in enumerate(signature) if kind in ("circle", "arc")), None
     )
@@ -1079,6 +1188,7 @@ def solve_sketch(
             )
         raise
     _perturb_parallel_angle_lines(sketch, coords, drag_map)
+    _patch_ellipse_ends(sketch, coords, drag_map)
     if not sketch.entities:
         return SolveResult("empty", 0, {}, {}, (), ())
 
@@ -1086,6 +1196,7 @@ def solve_sketch(
     ctx.add_entities(sketch)
     ctx.apply_drag(drag_map)
     _pin_externals(ctx, sketch, drag_map)
+    _add_ellipse_support(ctx, sketch)
 
     order: list[str | None] = [None] * ctx.system.cons_len()
     unsupported: list[str] = []

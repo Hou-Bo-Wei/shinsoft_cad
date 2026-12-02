@@ -96,13 +96,30 @@ _ENTITY_PROPERTIES: dict[str, dict] = {
     "start": _ID,
     "end": _ID,
     "construction": {"type": "boolean"},
+    "points": {"type": "array", "items": _ID, "minItems": 2},
+    "closed": {"type": "boolean"},
+    "tangents": {"type": "array", "items": {"type": "string"}},
+    "major": _ID,
+    "minor": _ID,
+    "major_axis": {"type": "string"},
+    "minor_axis": {"type": "string"},
 }
-# The keys of each kind: Sketch.from_dict requires all of them and no others.
+# The keys of each kind: Sketch.from_dict requires all of them (except the optional ones below) and no others.
 _ENTITY_KEYS: dict[str, tuple[str, ...]] = {
     "point": ("x", "y"),
     "line": ("p1", "p2", "construction"),
     "circle": ("center", "radius", "construction"),
     "arc": ("center", "start", "end", "construction"),
+    "spline": ("points",),
+    "ellipse": ("center", "major", "minor"),
+}
+#: Keys a spline / ellipse record may add (older records and the AI can leave them out).
+_ENTITY_OPTIONAL_KEYS: dict[str, dict[str, dict]] = {
+    "spline": {"closed": _ENTITY_PROPERTIES["closed"], "tangents": _ENTITY_PROPERTIES["tangents"], "construction": _ENTITY_PROPERTIES["construction"]},
+    "ellipse": {
+        "major_axis": _ENTITY_PROPERTIES["major_axis"], "minor_axis": _ENTITY_PROPERTIES["minor_axis"],
+        "start": {"type": "string"}, "end": {"type": "string"}, "construction": _ENTITY_PROPERTIES["construction"],
+    },
 }
 
 
@@ -113,7 +130,8 @@ def _entity_schema() -> dict:
                 "kind": {"type": "string", "enum": [kind]},
                 "id": _ID,
                 **{key: _ENTITY_PROPERTIES[key] for key in keys},
-            }
+            },
+            _ENTITY_OPTIONAL_KEYS.get(kind),
         )
         for kind, keys in _ENTITY_KEYS.items()
     ]
@@ -123,6 +141,8 @@ def _entity_schema() -> dict:
             "kind": {"type": "string", "enum": list(_ENTITY_KEYS)},
             "id": _ID,
             **_ENTITY_PROPERTIES,
+            "start": {"type": "string"},
+            "end": {"type": "string"},
         },
         "required": ["kind", "id"],
         "additionalProperties": False,
@@ -248,6 +268,8 @@ _EXTERNALS_TEXT = (
     "datum_axis {name: x|y|z}；ref_axis {feature: 基準軸特徵 id}；edge {ref: 邊的選取器規格}（直線、圓或圓弧邊，圓只限與草圖平行）；"
     "vertex {edge: 邊的選取器規格, near: [x,y,z]}（該邊上最靠近 near 的端點）；edge_center {ref: 圓形邊的選取器規格}（圓心）；"
     "sketch_entity {feature: 草圖特徵 id, entity: 該草圖的圖元 id}。"
+    "每筆可另加 convert=true：「轉換圖元」——該圖元是一般（非建構）幾何，輪廓可以用它，但位置仍連動、重建時跟著來源更新"
+    "（來源只能是 edge 或 sketch_entity 的直線、圓、圓弧）；省略或 false 才是建構用的外部參考。"
     "選取器規格與 face_ref 內的 selector 相同格式。外部圖元本身要照一般圖元寫進 entities（座標寫目前投影位置即可，重建會重算），"
     "尺寸與限制條件照常引用它的 id。"
 )
@@ -282,6 +304,12 @@ _SKETCH_DATA_SCHEMA = {
                 "circle {kind, id, center, radius, construction}；"
                 "arc {kind, id, center, start, end, construction}（由 start 逆時針到 end，"
                 "start 與 end 到 center 的距離須相等，容差 1e-6 mm，座標請給足夠的小數位）。"
+                "spline {kind, id, points, closed?, tangents?, construction?}（雲形線：曲線通過 points 依序列出的點 id，至少 2 個，"
+                "closed=true 時最後一點接回第一點、至少 3 個；tangents 選填，與 points 等長，給某點的「切線控制點」id（切線方向與力度＝控制點 − 該點），"
+                "沒有的位置給空字串；曲線由這些點自動算出，不需要給曲線座標）；"
+                "ellipse {kind, id, center, major, minor, major_axis?, minor_axis?, start?, end?, construction?}（橢圓：center 是中心點，"
+                "major 是長軸半徑的端點，minor 是短軸半徑的端點，兩條半徑必須垂直；major_axis／minor_axis 選填，是中心到 major／minor 的建構線 id"
+                "（要另外放兩條 construction=true 的 line，這樣才能標長短軸尺寸）；start 與 end 同時給＝部分橢圓，兩個點必須落在橢圓上，從 start 逆時針到 end）。"
                 "p1/p2/center/start/end 是 point 的 id，同一圖元的兩端點不可是同一個點；"
                 "圖元與約束的 id 在草圖內不可重複。"
                 "construction 一般給 false；true 的圖元是輔助線，不構成輪廓。"
@@ -295,7 +323,11 @@ _SKETCH_DATA_SCHEMA = {
             "description": _EXTERNALS_TEXT,
             "items": {
                 "type": "object",
-                "properties": {"id": _ID, "source": {"type": "object", "properties": {"type": {"type": "string", "enum": list(SOURCE_TYPES)}}, "required": ["type"]}},
+                "properties": {
+                    "id": _ID,
+                    "source": {"type": "object", "properties": {"type": {"type": "string", "enum": list(SOURCE_TYPES)}}, "required": ["type"]},
+                    "convert": {"type": "boolean"},
+                },
                 "required": ["id", "source"],
                 "additionalProperties": False,
             },

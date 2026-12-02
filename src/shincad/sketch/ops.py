@@ -23,7 +23,8 @@ from shincad.sketch.curves import (
     Vec2,
 )
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import Arc, Circle, Constraint, Line, Point, Sketch
+from shincad.sketch import spline as spl
+from shincad.sketch.model import Arc, Circle, Constraint, Ellipse, Line, Point, Sketch, Spline
 
 #: Constraint types that carry a number and measure a length.
 LENGTH_DIMENSIONS = frozenset({"distance", "hdistance", "vdistance", "radius", "diameter"})
@@ -39,8 +40,18 @@ def xy(sketch: Sketch, point_id: str) -> Vec2:
     return (point.x, point.y)
 
 
+def _owned_axes(sketch: Sketch, ids: Iterable[str]) -> set[str]:
+    """Axis lines of the selected ellipses (they travel with their ellipse)."""
+    out: set[str] = set()
+    for i in ids:
+        entity = sketch.entities.get(i)
+        if isinstance(entity, Ellipse):
+            out.update(l for l in (entity.major_axis, entity.minor_axis) if l)
+    return out
+
+
 def curve_of(sketch: Sketch, entity_id: str) -> Curve | None:
-    """The geometry of a line, circle or arc (None for a point)."""
+    """The geometry of a line, circle or arc (None for a point, a spline or an ellipse)."""
     entity = sketch.get(entity_id)
     if isinstance(entity, Line):
         return Seg(xy(sketch, entity.p1), xy(sketch, entity.p2))
@@ -196,6 +207,8 @@ def trim_at(sketch: Sketch, entity_id: str, pos: Vec2) -> str:
     entity = sketch.get(entity_id)
     if isinstance(entity, Point):
         raise SketchError("點不能修剪")
+    if isinstance(entity, (Spline, Ellipse)):
+        raise SketchError("雲形線與橢圓目前不能修剪（可選取後刪除，或改用點調整形狀）")
     curve = curve_of(sketch, entity_id)
     assert curve is not None
     cuts = _cuts_of(sketch, entity, curve)
@@ -304,6 +317,8 @@ def _trim_circle(sketch: Sketch, circle: Circle, curve: Circ, cuts: list[_Cut], 
 def extend_target(sketch: Sketch, entity_id: str, pos: Vec2) -> tuple[str, Vec2, str, Curve, bool]:
     """Where ``extend_at`` would take the end near ``pos``: (end point id, new position, cutter id, curve, at_end)."""
     entity = sketch.get(entity_id)
+    if isinstance(entity, (Spline, Ellipse)):
+        raise SketchError("雲形線與橢圓目前不能延伸")
     if not isinstance(entity, (Line, Arc)):
         raise SketchError("只有直線與圓弧可以延伸")
     curve = curve_of(sketch, entity_id)
@@ -538,6 +553,8 @@ def offset_entities(
         raise SketchError("偏移距離必須大於 0")
     members = [i for i in ids if isinstance(sketch.entities.get(i), (Line, Arc, Circle))]
     if not members:
+        if any(isinstance(sketch.entities.get(i), (Spline, Ellipse)) for i in ids):
+            raise SketchError("雲形線與橢圓目前不支援偏移")
         raise SketchError("請先選取要偏移的線、弧或圓")
     created: list[str] = []
     circles = [i for i in members if isinstance(sketch.get(i), Circle)]
@@ -749,11 +766,27 @@ def mirror_entities(sketch: Sketch, ids: Sequence[str], axis_id: str) -> list[st
         if pid not in loose_ends:
             _try_add(sketch, "symmetric", [pid, new_pid, axis_id])
     created: list[str] = []
+    axes = _owned_axes(sketch, members)
     for i in members:
         entity = sketch.get(i)
+        if i in axes:
+            continue
         if isinstance(entity, Point):
             if mapping[i] != i and mapping[i] not in created:
                 created.append(mapping[i])
+        elif isinstance(entity, Spline):
+            new_points = [mapping[p] for p in entity.points]
+            if new_points == list(entity.points):
+                continue
+            handles = [mapping[t] if t else "" for t in entity.tangents]
+            created.append(sketch.add_spline(new_points, entity.closed, handles, entity.construction))
+        elif isinstance(entity, Ellipse):
+            c, a, b = mapping[entity.center], mapping[entity.major], mapping[entity.minor]
+            if (c, a, b) == (entity.center, entity.major, entity.minor):
+                continue
+            start = mapping[entity.start] if entity.partial else ""
+            end = mapping[entity.end] if entity.partial else ""
+            created.append(sketch.add_ellipse(c, a, b, start=end, end=start, axes=bool(entity.major_axis), construction=entity.construction))
         elif isinstance(entity, Line):
             if mapping[entity.p1] == entity.p1 and mapping[entity.p2] == entity.p2:
                 continue
@@ -805,11 +838,30 @@ def copy_entities(
         pmap[pid] = sketch.add_point(p[0], p[1])
     emap: dict[str, str] = {}
     created: list[str] = []
+    axes = _owned_axes(sketch, members)
     for i in members:
         entity = sketch.get(i)
+        if i in axes:
+            continue
         if isinstance(entity, Point):
             emap[i] = pmap[i]
             created.append(pmap[i])
+        elif isinstance(entity, Spline):
+            emap[i] = sketch.add_spline(
+                [pmap[p] for p in entity.points], entity.closed, [pmap[t] if t else "" for t in entity.tangents], entity.construction
+            )
+            created.append(emap[i])
+        elif isinstance(entity, Ellipse):
+            emap[i] = sketch.add_ellipse(
+                pmap[entity.center], pmap[entity.major], pmap[entity.minor],
+                start=pmap[entity.start] if entity.partial else "", end=pmap[entity.end] if entity.partial else "",
+                axes=bool(entity.major_axis), construction=entity.construction,
+            )
+            new_ellipse = sketch.get(emap[i])
+            assert isinstance(new_ellipse, Ellipse)
+            if entity.major_axis:
+                emap[entity.major_axis], emap[entity.minor_axis] = new_ellipse.major_axis, new_ellipse.minor_axis
+            created.append(emap[i])
         elif isinstance(entity, Line):
             emap[i] = sketch.add_line(pmap[entity.p1], pmap[entity.p2], entity.construction)
             created.append(emap[i])
@@ -1298,12 +1350,39 @@ def add_projected_curves(sketch: Sketch, curves: Sequence[tuple], *, fixed: bool
     return created
 
 
+def add_linked_curves(sketch: Sketch, items: Sequence[tuple[tuple, dict | None]]) -> list[str]:
+    """Convert model geometry as linked entities (SolidWorks 「轉換圖元」, relation 「在邊線上」).
+
+    ``items`` are ``(curve tuple, source)`` pairs as made by ``sketch.external`` (the curve is where the source
+    is now). A curve with a source becomes an ordinary entity that follows the model at every rebuild; one
+    without (an approximation by line segments) is added as plain fixed geometry. Returns the new ids.
+    """
+    created: list[str] = []
+    plain: list[tuple] = []
+    for curve, source in items:
+        if source is None:
+            plain.append(curve)
+            continue
+        existing = sketch.find_external(source, convert=True)
+        if existing is None:
+            created.append(sketch.add_external(curve, source, convert=True))
+    if plain:
+        created.extend(add_projected_curves(sketch, plain))
+    return created
+
+
 def _is_fixed(sketch: Sketch, point_id: str) -> bool:
     return any(c.type == "fixed" and c.refs == (point_id,) for c in sketch.constraints)
 
 
 def project_sketch_curves(source: Sketch, plane) -> list[tuple]:  # type: ignore[no-untyped-def]
     """The non-construction geometry of ``source`` projected onto ``plane`` (a SketchPlane), as curve tuples."""
+    return [curve for _entity, curve in project_sketch_items(source, plane)]
+
+
+def project_sketch_items(source: Sketch, plane) -> list[tuple[str | None, tuple]]:  # type: ignore[no-untyped-def]
+    """Like :func:`project_sketch_curves` but each curve comes with the id of the source entity it is
+    exactly (a line, or a circle / arc seen face-on); ``None`` for polyline approximations (those cannot be linked)."""
     normal_dot = sum(a * b for a, b in zip(source.plane.normal, plane.normal))
     parallel = abs(abs(normal_dot) - 1.0) < 1e-9
     flipped = normal_dot < 0.0
@@ -1314,22 +1393,33 @@ def project_sketch_curves(source: Sketch, plane) -> list[tuple]:  # type: ignore
     def chain(points: list[Vec2]) -> list[tuple]:
         return [("line", to2(a), to2(b)) for a, b in zip(points, points[1:]) if cv.dist(a, b) > LEN_TOL]
 
-    out: list[tuple] = []
+    out: list[tuple[str | None, tuple]] = []
+
+    def add(entity_id: str | None, curves: list[tuple]) -> None:
+        out.extend((entity_id if len(curves) == 1 else None, c) for c in curves)
+
     for entity in source.entities.values():
         if isinstance(entity, Point) or entity.construction:
             continue
+        if isinstance(entity, Spline):
+            add(None, chain(spl.sample_segments(source.spline_segments(entity), 16)))
+            continue
+        if isinstance(entity, Ellipse):
+            t0, sweep = source.ellipse_span(entity)
+            add(None, chain(source.ellipse_geometry(entity).sample(t0, sweep, 96)))
+            continue
         curve = curve_of(source, entity.id)
         if isinstance(curve, Seg):
-            out.extend(chain([curve.a, curve.b]))
+            add(entity.id, chain([curve.a, curve.b]))
         elif isinstance(curve, Circ):
             if parallel:
-                out.append(("circle", to2(curve.c), curve.r))
+                add(entity.id, [("circle", to2(curve.c), curve.r)])
             else:
-                out.extend(chain([cv.point_on_circle(curve.c, curve.r, k * cv.TWO_PI / 48) for k in range(49)]))
+                add(None, chain([cv.point_on_circle(curve.c, curve.r, k * cv.TWO_PI / 48) for k in range(49)]))
         elif isinstance(curve, ArcCurve):
             if parallel:
                 s, e = to2(curve.start), to2(curve.end)
-                out.append(("arc", to2(curve.c), e, s) if flipped else ("arc", to2(curve.c), s, e))
+                add(entity.id, [("arc", to2(curve.c), e, s) if flipped else ("arc", to2(curve.c), s, e)])
             else:
-                out.extend(chain([cv.point_at(curve, curve.sweep * k / 24) for k in range(25)]))
+                add(None, chain([cv.point_at(curve, curve.sweep * k / 24) for k in range(25)]))
     return out

@@ -451,7 +451,7 @@ def test_make_tool_knows_every_tool_and_rejects_others():
     for name in ("select", "line", "rectangle", "center_rectangle", "circle", "arc", "dimension"):
         assert make_tool(name, ws, lambda s, e: None).name == name
     with pytest.raises(KeyError):
-        make_tool("spline", ws, lambda s, e: None)
+        make_tool("hyperbola", ws, lambda s, e: None)
 
 
 def test_infer_dimension_rules():

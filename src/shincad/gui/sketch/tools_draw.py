@@ -1,5 +1,6 @@
 """More sketch drawing tools: centerline, point, 3-point arc, tangent arc, perimeter circle,
-slot, polygon, 3-point rectangle and parallelogram (no Qt, no VTK; state machines on 2D pointers).
+slot, polygon, 3-point rectangle, parallelogram, spline, ellipse and partial ellipse
+(no Qt, no VTK; state machines on 2D pointers).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from shincad.gui.sketch.tools import LineTool, Option, Pointer, Tool
 from shincad.gui.sketch.workspace import SketchWorkspace, Where
 from shincad.sketch import curves as cv
 from shincad.sketch import ops
+from shincad.sketch import spline as spl
 from shincad.sketch.errors import SketchError
 from shincad.sketch.model import Arc, Line
 
@@ -453,7 +455,180 @@ class PolygonTool(Tool):
         return [[*pts, pts[0]], circle_polyline(c, radius), [c, self.cursor]]
 
 
+class SplineTool(Tool):
+    """雲形線: click the points the curve passes through; double-click or Esc finishes.
+
+    Clicking the first point again (after at least three) closes the curve.
+    """
+
+    name = "spline"
+    label = "雲形線"
+    ctrl_selects = True
+
+    def __init__(self, ws: SketchWorkspace) -> None:
+        super().__init__(ws)
+        self.points: list[Where] = []
+        self.cursor: Vec2 | None = None
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.points)
+
+    @property
+    def prompt(self) -> str:
+        if not self.points:
+            return "點選雲形線經過的第一個點"
+        closable = "；再點第一個點可封閉" if len(self.points) >= 3 else ""
+        return f"繼續點選經過的點（已有 {len(self.points)} 個），雙擊或按 Esc 完成{closable}"
+
+    def move(self, p: Pointer) -> None:
+        snap = self._snap(p)
+        self.cursor = snap.xy if snap is not None else p.pos
+
+    def _closes(self, pos: Vec2, tol: float) -> bool:
+        return len(self.points) >= 3 and dist(pos, _pos(self.points[0])) <= tol
+
+    def click(self, p: Pointer) -> None:
+        self.message = ""
+        snap = self._snap(p)
+        where: Where = snap if snap is not None else p.pos
+        pos = _pos(where)
+        if self._closes(pos, p.tol):
+            self._finish(closed=True)
+            return
+        if self.points and (dist(pos, _pos(self.points[0])) <= p.tol or dist(pos, _pos(self.points[-1])) < p.tol / 4.0):
+            return  # the same spot again (a double click, or a close attempt with too few points)
+        if isinstance(where, Snap) and where.kind == "point" and any(
+            isinstance(w, Snap) and w.point_id == where.point_id for w in self.points
+        ):
+            return
+        self.points.append(where)
+        self.cursor = pos
+
+    def double_click(self, p: Pointer) -> bool:
+        self._finish(closed=False)
+        return True
+
+    def cancel(self) -> bool:
+        was_busy = self.busy
+        if len(self.points) >= 2:
+            self._finish(closed=False)
+        self.points = []
+        self.cursor = None
+        self._hint = None
+        return was_busy
+
+    def _finish(self, closed: bool) -> None:
+        points, self.points = self.points, []
+        self.cursor = None
+        self._hint = None
+        if len(points) < 2:
+            return
+        try:
+            self.ws.add_spline(points, closed)
+        except SketchError as exc:
+            self._fail(exc)
+
+    def preview(self) -> list[list[Vec2]]:
+        pts = [_pos(w) for w in self.points]
+        if self.cursor is not None and pts and dist(self.cursor, pts[-1]) > 1e-9:
+            pts.append(self.cursor)
+        if len(pts) < 2:
+            return []
+        closed = len(self.points) >= 3 and self.cursor is not None and dist(self.cursor, pts[0]) < 1e-9
+        if closed:
+            pts = pts[:-1]
+        try:
+            return [spl.sample_segments(spl.bezier_segments(pts, closed), 16)]
+        except spl.SplineError:
+            return [pts]
+
+
+def _ellipse_preview(center: Vec2, major: Vec2, minor_toward: Vec2) -> tuple[spl.EllipseGeom, Vec2] | None:
+    try:
+        minor = SketchWorkspace.ellipse_minor_end(center, major, minor_toward)
+        return spl.EllipseGeom(center, major, minor), minor
+    except (SketchError, spl.SplineError):
+        return None
+
+
+class EllipseTool(_MultiClickTool):
+    """橢圓: 中心 → 長軸端點 → 短軸端點 (the two radii are perpendicular; their construction axes are kept)."""
+
+    name = "ellipse"
+    label = "橢圓"
+    steps = 3
+
+    @property
+    def prompt(self) -> str:
+        return ("點選橢圓的中心", "點選長軸的端點（決定長軸半徑與方向）", "點選短軸的端點（決定短軸半徑）")[len(self.points)]
+
+    def build(self, points: list[Where]) -> None:
+        self.ws.add_ellipse(points[0], points[1], _pos(points[2]))
+
+    def preview(self) -> list[list[Vec2]]:
+        if not self.points or self.cursor is None:
+            return []
+        c = _pos(self.points[0])
+        if len(self.points) == 1:
+            return [[c, self.cursor]]
+        a = _pos(self.points[1])
+        made = _ellipse_preview(c, a, self.cursor)
+        if made is None:
+            return [[c, a]]
+        geom, minor = made
+        return [geom.sample(0.0, spl.TWO_PI), [c, a], [c, minor]]
+
+
+class PartialEllipseTool(_MultiClickTool):
+    """部分橢圓: 中心 → 長軸端點 → 短軸端點 → 圓弧起點 → 圓弧終點 (逆時針)."""
+
+    name = "ellipse_partial"
+    label = "部分橢圓"
+    steps = 5
+
+    @property
+    def prompt(self) -> str:
+        return (
+            "點選橢圓的中心",
+            "點選長軸的端點（決定長軸半徑與方向）",
+            "點選短軸的端點（決定短軸半徑）",
+            "點選圓弧的起點（落在橢圓上）",
+            "點選圓弧的終點（從起點逆時針畫到這裡）",
+        )[len(self.points)]
+
+    def build(self, points: list[Where]) -> None:
+        self.ws.add_ellipse(points[0], points[1], _pos(points[2]), _pos(points[3]), _pos(points[4]))
+
+    def preview(self) -> list[list[Vec2]]:
+        if not self.points or self.cursor is None:
+            return []
+        c = _pos(self.points[0])
+        if len(self.points) == 1:
+            return [[c, self.cursor]]
+        a = _pos(self.points[1])
+        if len(self.points) == 2:
+            made = _ellipse_preview(c, a, self.cursor)
+            if made is None:
+                return [[c, a]]
+            geom, minor = made
+            return [geom.sample(0.0, spl.TWO_PI), [c, a], [c, minor]]
+        made = _ellipse_preview(c, a, _pos(self.points[2]))
+        if made is None:
+            return []
+        geom, minor = made
+        shapes = [[c, a], [c, minor]]
+        if len(self.points) == 3:
+            return [geom.sample(0.0, spl.TWO_PI), *shapes, [c, self.cursor]]
+        t0 = geom.param(_pos(self.points[3]))
+        sweep = spl.arc_sweep(t0, geom.param(self.cursor))
+        return [geom.sample(t0, sweep), *shapes]
+
+
 TOOLS: dict[str, Callable[[SketchWorkspace], Tool]] = {
+    "spline": SplineTool,
+    "ellipse": EllipseTool,
+    "ellipse_partial": PartialEllipseTool,
     "centerline": CenterlineTool,
     "point": PointTool,
     "arc_3pt": ThreePointArcTool,

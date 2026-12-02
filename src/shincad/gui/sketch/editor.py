@@ -68,6 +68,9 @@ TOOL_INFO = {
     "slot": ("直槽口", "點選槽口兩端的圓心，再移動滑鼠決定寬度"),
     "polygon": ("多邊形", "點選中心，再決定大小與方向；邊數與圓的種類在左側「工具」設定"),
     "point": ("點", "在要放置點的位置點一下"),
+    "ellipse": ("橢圓", "依序點選中心、長軸端點、短軸端點；長短軸以建構線保留，可標註半徑與角度"),
+    "ellipse_partial": ("部分橢圓", "依序點選中心、長軸端點、短軸端點，再點圓弧的起點與終點（逆時針）"),
+    "spline": ("雲形線", "依序點選曲線經過的點，雙擊或 Esc 完成；再點第一個點可封閉；在點上按右鍵可加切線控制"),
     "trim": ("修剪圖元", "點選或拖曳劃過要刪除的線段，修剪到最近的交點；另有「邊角」方式"),
     "extend": ("延伸", "把直線或圓弧的一端延伸到下一個碰到的圖元"),
     "offset": ("偏移圖元", "把選取的圖元（可整條鏈）偏移指定距離，並做出平行與距離限制"),
@@ -88,7 +91,8 @@ TOOL_INFO = {
 TOOL_LAYOUT = (
     ("dimension",),
     ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"), ("slot",),
-    ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("polygon",), ("fillet_sketch", "chamfer_sketch"),
+    ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("ellipse", "ellipse_partial"), ("polygon",),
+    ("spline",), ("fillet_sketch", "chamfer_sketch"),
     ("point",), None,
     ("trim", "extend"), ("convert_entities",), ("offset",), ("mirror_sketch",),
     ("pattern_linear_sketch", "pattern_circular_sketch"),
@@ -806,6 +810,7 @@ class SketchEditor(QObject):
                 )
             constraints.setEnabled(bool(found))
             menu.addAction(self.construction_action)
+            self._add_spline_and_link_items(menu, entities)
             menu.addAction(self.delete_action)
         elif ws.selection:
             menu.addSeparator()
@@ -818,6 +823,63 @@ class SketchEditor(QObject):
         menu.addAction(self.confirm_action)
         menu.addAction(self.cancel_action)
         return menu
+
+    def _spline_points_in(self, ids: list[str]) -> list[tuple[str, int]]:
+        """(spline id, index) of the through-points among the selection (a spline stands for all its points)."""
+        sketch = self.ws.sketch if self.ws is not None else None
+        if sketch is None:
+            return []
+        found: list[tuple[str, int]] = []
+        for spline in sketch.splines:
+            for index, point_id in enumerate(spline.points):
+                if (spline.id in ids or point_id in ids) and (spline.id, index) not in found:
+                    found.append((spline.id, index))
+        return found
+
+    def _add_spline_and_link_items(self, menu: QMenu, entities: list[str]) -> None:
+        """Right-click items of splines (切線控制) and of linked converted entities (中斷連結)."""
+        ws = self.ws
+        assert ws is not None
+        through = self._spline_points_in(entities)
+        if through:
+            without = [(s, i) for s, i in through if not ws.sketch.get(s).handle_of(i)]  # type: ignore[union-attr]
+            with_handle = [(s, i) for s, i in through if ws.sketch.get(s).handle_of(i)]  # type: ignore[union-attr]
+            if without:
+                menu.addAction("加入切線控制點", lambda: self._spline_handles(without, True))
+            if with_handle:
+                menu.addAction("移除切線控制點", lambda: self._spline_handles(with_handle, False))
+        linked = ws.converted_in(entities)
+        if linked:
+            menu.addAction(icon("on_edge"), "中斷連結", self.break_links)
+
+    def _spline_handles(self, targets: list[tuple[str, int]], add: bool) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            for spline_id, index in targets:
+                if add:
+                    ws.add_tangent_handle(spline_id, index)
+                else:
+                    ws.remove_tangent_handle(spline_id, index)
+        except SketchError as exc:
+            self._message(str(exc))
+        self.refresh()
+
+    def break_links(self) -> None:
+        """中斷連結: the selected converted entities become ordinary ones (all of them when nothing linked is selected)."""
+        ws = self.ws
+        if ws is None:
+            return
+        selected = ws.selected_entities()
+        ids = [i for i in ws.converted_in(selected)]
+        owners = [c for c in ws.sketch.converted if c in ids or any(p in ids for p in ws.sketch.point_ids_of(c))]
+        try:
+            freed = ws.break_links(owners or None)
+            self._message(f"已中斷 {len(freed)} 個轉換圖元的連結，它們現在是一般圖元")
+        except SketchError as exc:
+            self._message(str(exc))
+        self.refresh()
 
     def _right_click(self, event) -> None:  # type: ignore[no-untyped-def]
         """Right click: the item under the pointer is selected, then the menu opens."""
@@ -848,7 +910,11 @@ class SketchEditor(QObject):
             found: list[ConvertItem] = []
             shape = self.controller.display_shape
             for edge in projection.project_shape_edges(shape, plane):
-                found.append(ConvertItem(f"e{edge.index}", f"邊線 {edge.index}", edge.curves, edge.polyline))
+                curves, sources = edge.curves, ()
+                if shape is not None:
+                    pairs = external.convert_sources_for_edge(shape, plane, edge.index, edge.curves)
+                    curves, sources = tuple(c for c, _s in pairs), tuple(s for _c, s in pairs)
+                found.append(ConvertItem(f"e{edge.index}", f"邊線 {edge.index}", curves, edge.polyline, sources))
             part = self.controller.part
             if part is not None:
                 for feature in part.features:
@@ -859,9 +925,14 @@ class SketchEditor(QObject):
                         other = Sketch.from_dict(data)
                     except Exception:  # noqa: BLE001  (a broken sketch is just not offered)
                         continue
-                    for k, curve in enumerate(ops.project_sketch_curves(other, plane)):
+                    for k, (entity_id, curve) in enumerate(ops.project_sketch_items(other, plane)):
+                        source = (
+                            {"type": "sketch_entity", "feature": feature.id, "entity": entity_id} if entity_id else None
+                        )
                         found.append(
-                            ConvertItem(f"s:{feature.id}:{k}", f"{feature.name} 的圖元", (curve,), projection.polyline_of([curve]))
+                            ConvertItem(
+                                f"s:{feature.id}:{k}", f"{feature.name} 的圖元", (curve,), projection.polyline_of([curve]), (source,)
+                            )
                         )
             cache["items"] = found
             return found

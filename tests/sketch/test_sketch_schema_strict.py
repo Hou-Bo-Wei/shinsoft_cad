@@ -102,13 +102,16 @@ _POINTS = [
     {"kind": "point", "id": "e", "x": 0, "y": 5},
     {"kind": "point", "id": "q", "x": 9, "y": 9},
 ]
-_REFERENCE = {"p1": "s", "p2": "e", "center": "o", "start": "s", "end": "e"}
+_REFERENCE = {"p1": "s", "p2": "e", "center": "o", "start": "s", "end": "e", "major": "s", "minor": "e"}
+_SAMPLES = {"points": ["o", "s", "e"], "tangents": [], "major_axis": "", "minor_axis": ""}
 
 
 def _value_for(name: str, schema: dict):
     """A sample value for property ``name`` taken from what its schema allows."""
     if "enum" in schema:
         return copy.deepcopy(schema["enum"][0])
+    if name in _SAMPLES:
+        return copy.deepcopy(_SAMPLES[name])
     if name in _REFERENCE:
         return _REFERENCE[name]
     kind = schema.get("type")
@@ -131,10 +134,10 @@ def _kind_of(branch: dict) -> str:
 
 
 def test_there_is_one_entity_branch_per_kind() -> None:
-    assert [_kind_of(b) for b in _entity_branches()] == ["point", "line", "circle", "arc"]
+    assert [_kind_of(b) for b in _entity_branches()] == ["point", "line", "circle", "arc", "spline", "ellipse"]
 
 
-@pytest.mark.parametrize("kind", ["point", "line", "circle", "arc"])
+@pytest.mark.parametrize("kind", ["point", "line", "circle", "arc", "spline", "ellipse"])
 def test_an_entity_with_just_the_required_keys_is_accepted(kind: str) -> None:
     branch = next(b for b in _entity_branches() if _kind_of(b) == kind)
     assert branch["additionalProperties"] is False
@@ -228,10 +231,12 @@ _CONSTRAINT_ENTITIES = _POINTS + [
     {"kind": "circle", "id": "circle2", "center": "q", "radius": 2, "construction": False},
     {"kind": "arc", "id": "arc1", "center": "o", "start": "s", "end": "e", "construction": False},
     {"kind": "arc", "id": "arc2", "center": "o", "start": "e", "end": "s", "construction": False},
+    {"kind": "spline", "id": "spline1", "points": ["o", "s", "e"]},
+    {"kind": "spline", "id": "spline2", "points": ["o", "q"]},
 ]
 _IDS = {
     kind: [e["id"] for e in _CONSTRAINT_ENTITIES if e["kind"] == kind]
-    for kind in ("point", "line", "circle", "arc")
+    for kind in ("point", "line", "circle", "arc", "spline")
 }
 
 
