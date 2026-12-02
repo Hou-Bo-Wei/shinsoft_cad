@@ -56,7 +56,16 @@
 | 組合件：拖曳與旋轉 | 左鍵在零組件的面上按住拖曳＝在結合允許的自由度內移動（銷只能繞軸轉、滑塊只能沿導軌滑）；「旋轉零組件」工具則拖曳繞零組件中心轉。放開是一個復原步驟；沒有結合的零組件可以隨意移動 |
 | 干涉檢查 | 「評估」分頁「干涉檢查」：兩兩比對零組件共同體積（容差 0.001 mm³），跳出訊息列出干涉的零組件與體積，共同區域在圖形區以紅色標示 |
 | 動作研究 | 「組合件」分頁「動作研究」：加入馬達（選旋轉軸的圓柱面，指定起訖角度與每秒度數）或選角度／距離結合當驅動；底部面板播放／暫停／停止、時間軸可拖、可循環、可勾「碰撞時停止」（用干涉檢查）。曲柄滑塊可轉滿 360° |
-| 組合件 AI 指令 | `component_insert/move/delete/fix/float/suppress/rename`、`mate_add/edit/delete/suppress`、`motor_add/edit/delete`、`assembly_rebuild/info`、`interference_check`、`component_geometry`（都標 `assembly_only`，零件視窗的 AI 工具集看不到，`build_toolset(include_assembly=True)` 才有）。組合件視窗尚未接上 AI 對話面板 |
+| 組合件 AI 指令 | `component_insert/move/delete/fix/float/suppress/rename`、`mate_add/edit/delete/suppress`、`motor_add/edit/delete`、`assembly_rebuild/info`、`interference_check`、`component_geometry`（都標 `assembly_only`，零件視窗的 AI 工具集看不到，`build_toolset(include_assembly=True)` 才有）。組合件視窗的右側「任務窗格 → AI 助手」已接上（見下一列）；電氣佈線的指令見「電氣佈線指令」列 |
+| 組合件 AI 面板 | 組合件視窗「檢視 → 任務窗格」：和零件視窗同一個 `ChatPanel`（`assembly=True`）：用組合件工具集與組合件系統提示；選取的零組件／面／邊會附在請求裡（`gui/assembly/ai_context.py`）；請求進行中文件鎖住（`AssemblyController.set_locked`，復原／重做／新增／開啟／結合表單／佈線表單都停用）；結合表單、佈線表單或動作研究播放中不能送出 |
+| 零件：連接點與佈線點 | 零件視窗「插入 → 電氣佈線 → 連接點／佈線點」（特徵類型 `cpoint`、`rpoint`，不產生幾何）。**連接點**＝電線接上連接器的位置：來源選面（平面取中心與外法向；圓柱面取軸線）、圓形邊（圓心與法向）、頂點或固定點；可另給方向（向量或參照）、反向、腳位清單（`pins`，例如 `1, 2, 3`）、出線直行長度 `stub`（預設 10 mm）。**佈線點**＝線夾環孔：位置、穿過方向、內徑 `inner_diameter`。在組合件裡會跟著零組件的位姿移動 |
+| 內建電氣零件 | 組合件「插入 → 電氣零件」：2 孔連接器、4 孔連接器、P 型線夾、端子台（含連接點／佈線點）。檔案產生在 `%APPDATA%\shincad\routing_parts\`（有版本記號，內容更新時自動重建） |
+| 電線庫 | 「佈線 → 電線庫」或電線指派視窗的「電線庫…」：可編輯的表格（名稱、面積、AWG、外徑、顏色、最小彎折半徑、電纜的芯線顏色），存在 `%APPDATA%\shincad\wires.json`；內建 AWG24～16 單芯線與 2 芯、4 芯電纜。數字格式錯誤時指出第幾列，不會覆蓋原檔 |
+| 佈線（3D 路徑） | 組合件「佈線」分頁「開始佈線」／「自動佈線」（或右鍵特徵樹的佈線 → 編輯佈線）：左窗格出現佈線表單，在 3D 依序點連接點（藍）、線夾佈線點（綠）、最後點另一個連接點；點在路徑旁可加經過點；表單可移除、上移／下移節點，選佈線方式（正交＝自動以水平／垂直線段連接、轉角自動圓角；折線；曲線＝樣條）、彎折半徑（至少取佈線內電線的最小彎折半徑）、線束直徑（自動＝依電線計算：單線＝外徑，多條＝√(Σd²/0.75)）。路徑從連接點沿其方向先直行 `stub` 再轉彎；通過線夾時在佈線點前後各保留直線段。路徑以圓形斷面掃出成 3D 實體顯示（管狀，顏色＝電線顏色）。經過點可直接在圖形區拖曳（限制在面向相機的平面，放開一個復原步驟）。彎折空間不足、折返、線夾內徑小於線束直徑、找不到連接點等都以中文訊息說明，建立失敗不會留下半成品 |
+| 電線指派與從／至清單 | 「佈線 → 電線指派」（非強制回應的對話框）：電線表（編號、規格、顏色、從、至、3D 長度、經過的佈線、備註）、新增電線（規格＋兩端零組件與腳位；電纜用 `pins` 一芯一對）、刪除、額外長度 %。「匯入從／至清單」讀 CSV（欄位：電線編號、規格、顏色、從 零組件、從 腳位、至 零組件、至 腳位）；有問題的列略過並說明原因（第幾列、什麼原因），其餘照建；電纜芯線編號寫成 `C1-1`、`C1-2`。每條電線以佈線網路（連接點、佈線點、經過點為節點；距離 0.5 mm 內的經過點視為同一個分岔）上的最短路徑自動選路，不連通時說明是哪一端到不了 |
+| 電氣輸出 | 電線長度＝3D 路徑長度（含連接點引出段）×（1＋額外長度 %）；電線清單 CSV（`wire_list_export`，UTF-8 含 BOM，Excel 可直接開）；從／至清單匯出（`wire_fromto_export`）；**攤平佈線匯出為 DXF**（`harness_flatten_export`，各分支依實際長度攤平成 2D 線束圖，ezdxf；工程圖模組尚未存在，所以沒有放進工程圖） |
+| 電氣佈線指令（AI 可用） | 都標 `assembly_only`、可復原：`route_create/edit/delete/suppress`、`route_add_via/move_via/remove_node`、`wire_assign/edit/delete`、`routing_settings`、`wire_fromto_import/import_file/export`、`wire_list_export`、`harness_flatten_export`；唯讀：`routing_info`、`component_routing_points`、`wire_library_list`。節點以零組件名稱＋連接點名稱指定。零件的 `cpoint`／`rpoint` 特徵也能用 `feature_add` 建立。組合件的特徵管理員有「電氣佈線」資料夾：佈線N → 電線、線夾，沒有路徑的電線放在「未佈線的電線」。移動零組件（或結合解出新位置）後路徑與長度自動重算 |
+| 草圖：圓弧條件 | 智慧型尺寸點兩個圖元且其中有圓／圓弧時，屬性欄出現「圓弧條件（第 N 個圖元）：中心／最小／最大」按鈕（預設中心，● 為目前選擇）；或按住 Shift 點圓的邊線：點在朝向另一個圖元的一側＝最小（最近的邊），背向＝最大（最遠的邊）。最小／最大建立 `edge_distance`（距離）限制，點—圓、圓—圓、圓—線都支援，同一對圖元可以有不同條件的多個尺寸。**最小距離輸入 0 會轉成「相切」（圓—圓、圓—線）或「點在圓上」**（最大距離不可為 0）。注意：圓的半徑沒標尺寸時，求解器可能改半徑來滿足距離（和相切限制一樣），請先標半徑 |
 | Claude 金鑰 | 「工具 → AI 助手設定…」（金鑰須以 `sk-ant-` 開頭） |
 | AI 助手（對話建模） | 右側工作窗格「AI 助手」分頁（「檢視 → 任務窗格」）。沒設金鑰時顯示提示與「開啟『AI 助手設定』」鈕；有金鑰時：上方是模型名稱與「新對話」，中間是對話（使用者藍色泡泡、助理白色泡泡，支援 Markdown 簡易格式：段落、清單、**粗體**、`程式碼`、程式碼區塊），助理的字邊收邊顯示；每次工具呼叫是一行小字（「✓ 新增特徵 方塊1」「✗ 新增特徵 孔失敗：原因」），點左邊的箭頭展開看參數與結果；下方是每回合與整段對話的 token 用量、目前選取了幾個項目、輸入框（Enter 送出、Shift+Enter 換行）與「送出」「停止」。助理用和介面完全相同的指令建模，樹與 3D 視窗邊做邊更新；**一個請求＝一個復原步驟「AI：…」**（Ctrl+Z 一次還原）。請求進行中，文件被鎖住（復原／重做／新增／開啟／草圖／特徵表單／特徵樹都停用，可以轉動視角），按「停止」或請求結束後解除；停止時已套用的變更保留（仍是一個復原步驟）。草圖或特徵表單開著時不能送出（會提示先結束）。3D 或特徵樹目前選取的面／邊／頂點／特徵會附在每個請求裡（含可直接用於特徵參數的 reference），所以可以說「把這個面打孔」「這幾條邊倒角」。網路／驗證／限流／過載等錯誤顯示紅色中文訊息與「重試」鈕（金鑰不會出現在畫面或記錄）。對話超過約 12 萬字元時，下一次送出前自動把較舊的工具結果與模型狀態縮成一行（保留你的訊息、助理的回覆與最近 2 輪）並在對話裡說明。開新檔案或開啟檔案、改設定都會讓對話重新開始（對話綁定文件） |
 
@@ -100,10 +109,22 @@
 | M5-4a | AI 助手設定視窗 | 完成 |
 | M5-4 | 對話面板 | 完成（Wave H；只用假客戶端驗證，未用真 API） |
 | M5-5 | 建模評測 | 腳本已寫、未執行（會花 API 費用） |
-| M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖、組合件內 AI 對話面板未做） |
+| M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖未做；組合件 AI 面板見 Wave L） |
+| Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
 | M7／M8 | 工程圖、打包 | 未做 |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave L 實作備忘（電氣佈線、組合件 AI 面板、圓弧條件）
+- 資料：佈線存在 `Document.assembly_data` 的 `routes`／`wires`／`extra_pct`（只在非空時寫出，舊檔相容）；型別化檢視 `assembly/routing_model.py`（`Route`、`RouteNode`、`WireAssignment`、`WireEnd`、`Routing`）。零件節點存「零組件 id＋零件裡連接點／佈線點的特徵 id」，所以隨零組件位姿移動；經過點存世界座標。求解結果放 `Document.runtime["routing"]`（`routing_solve.solve_routing`，掛在結合求解之後的 rebuild hook）。
+- 零件特徵：`core/routing_features.py`（`cpoint`、`rpoint`，`produces_geometry=False`，結果放 `Part.resolved`）；`assembly/library.py` 的 `PartLibrary.routing_points(path)` 讀出（`PartPoint`）。
+- 路徑：`assembly/routing_path.py`——錨點→航點（連接點引出 `max(stub, r+2)`；線夾前後直線段 `r+4`）→正交轉角（六種軸向順序取轉彎成本最小，折返加罰）→圓角（鄰近轉角共用 0.5 的空間，可用半徑小於最小彎折半徑就報錯）；曲線模式用 OCC 樣條（端點切線、不經過引出尖端），以取樣的外接圓半徑檢查曲率；本體用 `kernel.sweep.sweep_faces`（follow_path，失敗退到新的 `"frenet"` 方向）。兩階段求解：先估各佈線的需求彎折半徑與直徑，再排路徑與長度。
+- 網路與電線：`routing_solve.py`——節點＝連接點／佈線點／經過點（0.5 mm 內合併為一個分岔），Dijkstra 最短路徑；長度＝沿路徑節點位置差總和 ×（1＋額外 %）；電纜只算一次直徑；線夾檢查用束徑對 `inner_diameter`。
+- 輸出：`routing_outputs.py`（CSV 解析／輸出、攤平 DXF）；電線庫 `routing_wires.py`；內建零件 `routing_parts.py`。指令在 `routing_commands.py`（失敗時 Session 還原快照，不留半成品）。
+- GUI：`gui/assembly/routing_display.py`（管狀路徑、藍／綠／黃標記、螢幕空間點選）、`route_panel.py`（佈線表單）、`wire_dialogs.py`（電線指派、電線庫）、`tree.py`（電氣佈線資料夾）、`picker.py`（新增 `handle_begin/move/end` 掛鉤，經過點拖曳走這條路）、`window.py`（佈線分頁、選單、點選／拖曳接線）。零件視窗：`property_panel.py`（`cpoint`／`rpoint` 選取框與腳位欄）、`main_window.py`（插入 → 電氣佈線）。
+- 草圖圓弧條件：限制類型 `edge_distance`（`Constraint.conditions`，每個圖元 `center/min/max/""`）；求解器用隱藏的 `PT_ON_CIRCLE`＋共線／垂徑建構點，點到線的有號距離由初始所在側決定正負；值 0 改成相切／點在圓上（相碰的最近點會讓系統奇異）。GUI：`DimensionTool.arc_choice/edge_clicks`（面板按鈕與 Shift 點擊）。
+- 測試：`tests/assembly/test_routing.py`（28）、`tests/gui/test_assembly_routing_ui.py`、`tests/gui/test_routing_part_ui.py`、`tests/gui/test_assembly_chat.py`、`tests/gui/test_sketch_arc_conditions.py`；探測腳本 `build/probe_wave_l.py`（截圖 `build/waveL_*.png`）。
+- 已知缺口：攤平佈線只輸出 DXF（工程圖模組尚未存在）；零組件拖曳時路徑不即時跟隨（放開後重算）；經過點拖曳只更新標記，路徑放開才重算；佈線表單沒有「從清單選連接點」的下拉（只能在 3D 點選標記）；電纜以單一束徑走同一路徑，不模擬芯線扭絞；沒有線夾自動吸附或剝線／端子標示；自動佈線只做正交（與「正交」模式相同），不會自己找路避開零件；樣條模式沒有逐段彎折半徑下限的自動放寬；部分未用真實 CAD 零件驗證（只用內建零件）。
 
 ### Wave I 實作備忘（組合件）
 - 資料：組合件存在 `Document.assembly_data`（純 dict），所以既有的快照式復原／存檔不用改；型別化檢視在 `assembly/model.py`（`Assembly`、`Component`、`Mate`、`Motor`、`MateRef`）。`Document.runtime`（不存檔）放求解狀態與警告；`Document.rebuild_hooks`（類別層級）在 `rebuild_all` 尾端呼叫，`assembly/problem.py` 註冊求解器。`core/commands.default_registry()` 用字串延遲載入 `shincad.assembly.commands`，所以 `core` 沒有靜態 import `assembly`。
@@ -113,7 +134,7 @@
 - 動作：`assembly/motion.py` 的 `MotionStudy`（馬達或結合驅動、暖啟動、大步長自動細分）；干涉：`assembly/interference.py`。
 - GUI（`gui/assembly/`）：`window.py`（`AssemblyWindow`）、`controller.py`、`tree.py`、`mate_panel.py`、`motion_panel.py`、`picker.py`（滑鼠）、`picking.py`（合併全部零組件的選取場景）、`display.py`（每個零組件一組 actor，用 `SetUserMatrix` 移動，拖曳時不重新三角化）。`gui/camera.py` 新增左鍵拖曳掛鉤（`on_left_drag_begin/on_left_drag/on_left_drag_end`）。`gui/windows.py` 管理所有視窗；`gui/new_document_dialog.py` 是 零件／組合件 對話框。`tests/gui/conftest.py` 加了自動套用的 fixture，把 `windows.ask_new_kind` 換成回傳「零件」，否則觸發「新建」的舊測試會卡在對話框。
 - 測試：`tests/assembly/`（求解器 17、指令與檔案 18）、`tests/gui/test_assembly_window.py`（18）。
-- 已知缺口：角度結合用餘弦殘差，在 0°／180° 附近奇異；相切只支援平面－圓柱；GUI 點選結合對象只涵蓋零組件的面／邊／頂點（零組件基準面、原點、世界基準面要用指令或 AI）；「開啟零件」開新的零件視窗；沒有爆炸視圖；組合件視窗沒有 AI 面板。
+- 已知缺口：角度結合用餘弦殘差，在 0°／180° 附近奇異；相切只支援平面－圓柱；GUI 點選結合對象只涵蓋零組件的面／邊／頂點（零組件基準面、原點、世界基準面要用指令或 AI）；「開啟零件」開新的零件視窗；沒有爆炸視圖。（組合件 AI 面板已於 Wave L 完成。）
 
 ### Wave H 實作備忘（AI 對話面板）
 - 檔案：`gui/chat_panel.py`（面板、對話流程、工具行文字）、`gui/chat_widgets.py`（自動調高的文字、泡泡、工具行、通知、輸入框）、`gui/chat_markdown.py`（Markdown 簡易轉 Qt 富文字，所有文字都先跳脫）、`gui/chat_runner.py`（工作執行緒與 `GuiExecutor`）、`gui/ai_selection.py`（選取轉文字）。`main_window.py` 只接線：`ChatPanel(controller, selection)`、`can_start`（草圖／表單開著就擋）、設定視窗存檔後 `settings_changed()`、`closeEvent` 先 `chat_panel.shutdown()`、`_refresh_state` 在 `controller.locked` 時停用編輯動作。
@@ -199,7 +220,7 @@
 
 1. 使用者試用（基本建模、面上草圖、各特徵、草圖工具、智慧尺寸），回報問題。
 2. 第一次真 API 測試（照下方「AI 助手手動測試清單」，約花幾美分）；再執行 M5-5 建模評測。
-3. 組合件補強：爆炸視圖、組合件視窗接 AI 面板、結合可點選零件基準面／原點、角度結合在 0°/180° 的奇異點。
+3. 組合件補強：爆炸視圖、結合可點選零件基準面／原點、角度結合在 0°/180° 的奇異點。
 4. M7 工程圖、DXF／PDF。
 5. M8 打包：exe 瘦身、確認打包版載得到 Claude 套件與圖示、乾淨電腦驗證、使用說明。
 6. 之後補強：掃出／疊層拉伸的引導線與相切、曲線導出複製排列、雲形線／橢圓、連結式轉換圖元。

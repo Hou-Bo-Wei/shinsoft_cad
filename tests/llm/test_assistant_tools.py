@@ -102,6 +102,8 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
         "feature_add__draft", "feature_add__revolve", "feature_add__extrude",
         # patterns and mirrors take direction, axis and plane references
         "feature_add__linear_pattern", "feature_add__circular_pattern", "feature_add__mirror",
+            # routing points take a face / edge / vertex source
+            "feature_add__cpoint", "feature_add__rpoint",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

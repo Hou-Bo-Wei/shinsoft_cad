@@ -529,7 +529,7 @@ def test_registry_has_only_builtin_types_after_all_tests():
     assert set(features._REGISTRY) == {
         "box", "cylinder", "sketch", "extrude", "revolve", "ref_plane", "ref_axis",
         "fillet", "chamfer", "hole", "shell", "draft",
-        "linear_pattern", "circular_pattern", "mirror", "sweep", "loft",
+        "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",
     }
 
 

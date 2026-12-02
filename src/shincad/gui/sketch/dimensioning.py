@@ -22,7 +22,7 @@ from shincad.gui.sketch.geometry2d import (
 )
 from shincad.sketch.model import Arc, Circle, Constraint, Line, Point, Sketch
 
-VALUE_TYPES = ("distance", "hdistance", "vdistance", "angle", "radius", "diameter")
+VALUE_TYPES = ("distance", "hdistance", "vdistance", "angle", "radius", "diameter", "edge_distance")
 #: Two lines closer than this to parallel get a distance instead of an angle.
 PARALLEL_TOLERANCE_DEG = 0.1
 
@@ -33,8 +33,9 @@ TYPE_LABELS = {
     "angle": "角度",
     "radius": "半徑",
     "diameter": "直徑",
+    "edge_distance": "距離",
 }
-UNITS = {"distance": "mm", "hdistance": "mm", "vdistance": "mm", "angle": "度", "radius": "mm", "diameter": "mm"}
+UNITS = {"edge_distance": "mm", "distance": "mm", "hdistance": "mm", "vdistance": "mm", "angle": "度", "radius": "mm", "diameter": "mm"}
 
 ARROW_PX = 10.0
 EXT_GAP_PX = 2.0
@@ -57,6 +58,8 @@ class DimensionSpec:
     value: float
     #: Where the dimension is (to be) placed; ``None`` means the automatic position.
     placement: Vec2 | None = None
+    #: edge_distance only: how each ref is measured ("center" / "min" / "max" for a circle or arc, "" otherwise).
+    conditions: tuple[str, ...] | None = None
 
     @property
     def title(self) -> str:
@@ -194,7 +197,7 @@ def to_stored_angle(sketch: Sketch, refs: tuple[str, ...], shown: float, placeme
 def shown_value(sketch: Sketch, constraint: Constraint) -> float:
     """The value of a dimension constraint as the user sees it (live for reference dimensions)."""
     if constraint.reference:
-        return measure(sketch, constraint.type, constraint.refs, constraint.placement)
+        return measure(sketch, constraint.type, constraint.refs, constraint.placement, constraint.conditions)
     assert constraint.value is not None
     if constraint.type == "angle":
         first, second = sketch.get(constraint.refs[0]), sketch.get(constraint.refs[1])
@@ -205,8 +208,57 @@ def shown_value(sketch: Sketch, constraint: Constraint) -> float:
     return constraint.value
 
 
-def measure(sketch: Sketch, dim_type: str, refs: tuple[str, ...], placement: Vec2 | None = None) -> float:
+ARC_CONDITIONS = ("center", "min", "max")
+ARC_CONDITION_LABELS = {"center": "中心", "min": "最小", "max": "最大"}
+
+
+def edge_points(sketch: Sketch, refs: tuple[str, ...], conditions: tuple[str, ...]) -> tuple[Vec2, Vec2]:
+    """The two points an edge distance is measured between (in the order of ``refs``).
+
+    A circle or arc is measured at its centre, its nearest ("min") or its farthest ("max") point as seen
+    from the other entity: along the line through the centres (circle-circle), through the centre and the
+    point (circle-point) or along the perpendicular to the line (circle-line).
+    """
+    entities = [sketch.get(ref) for ref in refs]
+    curves = [isinstance(e, (Circle, Arc)) for e in entities]
+    geometry = [_curve_geometry(sketch, e) if is_curve else None for e, is_curve in zip(entities, curves)]
+
+    def on_curve(index: int, toward: Vec2, side: float) -> Vec2:
+        center, radius = geometry[index]  # type: ignore[misc]
+        condition = conditions[index]
+        if condition == "center":
+            return center
+        u = _unit(_sub(toward, center))
+        sign = side if condition == "min" else -side
+        return _add(center, _mul(u, radius * sign))
+
+    if all(curves):
+        (ca, _), (cb, _) = geometry[0], geometry[1]  # type: ignore[misc]
+        return on_curve(0, cb, 1.0), on_curve(1, ca, 1.0)
+    index = 0 if curves[0] else 1
+    other = entities[1 - index]
+    center, _radius = geometry[index]  # type: ignore[misc]
+    if isinstance(other, Point):
+        target = xy(sketch, other.id)
+        mine = on_curve(index, target, 1.0)
+        pair = (mine, target)
+    else:
+        assert isinstance(other, Line)
+        p, q = _line_points(sketch, other)
+        foot = _foot(center, p, q)
+        mine = on_curve(index, foot, 1.0)
+        pair = (mine, _foot(mine, p, q))
+    return pair if index == 0 else (pair[1], pair[0])
+
+
+def measure(
+    sketch: Sketch, dim_type: str, refs: tuple[str, ...], placement: Vec2 | None = None,
+    conditions: tuple[str, ...] | None = None,
+) -> float:
     """Current value of a dimension of ``dim_type`` on ``refs`` (user-facing unit)."""
+    if dim_type == "edge_distance":
+        a, b = edge_points(sketch, refs, conditions or ("min",) * len(refs))
+        return dist(a, b)
     entities = [sketch.get(ref) for ref in refs]
     if dim_type in ("distance", "hdistance", "vdistance"):
         first, second = entities
@@ -299,14 +351,47 @@ def _as_point(entity) -> str | None:  # type: ignore[no-untyped-def]
     return None
 
 
-def make_spec(sketch: Sketch, ids: list[str], cursor: Vec2 | None = None, round_type: str | None = None) -> DimensionSpec:
+def edge_conditions(sketch: Sketch, ids: list[str], arc_conditions: dict[str, str] | None) -> tuple[str, ...] | None:
+    """Per-ref conditions of a two-entity distance when a circle/arc uses its nearest or farthest edge, else None."""
+    if not arc_conditions or len(ids) != 2:
+        return None
+    entities = [sketch.get(i) for i in ids]
+    out = tuple(
+        arc_conditions.get(i, "center") if isinstance(e, (Circle, Arc)) else ""
+        for i, e in zip(ids, entities)
+    )
+    if all(c in ("", "center") for c in out):
+        return None
+    return out
+
+
+def make_spec(
+    sketch: Sketch, ids: list[str], cursor: Vec2 | None = None, round_type: str | None = None,
+    arc_conditions: dict[str, str] | None = None,
+) -> DimensionSpec:
     """Choose the dimension for the picked entities (raises ``DimensionError``).
 
     ``cursor`` is where the dimension is being placed; it picks the variant
     (aligned/horizontal/vertical for lengths, which of the four angles).
     ``round_type`` forces "radius"/"diameter" for a single circle or arc.
+    ``arc_conditions`` (circle/arc id -> "center" | "min" | "max", default center) picks which point of
+    each circle or arc a distance is measured to; nearest/farthest make an ``edge_distance``.
     """
     entities = [sketch.get(i) for i in ids]
+    conditions = edge_conditions(sketch, ids, arc_conditions)
+    if conditions is not None:
+        first, second = entities
+        if isinstance(first, Line) and isinstance(second, Line):  # pragma: no cover (no curve)
+            raise DimensionError("這兩個圖元無法用智慧尺寸標註")
+        for entity, condition in zip(entities, conditions):
+            if isinstance(entity, Point) and any(
+                isinstance(o, (Circle, Arc)) and o.center == entity.id for o in entities
+            ):
+                raise DimensionError("點是這個圓的圓心，無法標註邊到圓心的距離")
+        if all(isinstance(e, (Circle, Arc)) for e in entities) and entities[0].center == entities[1].center:  # type: ignore[union-attr]
+            raise DimensionError("兩個圓同心，沒有最近／最遠的邊距離")
+        value = measure(sketch, "edge_distance", tuple(ids), cursor, conditions)
+        return DimensionSpec("edge_distance", tuple(ids), value, cursor, conditions)
     if len(ids) == 1:
         (entity,) = entities
         if isinstance(entity, Line):
@@ -375,7 +460,11 @@ def spec_text(spec: DimensionSpec) -> str:
     return {"angle": f"{number}°", "radius": f"R{number}", "diameter": f"Ø{number}"}.get(spec.type, number)
 
 
-def _linear_ends(sketch: Sketch, dim_type: str, refs: tuple[str, ...]) -> tuple[Vec2, Vec2]:
+def _linear_ends(
+    sketch: Sketch, dim_type: str, refs: tuple[str, ...], conditions: tuple[str, ...] | None = None
+) -> tuple[Vec2, Vec2]:
+    if dim_type == "edge_distance":
+        return edge_points(sketch, refs, conditions or ("min",) * len(refs))
     first, second = sketch.get(refs[0]), sketch.get(refs[1])
     a = xy(sketch, first.id)  # type: ignore[arg-type]
     if isinstance(second, Point):
@@ -393,11 +482,13 @@ def _linear_axis(dim_type: str, a: Vec2, b: Vec2) -> Vec2:
     return _unit(_sub(b, a))
 
 
-def default_placement(sketch: Sketch, dim_type: str, refs: tuple[str, ...], mm_per_px: float) -> Vec2:
+def default_placement(
+    sketch: Sketch, dim_type: str, refs: tuple[str, ...], mm_per_px: float, conditions: tuple[str, ...] | None = None
+) -> Vec2:
     """Automatic position of a dimension that has no stored placement."""
     offset = DEFAULT_OFFSET_PX * mm_per_px
-    if dim_type in ("distance", "hdistance", "vdistance"):
-        a, b = _linear_ends(sketch, dim_type, refs)
+    if dim_type in ("distance", "hdistance", "vdistance", "edge_distance"):
+        a, b = _linear_ends(sketch, dim_type, refs, conditions)
         axis = _linear_axis(dim_type, a, b)
         normal = (-axis[1], axis[0])
         if dim_type == "hdistance":
@@ -436,12 +527,13 @@ def layout(
     placement: Vec2 | None,
     text: str,
     mm_per_px: float,
+    conditions: tuple[str, ...] | None = None,
 ) -> DimShape:
     """Lines, arrowheads and text position of a dimension (raises ``DimensionError`` if degenerate)."""
     if placement is None:
-        placement = default_placement(sketch, dim_type, refs, mm_per_px)
-    if dim_type in ("distance", "hdistance", "vdistance"):
-        return _layout_linear(sketch, dim_type, refs, placement, text, mm_per_px)
+        placement = default_placement(sketch, dim_type, refs, mm_per_px, conditions)
+    if dim_type in ("distance", "hdistance", "vdistance", "edge_distance"):
+        return _layout_linear(sketch, dim_type, refs, placement, text, mm_per_px, conditions)
     if dim_type == "angle":
         return _layout_angle(sketch, refs, placement, text, mm_per_px)
     return _layout_round(sketch, dim_type, refs, placement, text, mm_per_px)
@@ -451,8 +543,8 @@ def _text_half_width(text: str, mm_per_px: float) -> float:
     return 0.5 * CHAR_PX * len(text) * mm_per_px
 
 
-def _layout_linear(sketch, dim_type, refs, placement, text, u) -> DimShape:  # type: ignore[no-untyped-def]
-    a, b = _linear_ends(sketch, dim_type, refs)
+def _layout_linear(sketch, dim_type, refs, placement, text, u, conditions=None) -> DimShape:  # type: ignore[no-untyped-def]
+    a, b = _linear_ends(sketch, dim_type, refs, conditions)
     axis = _linear_axis(dim_type, a, b)
     normal = (-axis[1], axis[0])
     h_a, h_b = _dot(_sub(placement, a), normal), _dot(_sub(placement, b), normal)

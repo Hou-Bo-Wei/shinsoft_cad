@@ -38,6 +38,7 @@ from shincad.assembly.problem import (
     settle_mate,
     world_shape,
 )
+from shincad.assembly.routing_commands import drop_component, register_routing_commands
 from shincad.assembly.solver import drag_pose
 from shincad.core.commands import CommandError, CommandRegistry, CommandSpec, DuplicateCommandError
 
@@ -225,6 +226,7 @@ def _cmd_component_delete(document: "Document", params: dict) -> dict:
     gone_mates = [m for m in assembly.mates if component.id in m.components()]
     assembly.mates = [m for m in assembly.mates if m not in gone_mates]
     assembly.motors = [m for m in assembly.motors if m.component != component.id]
+    drop_component(assembly)
     _commit(document, assembly)
     return {"removed_mates": [m.id for m in gone_mates]}
 
@@ -721,3 +723,4 @@ def register_commands(registry: CommandRegistry) -> None:
             registry.register(command)
         except DuplicateCommandError:
             pass
+    register_routing_commands(registry)

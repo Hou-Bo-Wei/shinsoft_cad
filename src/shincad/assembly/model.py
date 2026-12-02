@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from shincad.assembly import poses as P
+from shincad.assembly.routing_model import Routing
 
 __all__ = [
     "Assembly",
@@ -257,6 +258,8 @@ class Assembly:
     components: list[Component] = field(default_factory=list)
     mates: list[Mate] = field(default_factory=list)
     motors: list[Motor] = field(default_factory=list)
+    #: Electrical routes and wires (see ``routing_model``); empty for a mechanical-only assembly.
+    routing: Routing = field(default_factory=Routing)
 
     def component(self, component_id: str) -> Component:
         for c in self.components:
@@ -277,11 +280,14 @@ class Assembly:
         raise KeyError(f"找不到馬達 '{motor_id}'")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "components": [c.to_dict() for c in self.components],
             "mates": [m.to_dict() for m in self.mates],
             "motors": [m.to_dict() for m in self.motors],
         }
+        if not self.routing.is_empty() or self.routing.extra_pct:
+            data.update(self.routing.to_dict())
+        return data
 
     @classmethod
     def from_dict(cls, d: Any) -> "Assembly":
@@ -297,7 +303,8 @@ class Assembly:
             if not isinstance(raw, list):
                 raise ValueError(f"組合件的 {key} 必須是清單")
             target.extend(parser(item) for item in raw)
-        ids = [x.id for x in (*out.components, *out.mates, *out.motors)]
+        out.routing = Routing.from_assembly_dict(d)
+        ids = [x.id for x in (*out.components, *out.mates, *out.motors, *out.routing.routes, *out.routing.wires)]
         if len(ids) != len(set(ids)):
             raise ValueError("組合件內有重複的 id")
         return out

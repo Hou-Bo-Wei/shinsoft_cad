@@ -344,6 +344,14 @@ class MainWindow(QMainWindow):
             reference_menu, "基準軸", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
         )
 
+        routing_menu = insert_menu.addMenu("電氣佈線")
+        self.cpoint_action = self._add_enabled(
+            routing_menu, "連接點", self.insert_cpoint, "point", "在連接器的出線面建立連接點（方向與腳位）"
+        )
+        self.rpoint_action = self._add_enabled(
+            routing_menu, "佈線點", self.insert_rpoint, "point", "在線夾的環孔建立佈線點（電線穿過的位置）"
+        )
+
         tools_menu = self.menuBar().addMenu("工具")
         evaluate_menu = tools_menu.addMenu("評估")
         evaluate_menu.addAction(self.evaluate.measure_action)
@@ -591,7 +599,8 @@ class MainWindow(QMainWindow):
                 self.export_action, self.undo_action, self.redo_action, self.delete_action, self.rebuild_action,
                 self.extrude_boss_action, self.extrude_cut_action,
                 self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action,
-                self.ref_plane_action, self.ref_axis_action, *self._sketch_dependent_actions(), *self._solid_actions(),
+                self.ref_plane_action, self.ref_axis_action, self.cpoint_action, self.rpoint_action,
+                *self._sketch_dependent_actions(), *self._solid_actions(),
                 evaluate.measure_action, evaluate.mass_properties_action,
             ):
                 action.setEnabled(False)
@@ -601,8 +610,8 @@ class MainWindow(QMainWindow):
             return
         for action in (
             self.new_action, self.open_action, self.save_action, self.save_as_action,
-            self.sketch_action, self.ref_plane_action, self.ref_axis_action, self.rebuild_action,
-            evaluate.measure_action,
+            self.sketch_action, self.ref_plane_action, self.ref_axis_action, self.cpoint_action, self.rpoint_action,
+            self.rebuild_action, evaluate.measure_action,
         ):
             action.setEnabled(True)
         self.feature_tree.setEnabled(True)
@@ -740,6 +749,14 @@ class MainWindow(QMainWindow):
         elif sum(k in ("face", "datum_plane", "ref_plane") for k in kinds) >= 2:
             mode = "planes"
         return self._open_new_feature("ref_axis", {"mode": mode})
+
+    def insert_cpoint(self) -> bool:
+        """插入 → 電氣佈線 → 連接點: the selected face / circular edge / vertex is where wires attach."""
+        return self._open_new_feature("cpoint", {"pins": ["1"], "stub": 10})
+
+    def insert_rpoint(self) -> bool:
+        """插入 → 電氣佈線 → 佈線點: the selected ring face / edge is where a route passes through."""
+        return self._open_new_feature("rpoint", {"inner_diameter": 6})
 
     def _is_round_face(self, index: int) -> bool:
         shape = self.controller.display_shape

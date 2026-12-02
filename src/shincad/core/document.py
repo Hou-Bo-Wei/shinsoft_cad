@@ -381,7 +381,7 @@ class Document:
             for feature in part.features:
                 ids.add(feature.id)
         if self.assembly_data is not None:
-            for key in ("components", "mates", "motors"):
+            for key in ("components", "mates", "motors", "routes", "wires"):
                 for item in self.assembly_data.get(key, []):
                     if isinstance(item, dict) and isinstance(item.get("id"), str):
                         ids.add(item["id"])

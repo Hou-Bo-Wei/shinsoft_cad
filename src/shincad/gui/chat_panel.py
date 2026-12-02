@@ -38,6 +38,7 @@ COMPACT_CHARS = 120_000
 KEEP_TURNS = 2
 STOP_WAIT_MS = 5000
 EMPTY_HINT = "用中文描述想建的零件，例如：\n「畫一個 100×60×20 的板子，四角各一個 M6 柱孔」"
+ASSEMBLY_HINT = "用中文描述想做的組合件，例如：\n「插入底板和兩個接頭，從 J1 的腳位 1 拉一條紅線到 J2 的腳位 2」"
 _STATUS = {"thinking": "思考中…", "writing": "回覆中…"}
 
 
@@ -104,10 +105,16 @@ class ChatPanel(QWidget):
         controller: DocumentController,
         selection: SelectionModel | None = None,
         parent: QWidget | None = None,
+        *,
+        assembly: bool = False,
+        context_provider: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.controller = controller
         self.selection = selection
+        #: True in an assembly window: the assistant gets the assembly tools and prompt.
+        self.assembly = assembly
+        self._context_provider = context_provider
         # Replaceable (tests use fakes): how to get a client, whether a key exists, the model name.
         self.client_factory: Callable[[], Any] = _default_client_factory
         self.key_check: Callable[[], bool] = _default_key_check
@@ -342,6 +349,8 @@ class ChatPanel(QWidget):
         if self._assistant is None:
             try:
                 from shincad.llm import ModelingAssistant
+                from shincad.llm.assistant import ASSEMBLY_SYSTEM_PROMPT, SYSTEM_PROMPT
+                from shincad.llm.assistant_tools import build_toolset
 
                 client = self.client_factory()
                 self._assistant = ModelingAssistant(
@@ -349,6 +358,8 @@ class ChatPanel(QWidget):
                     client,
                     executor=self.runner.executor,
                     context_provider=self._selection_context,
+                    toolset=build_toolset(self.controller.session.registry, include_assembly=self.assembly),
+                    system_prompt=ASSEMBLY_SYSTEM_PROMPT if self.assembly else SYSTEM_PROMPT,
                 )
                 self._assistant_session = self.controller.session
             except Exception as exc:  # noqa: BLE001 - shown to the user, never raised into the GUI
@@ -358,6 +369,8 @@ class ChatPanel(QWidget):
         return self._assistant
 
     def _selection_context(self) -> str | None:
+        if self._context_provider is not None:
+            return self._context_provider()
         if self.selection is None:
             return None
         return selection_text(self.controller, self.selection)
@@ -554,7 +567,7 @@ class ChatPanel(QWidget):
         self._add_widget(kind, Notice(kind, text, button))
 
     def _show_hint(self) -> None:
-        self._hint = QLabel(EMPTY_HINT)
+        self._hint = QLabel(ASSEMBLY_HINT if self.assembly else EMPTY_HINT)
         self._hint.setWordWrap(True)
         self._hint.setStyleSheet("color:#777; padding:12px;")
         self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)

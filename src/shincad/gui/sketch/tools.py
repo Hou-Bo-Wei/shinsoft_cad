@@ -27,7 +27,7 @@ from shincad.gui.sketch.geometry2d import (
 )
 from shincad.gui.sketch.workspace import SketchWorkspace, Where
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import Arc, Circle, Line
+from shincad.sketch.model import Arc, Circle, Line, Point
 
 #: Pixels of pointer travel before a press turns into a drag.
 DRAG_THRESHOLD_PX = 3.0
@@ -798,7 +798,8 @@ class DimensionTool(Tool):
     @property
     def prompt(self) -> str:
         if self.picked:
-            return "再選另一個圖元（草圖或模型的邊線、頂點、原點、基準面…），或在空白處按一下放置尺寸"
+            hint = "；圓／圓弧可在下方選「圓弧條件」（中心、最小、最大），或按住 Shift 點圓的邊線" if self._has_curve() else ""
+            return f"再選另一個圖元（草圖或模型的邊線、頂點、原點、基準面…），或在空白處按一下放置尺寸{hint}"
         return "選取要標註的圖元：草圖圖元，或模型的邊線、頂點、圓心、原點、基準面、基準軸、其他草圖（紫色虛線＝連動的模型參考）"
 
     def __init__(self, ws: SketchWorkspace, ask_value: AskValue, ask_reference: AskReference | None = None) -> None:
@@ -811,14 +812,84 @@ class DimensionTool(Tool):
         self.round_type: str | None = None
         #: The dimension that would be created at the cursor (drawn as the live preview).
         self.spec: dimensioning.DimensionSpec | None = None
+        #: 圓弧條件 chosen in the panel: circle/arc id -> "center" | "min" | "max".
+        self.arc_choice: dict[str, str] = {}
+        #: Where a circle/arc edge was Shift+clicked: the side that was hit decides nearest or farthest.
+        self.edge_clicks: dict[str, Vec2] = {}
 
     @property
     def busy(self) -> bool:
         return bool(self.picked)
 
+    def _has_curve(self) -> bool:
+        return any(isinstance(self.ws.sketch.entities.get(i), (Circle, Arc)) for i in self.picked)
+
+    def _reset_conditions(self) -> None:
+        self.arc_choice = {}
+        self.edge_clicks = {}
+
+    def arc_conditions(self, ids: list[str] | None = None) -> dict[str, str]:
+        """The 圓弧條件 of each picked circle/arc: the panel's choice, else the Shift+click side, else the centre."""
+        ids = self.picked if ids is None else ids
+        sketch = self.ws.sketch
+        out: dict[str, str] = {}
+        for i in ids:
+            entity = sketch.entities.get(i)
+            if not isinstance(entity, (Circle, Arc)):
+                continue
+            if i in self.arc_choice:
+                out[i] = self.arc_choice[i]
+            elif i in self.edge_clicks and len(ids) == 2:
+                other = sketch.entities.get(ids[1] if ids[0] == i else ids[0])
+                out[i] = self._side_condition(entity, self.edge_clicks[i], other)
+            else:
+                out[i] = "center"
+        return out
+
+    def _side_condition(self, curve, click: Vec2, other) -> str:  # type: ignore[no-untyped-def]
+        """"min" when the click is on the side of the circle that faces ``other``, else "max"."""
+        sketch = self.ws.sketch
+        centre = (sketch.get(curve.center).x, sketch.get(curve.center).y)
+        if isinstance(other, (Circle, Arc)):
+            target = (sketch.get(other.center).x, sketch.get(other.center).y)
+        elif isinstance(other, Point):
+            target = (other.x, other.y)
+        elif isinstance(other, Line):
+            p, q = sketch.get(other.p1), sketch.get(other.p2)
+            target = dimensioning._foot(centre, (p.x, p.y), (q.x, q.y))
+        else:
+            return "min"
+        toward = (target[0] - centre[0], target[1] - centre[1])
+        side = (click[0] - centre[0], click[1] - centre[1])
+        return "min" if side[0] * toward[0] + side[1] * toward[1] >= 0.0 else "max"
+
+    def actions(self) -> list[tuple[str, str]]:
+        """圓弧條件 buttons: for every picked circle/arc, 中心 / 最小 / 最大 (the active one is marked)."""
+        if len(self.picked) != 2 or not self._has_curve():
+            return []
+        chosen = self.arc_conditions()
+        out: list[tuple[str, str]] = []
+        for number, i in enumerate(self.picked, start=1):
+            if i not in chosen:
+                continue
+            for condition, label in dimensioning.ARC_CONDITION_LABELS.items():
+                mark = "● " if chosen[i] == condition else "○ "
+                out.append((f"arc:{i}:{condition}", f"圓弧條件（第 {number} 個圖元）：{mark}{label}"))
+        return out
+
+    def invoke(self, key: str) -> None:
+        kind, _, rest = key.partition(":")
+        if kind != "arc":
+            return
+        entity_id, _, condition = rest.rpartition(":")
+        if entity_id in self.picked and condition in dimensioning.ARC_CONDITIONS:
+            self.arc_choice[entity_id] = condition
+            self._refresh_spec()
+
     def cancel(self) -> bool:
         was_busy = self.busy
         self.picked = []
+        self._reset_conditions()
         self.spec = None
         self.round_type = None
         self.ws.selection = []
@@ -831,7 +902,9 @@ class DimensionTool(Tool):
         if not self.picked or self.cursor is None:
             return
         try:
-            self.spec = dimensioning.make_spec(self.ws.sketch, self.picked, self.cursor, self.round_type)
+            self.spec = dimensioning.make_spec(
+                self.ws.sketch, self.picked, self.cursor, self.round_type, self.arc_conditions()
+            )
         except dimensioning.DimensionError:
             self.spec = None
 
@@ -867,6 +940,8 @@ class DimensionTool(Tool):
         self.cursor = p.pos
         target = self._target_at(p, adopt=True)
         self.ws.hover_external = None
+        if target is not None and p.shift and isinstance(self.ws.sketch.entities.get(target), (Circle, Arc)):
+            self.edge_clicks[target] = p.pos  # Shift+click on the edge: nearest or farthest point, by side
         if not self.picked:
             if target is None:
                 return
@@ -877,7 +952,7 @@ class DimensionTool(Tool):
         if target is not None and len(self.picked) == 1 and target != self.picked[0] and not self._is_own_endpoint(target):
             candidate = [self.picked[0], target]
             try:
-                dimensioning.make_spec(self.ws.sketch, candidate, p.pos, self.round_type)
+                dimensioning.make_spec(self.ws.sketch, candidate, p.pos, self.round_type, self.arc_conditions(candidate))
             except dimensioning.DimensionError as exc:
                 self._fail(exc)  # keep the first pick; the user can click something else
                 return
@@ -889,16 +964,18 @@ class DimensionTool(Tool):
 
     def _place(self, pos: Vec2) -> None:
         picked, round_type = list(self.picked), self.round_type
+        conditions = self.arc_conditions(picked)
         self.picked = []
         self.spec = None
         self.round_type = None
+        self._reset_conditions()
         self.ws.selection = []
         try:
-            spec = dimensioning.make_spec(self.ws.sketch, picked, pos, round_type)
-            existing = self.ws.find_dimension(spec.type, spec.refs)
+            spec = dimensioning.make_spec(self.ws.sketch, picked, pos, round_type, conditions)
+            existing = self.ws.find_dimension(spec.type, spec.refs, conditions=spec.conditions)
             if existing is not None:
                 spec = dimensioning.DimensionSpec(
-                    spec.type, spec.refs, dimensioning.shown_value(self.ws.sketch, existing), pos
+                    spec.type, spec.refs, dimensioning.shown_value(self.ws.sketch, existing), pos, spec.conditions
                 )
             answer = self.ask_value(spec, existing is not None)
             if answer is None:
@@ -906,7 +983,9 @@ class DimensionTool(Tool):
             value, chosen = answer if isinstance(answer, tuple) else (answer, None)
             if chosen is not None and chosen != spec.type and len(picked) == 1:
                 spec = dimensioning.make_spec(self.ws.sketch, picked, pos, chosen)
-            created = self.ws.place_dimension(spec.type, spec.refs, value, pos, self.ask_reference)
+            created = self.ws.place_dimension(
+                spec.type, spec.refs, value, pos, self.ask_reference, conditions=spec.conditions
+            )
             if created is None:
                 self.message = "已取消：此尺寸會使草圖過度定義"
             elif self.ws.message:
@@ -926,7 +1005,8 @@ def edit_dimension(ws: SketchWorkspace, constraint_id: str, ask_value: AskValue)
         ws.message = "從動尺寸只顯示量測值，不能修改"
         return False
     spec = dimensioning.DimensionSpec(
-        constraint.type, constraint.refs, dimensioning.shown_value(ws.sketch, constraint), constraint.placement
+        constraint.type, constraint.refs, dimensioning.shown_value(ws.sketch, constraint), constraint.placement,
+        constraint.conditions,
     )
     answer = ask_value(spec, True)
     if answer is None:
@@ -941,7 +1021,7 @@ def edit_dimension(ws: SketchWorkspace, constraint_id: str, ask_value: AskValue)
                 ws.sketch.remove_constraint(constraint.id)
                 ws.sketch.add_constraint(chosen, list(refs), value, placement=constraint.placement)
             return True
-        ws.set_dimension(dim_type, refs, value)
+        ws.set_dimension(dim_type, refs, value, conditions=constraint.conditions)
     except SketchError as exc:
         ws.message = str(exc)
         return False

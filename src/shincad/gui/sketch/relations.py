@@ -18,7 +18,9 @@ from shincad.sketch.solver import solve_sketch
 #: Relations built from several engine constraints (name -> label).
 COMPOSITE_RELATIONS = {"collinear": "共線", "concentric": "同心"}
 #: Labels of the relations a zero dimension can turn into (where they differ from the engine's label).
-RELATION_NOUNS = {"point_on": "點在線上", "coincident": "重合", "parallel": "平行", **COMPOSITE_RELATIONS}
+RELATION_NOUNS = {
+    "point_on": "點在線上", "coincident": "重合", "parallel": "平行", "tangent": "相切", **COMPOSITE_RELATIONS,
+}
 
 #: Two lines closer than this (degrees) to parallel count as parallel when picking the relation.
 PARALLEL_DEG = 0.1
@@ -45,13 +47,18 @@ def check_dimension_value(dim_type: str, value: float) -> None:
         raise SketchError("角度必須介於 0° 與 180° 之間")
 
 
-def zero_relation(sketch: Sketch, dim_type: str, refs: tuple[str, ...], value: float) -> tuple[str, tuple[str, ...]] | None:
+def zero_relation(
+    sketch: Sketch, dim_type: str, refs: tuple[str, ...], value: float, conditions: tuple[str, ...] | None = None
+) -> tuple[str, tuple[str, ...]] | None:
     """The relation a degenerate value stands for, as ``(name, refs)``; None for an ordinary value.
 
     angle 0 / 180 -> 平行 · distance 0: point-point -> 重合 (centres: 同心), point-line -> 點在線上,
-    parallel lines -> 共線.
+    parallel lines -> 共線 · edge distance 0 (nearest edges): circle-circle / circle-line -> 相切,
+    point or centre to a circle's edge -> 點在圓上 (the farthest edge cannot touch).
     """
     entities = [sketch.get(r) for r in refs]
+    if dim_type == "edge_distance":
+        return _edge_zero_relation(sketch, refs, value, conditions or ())
     if dim_type == "angle":
         if abs(value) < _ZERO or abs(value - 180.0) < _ZERO:
             return "parallel", tuple(refs)
@@ -71,6 +78,28 @@ def zero_relation(sketch: Sketch, dim_type: str, refs: tuple[str, ...], value: f
     if other is not None:
         return "collinear", (second.id, other.id)
     return "point_on", tuple(refs)
+
+
+def _edge_zero_relation(
+    sketch: Sketch, refs: tuple[str, ...], value: float, conditions: tuple[str, ...]
+) -> tuple[str, tuple[str, ...]] | None:
+    if abs(value) >= _ZERO:
+        return None
+    entities = [sketch.get(r) for r in refs]
+    curves = [i for i, e in enumerate(entities) if isinstance(e, (Circle, Arc))]
+    if any(conditions[i] == "max" for i in curves):
+        raise SketchError("最大距離不可為 0（最遠的邊不會相碰）")
+    nearest = [i for i in curves if conditions[i] == "min"]
+    if len(curves) == 2 and len(nearest) == 2:
+        return "tangent", tuple(refs)
+    if len(curves) == 1:
+        other = 1 - curves[0]
+        if isinstance(entities[other], Line):
+            return "tangent", tuple(refs)
+        return "point_on", (refs[other], refs[curves[0]])
+    edge = nearest[0]  # one centre, one nearest edge
+    centre = entities[1 - edge].center  # type: ignore[union-attr]
+    return "point_on", (centre, refs[edge])
 
 
 def _parallel_line_through(sketch: Sketch, point_id: str, line: Line) -> Line | None:

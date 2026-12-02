@@ -403,10 +403,16 @@ class SketchWorkspace:
             constraint_id = self.sketch.add_constraint(type_name, list(refs), value)
         return constraint_id
 
-    def find_dimension(self, dim_type: str, refs: tuple[str, ...], reference: bool = False) -> Constraint | None:
+    def find_dimension(
+        self, dim_type: str, refs: tuple[str, ...], reference: bool = False, conditions: tuple[str, ...] | None = None
+    ) -> Constraint | None:
         """The driving (or, with ``reference``, the reference) dimension of this type on these entities."""
         for constraint in self.sketch.constraints:
             if constraint.type == dim_type and set(constraint.refs) == set(refs) and constraint.reference == reference:
+                if conditions is not None and dict(zip(constraint.refs, constraint.conditions or ())) != dict(
+                    zip(refs, conditions)
+                ):
+                    continue
                 return constraint
         return None
 
@@ -418,6 +424,7 @@ class SketchWorkspace:
         placement: Vec2 | None = None,
         *,
         reference: bool = False,
+        conditions: tuple[str, ...] | None = None,
     ) -> str:
         """Create the dimension, or change the existing one on the same entities.
 
@@ -426,14 +433,15 @@ class SketchWorkspace:
         """
         relations.check_dimension_value(dim_type, shown_value)
         if not reference:
-            relation = relations.zero_relation(self.sketch, dim_type, refs, shown_value)
+            relation = relations.zero_relation(self.sketch, dim_type, refs, shown_value, conditions)
             if relation is not None:
-                return self._dimension_to_relation(dim_type, refs, shown_value, *relation)
+                return self._dimension_to_relation(dim_type, refs, shown_value, *relation, conditions=conditions)
         with self.transaction(anchor=None if reference else self._anchor_of(refs), apply=not reference):
-            return self._set_dimension_in_place(dim_type, refs, shown_value, placement, reference)
+            return self._set_dimension_in_place(dim_type, refs, shown_value, placement, reference, conditions)
 
     def _dimension_to_relation(
-        self, dim_type: str, refs: tuple[str, ...], shown_value: float, name: str, relation_refs: tuple[str, ...]
+        self, dim_type: str, refs: tuple[str, ...], shown_value: float, name: str, relation_refs: tuple[str, ...],
+        *, conditions: tuple[str, ...] | None = None,
     ) -> str:
         noun = relations.RELATION_NOUNS.get(name) or relations.relation_label(name)
         centres = {e.center for e in self.sketch.entities.values() if isinstance(e, (Circle, Arc))}
@@ -441,7 +449,7 @@ class SketchWorkspace:
             noun = "同心"
         solvable = self.solve_ok
         with self.transaction(anchor=self._anchor_of(refs)):
-            existing = self.find_dimension(dim_type, refs)
+            existing = self.find_dimension(dim_type, refs, conditions=conditions)
             if existing is not None:
                 self.sketch.remove_constraint(existing.id)
             added = relations.add_relation(self.sketch, name, relation_refs)
@@ -456,9 +464,10 @@ class SketchWorkspace:
         return existing.id if existing is not None else ""
 
     def _set_dimension_in_place(
-        self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None, reference: bool
+        self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None, reference: bool,
+        conditions: tuple[str, ...] | None = None,
     ) -> str:
-        existing = self.find_dimension(dim_type, refs, reference)
+        existing = self.find_dimension(dim_type, refs, reference, conditions)
         if existing is None:
             self._orient_external(self.sketch, dim_type, refs)
         effective = placement if placement is not None else (existing.placement if existing else None)
@@ -472,11 +481,16 @@ class SketchWorkspace:
             if placement is not None:
                 self.sketch.set_constraint_placement(existing.id, placement)
             return existing.id
-        return self.sketch.add_constraint(dim_type, list(refs), stored, placement=placement, reference=reference)
+        return self.sketch.add_constraint(
+            dim_type, list(refs), stored, placement=placement, reference=reference, conditions=conditions
+        )
 
-    def would_overdefine(self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None) -> bool:
+    def would_overdefine(
+        self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None,
+        conditions: tuple[str, ...] | None = None,
+    ) -> bool:
         """True when adding this (new) driving dimension would conflict with what is there."""
-        if not self.solve_ok or self.find_dimension(dim_type, refs) is not None:
+        if not self.solve_ok or self.find_dimension(dim_type, refs, conditions=conditions) is not None:
             return False
         probe = self.sketch.copy()
         try:
@@ -486,7 +500,7 @@ class SketchWorkspace:
                 if dim_type == "angle"
                 else shown_value
             )
-            probe.add_constraint(dim_type, list(refs), stored, placement=placement)
+            probe.add_constraint(dim_type, list(refs), stored, placement=placement, conditions=conditions)
             result = solve_sketch(probe, apply=False)
         except SketchError:
             return False
@@ -499,6 +513,7 @@ class SketchWorkspace:
         shown_value: float,
         placement: Vec2 | None,
         ask_reference: Callable[[], bool] | None = None,
+        conditions: tuple[str, ...] | None = None,
     ) -> str | None:
         """Add a dimension; when it would over-define the sketch ``ask_reference`` decides.
 
@@ -506,14 +521,14 @@ class SketchWorkspace:
         callback) adds nothing and returns ``None``.
         """
         relations.check_dimension_value(dim_type, shown_value)
-        if relations.zero_relation(self.sketch, dim_type, refs, shown_value) is not None:
-            return self.set_dimension(dim_type, refs, shown_value, placement)
-        if self.would_overdefine(dim_type, refs, shown_value, placement):
+        if relations.zero_relation(self.sketch, dim_type, refs, shown_value, conditions) is not None:
+            return self.set_dimension(dim_type, refs, shown_value, placement, conditions=conditions)
+        if self.would_overdefine(dim_type, refs, shown_value, placement, conditions):
             if ask_reference is None or not ask_reference():
                 return None
-            measured = dimensioning.measure(self.sketch, dim_type, refs, placement)
-            return self.set_dimension(dim_type, refs, measured, placement, reference=True)
-        return self.set_dimension(dim_type, refs, shown_value, placement)
+            measured = dimensioning.measure(self.sketch, dim_type, refs, placement, conditions)
+            return self.set_dimension(dim_type, refs, measured, placement, reference=True, conditions=conditions)
+        return self.set_dimension(dim_type, refs, shown_value, placement, conditions=conditions)
 
     @staticmethod
     def _orient_external(sketch: Sketch, dim_type: str, refs: tuple[str, ...]) -> None:
@@ -916,7 +931,9 @@ class SketchWorkspace:
             text = dimensioning.dimension_text(sketch, constraint)
             placement = constraint.placement
             if placement is None:
-                placement = dimensioning.default_placement(sketch, constraint.type, constraint.refs, mm_per_px)
+                placement = dimensioning.default_placement(
+                    sketch, constraint.type, constraint.refs, mm_per_px, constraint.conditions
+                )
                 # automatic positions on the same spot are fanned out
                 key = (round(placement[0] / px / 6), round(placement[1] / px / 6))
                 slot = stacked.get(key, 0)
@@ -924,7 +941,9 @@ class SketchWorkspace:
                 if slot:
                     shift = 0.7071 * 16.0 * slot * mm_per_px
                     placement = (placement[0] + shift, placement[1] + shift)
-            shape = dimensioning.layout(sketch, constraint.type, constraint.refs, placement, text, mm_per_px)
+            shape = dimensioning.layout(
+                sketch, constraint.type, constraint.refs, placement, text, mm_per_px, constraint.conditions
+            )
             return Label(constraint.id, text, shape.text_pos, True, conflicting, None, shape, constraint.reference)
         anchors = [entity_anchor(sketch, ref) for ref in constraint.refs]
         base = (sum(a[0] for a in anchors) / len(anchors), sum(a[1] for a in anchors) / len(anchors))

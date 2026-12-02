@@ -14,6 +14,7 @@ from typing import Any
 import shincad
 from shincad.assembly.model import empty_assembly_data
 from shincad.assembly.problem import refresh  # noqa: F401  (importing it installs the rebuild hook)
+from shincad.assembly.routing_solve import install_hook as _install_routing_hook
 from shincad.core.document import Document
 from shincad.core.fileio import FileFormatError, read_archive, write_archive
 
@@ -23,6 +24,8 @@ FILE_EXTENSION = ".shasm"
 FORMAT_NAME = "shincad-assembly"
 FORMAT_VERSION = 1
 DEFAULT_NAME = "未命名組合件"
+
+_install_routing_hook()
 
 
 def new_assembly_document(name: str = DEFAULT_NAME) -> Document:

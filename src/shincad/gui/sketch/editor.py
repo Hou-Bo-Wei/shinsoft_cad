@@ -995,7 +995,7 @@ class SketchEditor(QObject):
         placement = spec.placement
         if placement is None and self.projector is not None:
             placement = dimensioning.default_placement(
-                self.ws.sketch, spec.type, spec.refs, self.projector.mm_per_pixel()  # type: ignore[union-attr]
+                self.ws.sketch, spec.type, spec.refs, self.projector.mm_per_pixel(), spec.conditions  # type: ignore[union-attr]
             )
         position = self.display_position(*placement) if placement is not None else None
         if position is None:

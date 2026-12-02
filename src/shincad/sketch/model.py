@@ -218,6 +218,34 @@ def _specs(
     )
 
 
+
+def _check_edge_conditions(kinds: list[str], conditions: Any) -> tuple[str, ...]:
+    """Normalise the per-ref conditions of an edge_distance: "" for a non-curve ref, one of center/min/max otherwise."""
+    if conditions is None:  # the nearest edge of every circle/arc
+        return tuple("min" if kind in ("circle", "arc") else "" for kind in kinds)
+    if not isinstance(conditions, (tuple, list)) or len(conditions) != len(kinds):
+        raise SketchError("conditions 必須與 refs 等長")
+    out: list[str] = []
+    for kind, condition in zip(kinds, conditions):
+        if kind in ("circle", "arc"):
+            if condition not in ("center", "min", "max"):
+                raise SketchError(f"圓／圓弧的條件必須是 center（中心）、min（最小）或 max（最大），收到：{_short_repr(condition)}")
+            out.append(condition)
+        else:
+            out.append("")
+    if all(c in ("", "center") for c in out):
+        raise SketchError("兩邊都是中心（或點、線）時請用一般的距離尺寸；edge_distance 至少要有一個圓或圓弧用 min 或 max")
+    return tuple(out)
+
+
+def _same_conditions(existing: "Constraint", ref_ids: list[str], conditions: Any, kinds: list[str]) -> bool:
+    try:
+        wanted = _check_edge_conditions(kinds, conditions)
+    except SketchError:
+        return False
+    return existing.conditions is not None and dict(zip(existing.refs, existing.conditions)) == dict(zip(ref_ids, wanted))
+
+
 CONSTRAINT_SPECS: Mapping[str, ConstraintSpec] = MappingProxyType({
     "coincident": _specs("重合", (("point", "point"),)),
     "point_on": _specs(
@@ -257,6 +285,18 @@ CONSTRAINT_SPECS: Mapping[str, ConstraintSpec] = MappingProxyType({
     "distance": _specs(
         "距離",
         (("point", "point"), ("point", "line")),
+        value_required=True,
+        value_min=0.0,
+    ),
+    # distance between the edges (or one edge and a centre / a line / a point) of circles and arcs; each
+    # curve is measured at its centre, its nearest ("min") or its farthest ("max") point (Constraint.conditions)
+    "edge_distance": _specs(
+        "距離",
+        (
+            ("circle", "circle"), ("circle", "arc"), ("arc", "circle"), ("arc", "arc"),
+            ("circle", "line"), ("arc", "line"), ("line", "circle"), ("line", "arc"),
+            ("point", "circle"), ("point", "arc"), ("circle", "point"), ("arc", "point"),
+        ),
         value_required=True,
         value_min=0.0,
     ),
@@ -300,6 +340,8 @@ class Constraint:
     placement: tuple[float, float] | None = None
     #: A reference (driven) dimension only reports the measurement; the solver ignores it.
     reference: bool = False
+    #: edge_distance only: how each ref is measured -- "center", "min" or "max" for a circle/arc, "" otherwise.
+    conditions: tuple[str, ...] | None = None
     kind: ClassVar[str] = "constraint"
 
     def __post_init__(self) -> None:
@@ -332,6 +374,14 @@ class Constraint:
             object.__setattr__(self, "placement", (px, py))
         if not isinstance(self.reference, bool):
             raise SketchError(f"約束 {self.id} 的 reference 必須是 true/false，收到：{_short_repr(self.reference)}")
+        if self.conditions is not None:
+            if (
+                not isinstance(self.conditions, (tuple, list))
+                or len(self.conditions) != len(checked_refs)
+                or any(c not in ("", "center", "min", "max") for c in self.conditions)
+            ):
+                raise SketchError(f"約束 {self.id} 的 conditions 必須是與 refs 等長的清單（中心 center、最小 min、最大 max）")
+            object.__setattr__(self, "conditions", tuple(self.conditions))
 
 
 @dataclass(frozen=True)
@@ -736,6 +786,7 @@ class Sketch:
         cid: str | None = None,
         placement: Any = None,
         reference: Any = False,
+        conditions: Any = None,
     ) -> Constraint:
         if not isinstance(type, str) or type not in CONSTRAINT_SPECS:
             available = "、".join(sorted(CONSTRAINT_SPECS))
@@ -779,7 +830,10 @@ class Sketch:
         duplicate: Constraint | None = None
         key = frozenset(ref_ids)
         for existing in self._constraints.values():
-            if existing.type == type and frozenset(existing.refs) == key and existing.reference == reference:
+            if (
+                existing.type == type and frozenset(existing.refs) == key and existing.reference == reference
+                and (type != "edge_distance" or _same_conditions(existing, ref_ids, conditions, kinds))
+            ):
                 duplicate = existing
                 break
         if duplicate is not None:
@@ -804,6 +858,10 @@ class Sketch:
                 raise SketchError(f"約束 {type}（{spec.label}）不需要 value，收到：{_short_repr(value)}")
         if reference is True and not spec.value_required:
             raise SketchError(f"約束 {type}（{spec.label}）不是尺寸，不能設為從動")
+        if type == "edge_distance":
+            conditions = _check_edge_conditions(kinds, conditions)
+        elif conditions is not None:
+            raise SketchError(f"約束 {type}（{spec.label}）不使用 conditions")
         return Constraint(
             id=cid if cid is not None else self.new_id("cn"),
             type=type,
@@ -811,6 +869,7 @@ class Sketch:
             value=value,
             placement=placement,
             reference=reference,
+            conditions=conditions,
         )
 
     def add_constraint(
@@ -821,10 +880,11 @@ class Sketch:
         *,
         placement: Any = None,
         reference: bool = False,
+        conditions: Any = None,
     ) -> str:
         snapshot = self._snapshot_counters()
         try:
-            constraint = self._check_constraint(type, refs, value, None, placement, reference)
+            constraint = self._check_constraint(type, refs, value, None, placement, reference, conditions)
             return self._register_constraint(constraint)
         except SketchError:
             self._restore_counters(snapshot)
@@ -1232,6 +1292,8 @@ class Sketch:
                 record_c["placement"] = [c.placement[0], c.placement[1]]
             if c.reference:
                 record_c["reference"] = True
+            if c.conditions is not None:
+                record_c["conditions"] = list(c.conditions)
             constraints.append(record_c)
         data: dict[str, Any] = {
             "version": 1,
@@ -1306,7 +1368,7 @@ class Sketch:
             missing_c = expected_c - set(record)
             if missing_c:
                 raise SketchError(f"constraints[{index}] 缺少鍵：{sorted(map(str, missing_c))}")
-            unknown_c = set(record) - expected_c - {"placement", "reference"}
+            unknown_c = set(record) - expected_c - {"placement", "reference", "conditions"}
             if unknown_c:
                 raise SketchError(f"constraints[{index}] 有未知鍵：{sorted(map(str, unknown_c))}")
             cid = record["id"]
@@ -1319,7 +1381,7 @@ class Sketch:
             try:
                 constraint = sketch._check_constraint(
                     record["type"], record["refs"], record["value"], cid,
-                    record.get("placement"), record.get("reference", False),
+                    record.get("placement"), record.get("reference", False), record.get("conditions"),
                 )
             except SketchError as exc:
                 raise SketchError(f"constraints[{index}] 無效：{exc}") from exc

@@ -7,6 +7,7 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
 from shincad.assembly.model import MATE_LABELS, Assembly
+from shincad.assembly.routing_solve import get_routing_result
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.icons import faded_icon, icon, overlay_icon
 
@@ -20,6 +21,10 @@ KIND_COMPONENT = "component"
 KIND_FOLDER = "mates"
 KIND_MATE = "mate"
 KIND_MOTOR = "motor"
+KIND_ROUTING = "routing"
+KIND_ROUTE = "route"
+KIND_WIRE = "wire"
+KIND_CLIP = "clip"
 
 MATE_ICONS = {
     "coincident": "coincident",
@@ -51,6 +56,8 @@ class AssemblyTree(QTreeWidget):
     #: Context-menu requests.
     open_part_requested = Signal(str)
     edit_mate_requested = Signal(str)
+    edit_route_requested = Signal(str)
+    edit_wires_requested = Signal()
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -103,10 +110,60 @@ class AssemblyTree(QTreeWidget):
                     item.setToolTip(0, message)
             for motor in assembly.motors:
                 self._item(root, KIND_MOTOR, motor.id, motor.name, "motor")
+            self._routing_items(root, assembly)
             self.expandAll()
             self._restore(keep)
         finally:
             self._blocked = False
+
+    def _routing_items(self, root: QTreeWidgetItem, assembly: Assembly) -> None:
+        """電氣佈線 folder: 佈線N with its 電線 and 線夾, then the wires that follow no route."""
+        routing = assembly.routing
+        if routing.is_empty():
+            return
+        result = get_routing_result(self.controller.document)
+        folder = self._item(root, KIND_ROUTING, "", "電氣佈線", "assembly")
+        placed: set[str] = set()
+        names = {c.id: c.name for c in assembly.components}
+        for route in routing.routes:
+            rr = result.routes.get(route.id)
+            item = self._item(folder, KIND_ROUTE, route.id, route.name, "sweep_boss")
+            if route.suppressed:
+                item.setForeground(0, _GREY)
+                item.setText(0, f"{route.name}（抑制）")
+            elif rr is not None and rr.error:
+                item.setForeground(0, _RED)
+                item.setToolTip(0, rr.error)
+            elif rr is not None and rr.path is not None:
+                item.setToolTip(0, f"長度 {rr.path.length:.1f} mm，直徑 {rr.diameter:.2f} mm")
+            wire_ids: list[str] = []
+            for group in (rr.piece_wires if rr is not None else []):
+                for wire_id in group:
+                    if wire_id not in wire_ids:
+                        wire_ids.append(wire_id)
+            for wire_id in wire_ids:
+                wire = next((w for w in routing.wires if w.id == wire_id), None)
+                if wire is not None:
+                    self._wire_item(item, wire, result, names)
+                    placed.add(wire_id)
+            for node in route.nodes:
+                if node.kind == "rpoint" and node.component in names:
+                    self._item(item, KIND_CLIP, node.component or "", f"線夾：{names[node.component]}", "point")
+        loose = [w for w in routing.wires if w.id not in placed]
+        if loose:
+            parent = self._item(folder, KIND_ROUTING, "loose", "未佈線的電線", "assembly")
+            for wire in loose:
+                self._wire_item(parent, wire, result, names)
+
+    def _wire_item(self, parent: QTreeWidgetItem, wire, result, names: dict[str, str]) -> QTreeWidgetItem:  # type: ignore[no-untyped-def]
+        wr = result.wires.get(wire.id)
+        length = f" {wr.length:.1f} mm" if wr is not None and wr.ok else ""
+        text = f"電線 {wire.number}（{wire.spec}）{names.get(wire.start.component, '?')}.{wire.start.pin} → "                f"{names.get(wire.end.component, '?')}.{wire.end.pin}{length}"
+        item = self._item(parent, KIND_WIRE, wire.id, text, "distance")
+        if wr is not None and not wr.ok:
+            item.setForeground(0, _RED)
+            item.setToolTip(0, wr.error)
+        return item
 
     def _item(self, parent: QTreeWidgetItem | None, kind: str, value: str, text: str, icon_name: str) -> QTreeWidgetItem:
         item = QTreeWidgetItem(parent if parent is not None else self.invisibleRootItem(), [text])
@@ -157,6 +214,14 @@ class AssemblyTree(QTreeWidget):
             return None
         return item.data(0, KIND_ROLE), item.data(0, VALUE_ROLE) or ""
 
+    def select_route(self, route_id: str) -> None:
+        self._blocked = True
+        try:
+            self.clearSelection()
+            self._restore((KIND_ROUTE, route_id))
+        finally:
+            self._blocked = False
+
     def select_component(self, component_id: str | None) -> None:
         self._blocked = True
         try:
@@ -179,6 +244,10 @@ class AssemblyTree(QTreeWidget):
             self.edit_mate_requested.emit(value)
         elif kind == KIND_COMPONENT:
             self.open_part_requested.emit(value)
+        elif kind == KIND_ROUTE:
+            self.edit_route_requested.emit(value)
+        elif kind == KIND_WIRE:
+            self.edit_wires_requested.emit()
 
     # -- context menu -----------------------------------------------------------------------
 
@@ -211,6 +280,15 @@ class AssemblyTree(QTreeWidget):
             menu.addAction("刪除", lambda: self.act_delete_mate(value))
         elif kind == KIND_MOTOR:
             menu.addAction("刪除", lambda: self.controller.execute("motor_delete", {"motor_id": value}))
+        elif kind == KIND_ROUTE:
+            route = assembly.routing.route(value)
+            menu.addAction("編輯佈線", lambda: self.edit_route_requested.emit(value))
+            menu.addAction("解除抑制" if route.suppressed else "抑制", lambda: self.act_toggle_route(value))
+            menu.addSeparator()
+            menu.addAction("刪除", lambda: self.controller.execute("route_delete", {"route_id": value}))
+        elif kind == KIND_WIRE:
+            menu.addAction("電線指派…", self.edit_wires_requested.emit)
+            menu.addAction("刪除", lambda: self.controller.execute("wire_delete", {"wire_id": value}))
         else:
             return None
         return menu
@@ -228,6 +306,10 @@ class AssemblyTree(QTreeWidget):
     def act_toggle_mate(self, mate_id: str) -> None:
         suppressed = self.controller.assembly.mate(mate_id).suppressed
         self.controller.execute("mate_suppress", {"mate_id": mate_id, "suppressed": not suppressed})
+
+    def act_toggle_route(self, route_id: str) -> None:
+        suppressed = self.controller.assembly.routing.route(route_id).suppressed
+        self.controller.execute("route_suppress", {"route_id": route_id, "suppressed": not suppressed})
 
     def act_delete_component(self, component_id: str) -> None:
         self.controller.execute("component_delete", {"component_id": component_id})

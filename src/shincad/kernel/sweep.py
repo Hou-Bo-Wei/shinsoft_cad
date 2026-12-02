@@ -81,6 +81,8 @@ def _pipe(
     if orientation == "keep_normal":
         origin, normal = frame
         builder.SetMode(gp_Ax2(gp_Pnt(*origin), gp_Dir(*normal)))
+    elif orientation == "frenet":  # route bodies: corrected-Frenet fails on some planar curves
+        builder.SetMode(True)
     else:
         builder.SetMode(False)
     builder.SetTransitionMode(_TRANSITION_MODES[transition])

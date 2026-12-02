@@ -340,9 +340,39 @@ def summarize_part(part: "Part") -> dict[str, Any]:
     return out
 
 
+def summarize_assembly(data: dict[str, Any]) -> dict[str, Any]:
+    """Compact state of an assembly document's plain-dict content (components, mates, routes, wires)."""
+    def rows(key: str, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+        return [{f: item[f] for f in fields if f in item} for item in data.get(key, []) if isinstance(item, dict)]
+
+    out: dict[str, Any] = {
+        "components": rows("components", ("id", "name", "fixed", "suppressed")),
+        "mates": rows("mates", ("id", "name", "type", "suppressed")),
+    }
+    if data.get("motors"):
+        out["motors"] = rows("motors", ("id", "name"))
+    if data.get("routes"):
+        out["routes"] = [
+            {"id": r["id"], "name": r["name"], "mode": r.get("mode"), "nodes": len(r.get("nodes", []))}
+            for r in data["routes"] if isinstance(r, dict)
+        ]
+    if data.get("wires"):
+        out["wires"] = [
+            {
+                "id": w["id"], "number": w["number"], "spec": w.get("spec"),
+                "from": f"{w['start']['component']}.{w['start']['pin']}", "to": f"{w['end']['component']}.{w['end']['pin']}",
+            }
+            for w in data["wires"] if isinstance(w, dict)
+        ]
+    return out
+
+
 def summarize_document(document: "Document") -> dict[str, Any]:
-    """Compact model state: parts, feature tree with rebuild state, geometry."""
-    return {"document": document.name, "parts": [summarize_part(part) for part in document.parts]}
+    """Compact model state: parts, feature tree with rebuild state, geometry (assemblies: components, mates, routing)."""
+    out: dict[str, Any] = {"document": document.name, "parts": [summarize_part(part) for part in document.parts]}
+    if getattr(document, "assembly_data", None) is not None:
+        out["assembly"] = summarize_assembly(document.assembly_data)
+    return out
 
 
 def bounded_state_text(state: dict[str, Any]) -> str:

@@ -215,6 +215,14 @@ def _constraints_schema() -> dict:
                 "type": "boolean",
                 "description": "true＝從動尺寸（只顯示量測值，不參與求解）；一般省略",
             },
+            "conditions": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["", "center", "min", "max"]},
+                "description": (
+                    "只有 edge_distance 需要（與 refs 等長）：圓／圓弧量測的位置——center 圓心、min 最近的邊、max 最遠的邊；"
+                    "點與直線給 \"\"。至少一個圓／圓弧要是 min 或 max（兩邊都是中心請用 distance）；省略時每個圓／圓弧都用 min。其他約束型別省略"
+                ),
+            },
         },
     )
     item["anyOf"] = [

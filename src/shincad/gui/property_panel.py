@@ -104,6 +104,9 @@ KEY_LABELS = {
     "ruled": "直紋",
     "start_tangency": "起始相切",
     "end_tangency": "結束相切",
+    "pins": "腳位（逗號分隔）",
+    "stub": "出線直行長度 (mm)",
+    "inner_diameter": "線夾內徑 (mm)",
 }
 #: Labels that differ from ``KEY_LABELS`` for one feature type.
 LABEL_OVERRIDES = {
@@ -188,7 +191,7 @@ MODE_FIELDS = {
 #: Feature types whose form opens with its first selection box ready to take picks.
 AUTO_ACTIVATE_TYPES = (
     "fillet", "chamfer", "hole", "shell", "draft", "revolve",
-    "linear_pattern", "circular_pattern", "mirror", "sweep", "loft",
+    "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",
 )
 
 
@@ -246,6 +249,14 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("sweep", "path"): RefSpec(("sketch",), id_kind="sketch", hint="選取路徑草圖（開放或封閉的連續曲線）"),
     ("loft", "profiles"): RefSpec(
         ("sketch",), multi=True, id_kind="sketch", hint="依序選取兩個以上的輪廓草圖（先選的在前）"
+    ),
+    ("cpoint", "source"): RefSpec(("face", "edge", "vertex"), hint="選取連接器的出線面、圓形邊或頂點"),
+    ("rpoint", "source"): RefSpec(("face", "edge", "vertex"), hint="選取線夾的環孔面、圓形邊或頂點"),
+    ("cpoint", "direction"): RefSpec(
+        ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：方向參照（省略＝面／圓形邊的外法向）"
+    ),
+    ("rpoint", "direction"): RefSpec(
+        ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：電線穿過的方向參照（省略＝面／圓形邊的法向）"
     ),
     ("extrude", "up_to"): RefSpec(_PLANE_KINDS, hint="選取終止面（面或基準面）"),
     ("extrude", "direction_ref"): RefSpec(
@@ -772,6 +783,8 @@ class PropertyPanel(QWidget):
             return self._points_field(key, value)
         if key == "skip" and type_name in ("linear_pattern", "circular_pattern"):
             return self._skip_field(type_name, key, value)
+        if key == "pins" and type_name == "cpoint":
+            return self._pins_field(key, value)
         if key == "sketch" and "string" in types:
             return self._reference_field(key, value if value is not _UNSET else "")
         if "enum" in prop:
@@ -824,6 +837,23 @@ class PropertyPanel(QWidget):
         return _Field(
             key, box, lambda: _UNSET if box.value() is None else box.value(), box.set_value
         )
+
+    def _pins_field(self, key: str, value: Any) -> _Field:
+        """Pin names of a connection point: ``1, 2, 3`` (blank keeps the default single pin)."""
+        edit = QLineEdit()
+        edit.setPlaceholderText("例如 1, 2, 3, 4")
+
+        def write(v: Any) -> None:
+            edit.setText(", ".join(str(p) for p in v) if isinstance(v, list) else "")
+
+        def read() -> Any:
+            text = edit.text().replace("，", ",").strip()
+            names = [n.strip() for n in text.replace(";", ",").split(",") if n.strip()]
+            return names if names else _UNSET
+
+        if value is not _UNSET:
+            write(value)
+        return _Field(key, edit, read, write)
 
     def _skip_field(self, type_name: str, key: str, value: Any) -> _Field:
         """Instances to leave out: ``i, j; i, j`` for a linear pattern, ``i, i`` for a circular one."""

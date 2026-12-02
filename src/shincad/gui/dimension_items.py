@@ -208,7 +208,9 @@ def _sketch_items(controller, part, feature) -> list[DimItem]:  # type: ignore[n
         placement = constraint.placement
         if placement is None:
             try:
-                placement = dimensioning.default_placement(sketch, constraint.type, constraint.refs, mm_per_px)
+                placement = dimensioning.default_placement(
+                    sketch, constraint.type, constraint.refs, mm_per_px, constraint.conditions
+                )
             except Exception:  # noqa: BLE001
                 placement = _sketch_center(sketch)
         prefix = {"radius": "R", "diameter": "Ø"}.get(constraint.type, "")

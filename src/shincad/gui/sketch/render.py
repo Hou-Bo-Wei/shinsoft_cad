@@ -547,7 +547,7 @@ class SketchRenderer:
         if spec is not None and cursor is not None:
             try:
                 text = dimensioning.spec_text(spec)
-                add_shape(dimensioning.layout(ws.sketch, spec.type, spec.refs, cursor, text, mm_per_px), "preview")
+                add_shape(dimensioning.layout(ws.sketch, spec.type, spec.refs, cursor, text, mm_per_px, spec.conditions), "preview")
             except dimensioning.DimensionError:
                 pass
         for key in DIM_COLORS:

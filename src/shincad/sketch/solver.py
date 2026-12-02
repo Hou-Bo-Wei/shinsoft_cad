@@ -699,6 +699,132 @@ def _tangent_curve_curve(
     return 3
 
 
+def _zero_edge_distance(ctx: _Context, sketch: Sketch, constraint: Constraint, entities: list) -> int | None:  # type: ignore[type-arg]
+    """Distance 0 between nearest edges is a touch: tangency (curves, curve-line) or a point on the curve.
+
+    Built as the relation itself: two nearest-point coincidences would be a singular system."""
+    refs, conditions = constraint.refs, constraint.conditions or ()
+    kinds = tuple(e.kind for e in entities)
+    curves = [i for i, k in enumerate(kinds) if k in ("circle", "arc")]
+    if any(conditions[i] == "max" for i in curves):
+        return None  # the farthest points can only touch when a curve is a point
+    nearest = [i for i in curves if conditions[i] == "min"]
+    if len(curves) == 2 and len(nearest) == 2:
+        return _convert_tangent(ctx, sketch, refs, kinds)
+    if len(curves) == 1 and kinds[1 - curves[0]] == "line":
+        return _convert_tangent(ctx, sketch, refs, kinds)
+    # centre/point on the other curve's edge
+    if len(curves) == 2:
+        edge, other = (curves[0], curves[1]) if conditions[curves[0]] == "min" else (curves[1], curves[0])
+        point = ctx.points[entities[other].center]
+    else:
+        edge = curves[0]
+        point = ctx.points[refs[1 - edge]]
+    ctx.system.add_constraint(
+        int(slvs.Constraint.PT_ON_CIRCLE), ctx.wp, 0.0, point, slvs.Entity.NONE,
+        _curve_handle(ctx, refs[edge], kinds[edge]), slvs.Entity.NONE,
+    )
+    return 1
+
+
+def _edge_distance(ctx: _Context, sketch: Sketch, constraint: Constraint) -> int | None:
+    """Distance with a circle/arc measured at its nearest or farthest point (hidden construction).
+
+    The measured point of each curve is a hidden point that lies on the curve and on the line through the
+    two centres (curve-curve), through the curve centre and the other point (curve-point), or on the radial
+    line perpendicular to the other line (curve-line). Which of the two candidates on the curve is meant
+    (nearest or farthest) is decided by where the hidden point starts: on the near or the far side.
+    """
+    system, wp = ctx.system, ctx.wp
+    refs, conditions = constraint.refs, constraint.conditions
+    value = constraint.value
+    if conditions is None or value is None:
+        return None
+    entities = [sketch.get(r) for r in refs]
+    emitted = 0
+    if value <= 1e-9:
+        return _zero_edge_distance(ctx, sketch, constraint, entities)
+
+    def hidden_on_curve(curve, start: tuple[float, float]):  # type: ignore[no-untyped-def]
+        nonlocal emitted
+        point = system.add_point_2d(start[0], start[1], wp)
+        system.add_constraint(
+            int(slvs.Constraint.PT_ON_CIRCLE), wp, 0.0, point, slvs.Entity.NONE,
+            _curve_handle(ctx, curve.id, curve.kind), slvs.Entity.NONE,
+        )
+        emitted += 1
+        return point
+
+    def pt_on_line(point, line) -> None:  # type: ignore[no-untyped-def]
+        nonlocal emitted
+        system.add_constraint(int(slvs.Constraint.PT_ON_LINE), wp, 0.0, point, slvs.Entity.NONE, line, slvs.Entity.NONE)
+        emitted += 1
+
+    curve_indices = [i for i, e in enumerate(entities) if e.kind in ("circle", "arc")]
+    if len(curve_indices) == 2:
+        a, b = entities
+        ca, cb = ctx.coords[a.center], ctx.coords[b.center]
+        dx, dy = cb[0] - ca[0], cb[1] - ca[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            return None  # concentric curves have no line through the centres
+        u = (dx / length, dy / length)
+        centre_line = system.add_line_2d(ctx.points[a.center], ctx.points[b.center], wp)
+        handles = []
+        for index, (curve, side) in enumerate(((a, 1.0), (b, -1.0))):
+            condition = conditions[index]
+            if condition == "center":
+                handles.append(ctx.points[curve.center])
+                continue
+            radius = _curve_radius(curve, ctx.coords)
+            c = ctx.coords[curve.center]
+            toward = side if condition == "min" else -side  # min: the side that faces the other curve
+            point = hidden_on_curve(curve, (c[0] + u[0] * radius * toward, c[1] + u[1] * radius * toward))
+            pt_on_line(point, centre_line)
+            handles.append(point)
+        system.distance(handles[0], handles[1], value, wp)
+        return emitted + 1
+    index = curve_indices[0]
+    curve, other = entities[index], entities[1 - index]
+    condition = conditions[index]
+    radius = _curve_radius(curve, ctx.coords)
+    c = ctx.coords[curve.center]
+    if other.kind == "point":
+        t = ctx.coords[other.id]
+        dx, dy = t[0] - c[0], t[1] - c[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            return None
+        u = (dx / length, dy / length)
+        toward = 1.0 if condition == "min" else -1.0
+        point = hidden_on_curve(curve, (c[0] + u[0] * radius * toward, c[1] + u[1] * radius * toward))
+        radial = system.add_line_2d(ctx.points[curve.center], ctx.points[other.id], wp)
+        pt_on_line(point, radial)
+        system.distance(point, ctx.points[other.id], value, wp)
+        return emitted + 1
+    # a line: the nearest/farthest point lies on the radius perpendicular to it
+    p1, p2 = ctx.coords[other.p1], ctx.coords[other.p2]
+    ldx, ldy = p2[0] - p1[0], p2[1] - p1[1]
+    d2 = ldx * ldx + ldy * ldy
+    if d2 <= _DEGENERATE_LINE_D2:
+        return None
+    t = ((c[0] - p1[0]) * ldx + (c[1] - p1[1]) * ldy) / d2
+    foot = (p1[0] + t * ldx, p1[1] + t * ldy)
+    fx, fy = foot[0] - c[0], foot[1] - c[1]
+    flen = math.hypot(fx, fy)
+    u = (fx / flen, fy / flen) if flen > 1e-9 else (-ldy / math.sqrt(d2), ldx / math.sqrt(d2))
+    toward = 1.0 if condition == "min" else -1.0
+    start = (c[0] + u[0] * radius * toward, c[1] + u[1] * radius * toward)
+    point = hidden_on_curve(curve, start)
+    radial = system.add_line_2d(ctx.points[curve.center], point, wp)
+    system.perpendicular(radial, ctx.lines[other.id], wp)
+    emitted += 1
+    # point-to-line distance is signed in the kernel: positive on the right of p1 -> p2
+    right = (ldx * (start[1] - p1[1]) - ldy * (start[0] - p1[0])) < 0.0
+    system.distance(point, ctx.lines[other.id], value if right else -value, wp)
+    return emitted + 1
+
+
 def _convert_constraint(
     ctx: _Context,
     sketch: Sketch,
@@ -822,6 +948,8 @@ def _convert_constraint(
             system.distance(handle(0), handle(1), value, wp)
             return 1
         return None
+    if ctype == "edge_distance":
+        return _edge_distance(ctx, sketch, constraint)
     if ctype == "angle" and value is not None and signature == ("line", "line"):
         system.angle(handle(0), handle(1), value, wp, False)
         return 1

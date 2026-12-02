@@ -45,6 +45,12 @@ class AssemblyPicker(QObject):
         self.on_clear: list[Callable[[], None]] = []
         #: ``(x, y_top) -> bool`` consulted first on a click; True means it took the click (placing a part).
         self.click_override: Callable[[float, float], bool] | None = None
+        #: Drag of something other than a component (a route's via point): ``begin(x, y_top) -> bool`` is
+        #: consulted first; when it takes the drag, ``handle_move(x, y_top)`` and ``handle_end()`` follow.
+        self.handle_begin: Callable[[float, float], bool] | None = None
+        self.handle_move: Callable[[float, float], None] | None = None
+        self.handle_end: Callable[[], None] | None = None
+        self._handle_active = False
         self._hover_target: Pick | None = None
         self._drag: DragSession | None = None
         self._drag_press: tuple[float, float] | None = None
@@ -166,6 +172,10 @@ class AssemblyPicker(QObject):
         return self._drag is not None
 
     def _begin_drag(self, x: float, y_top: float) -> bool:
+        if self.enabled and self.handle_begin is not None and self.handle_begin(x, y_top):
+            self._handle_active = True
+            self.set_hover(None)
+            return True
         if not (self.enabled and self.drag_enabled) or self.assembly_source is None:
             return False
         view = View(self.viewport.scene.renderer)
@@ -186,6 +196,10 @@ class AssemblyPicker(QObject):
         return True
 
     def _drag_to(self, x: float, y_top: float) -> None:
+        if self._handle_active:
+            if self.handle_move is not None:
+                self.handle_move(x, y_top)
+            return
         drag = self._drag
         if drag is None:
             return
@@ -216,6 +230,11 @@ class AssemblyPicker(QObject):
             self.on_drag_poses(poses)
 
     def _end_drag(self) -> None:
+        if self._handle_active:
+            self._handle_active = False
+            if self.handle_end is not None:
+                self.handle_end()
+            return
         drag, self._drag = self._drag, None
         self._drag_plane = self._drag_press = None
         if drag is not None and self.on_drag_finished is not None:

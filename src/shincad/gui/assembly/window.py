@@ -27,18 +27,26 @@ from shincad.assembly.fileio import FILE_EXTENSION, FileFormatError
 from shincad.assembly.interference import check_interference
 from shincad.assembly.library import library
 from shincad.assembly.problem import component_shapes
+from shincad.assembly.routing_parts import BUILTIN_PARTS, ensure_builtin_parts
+from shincad.assembly.routing_solve import get_routing_result
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
+from shincad.gui.assembly import ai_context
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.display import AssemblyDisplay
 from shincad.gui.assembly.mate_panel import MatePanel
 from shincad.gui.assembly.motion_panel import MotionPanel
 from shincad.gui.assembly.picker import AssemblyPicker
-from shincad.gui.assembly.tree import KIND_COMPONENT, KIND_MATE, AssemblyTree
+from shincad.gui.assembly.route_panel import RoutePanel
+from shincad.gui.assembly.routing_display import RoutingDisplay
+from shincad.gui.assembly.tree import KIND_COMPONENT, KIND_MATE, KIND_ROUTE, KIND_WIRE, AssemblyTree
+from shincad.gui.assembly.wire_dialogs import WireDialog, WireLibraryDialog
+from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.command_manager import CommandManager
 from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.pick_scene import View
 from shincad.gui.selection import Pick, SelectionModel
+from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 from shincad.gui.viewport import ViewportWidget
 
 _logger = logging.getLogger("shincad.gui")
@@ -80,6 +88,8 @@ class AssemblyWindow(QMainWindow):
 
         self.viewport = ViewportWidget(self)
         self.display = AssemblyDisplay(self.viewport)
+        self.routing_display = RoutingDisplay(self.viewport)
+        self._via_drag: dict | None = None
         self.picker = AssemblyPicker(self.viewport, self.selection)
         self.picker.assembly_source = lambda: self.controller.assembly
         self.picker.on_drag_poses = self.display.set_poses
@@ -87,10 +97,19 @@ class AssemblyWindow(QMainWindow):
         self.picker.on_drag_error = lambda text: self.statusBar().showMessage(text, 6000)
         self.tree = AssemblyTree(self.controller)
         self.mate_panel = MatePanel(self.controller, self.selection)
+        self.route_panel = RoutePanel(self.controller)
+        self.wire_dialog: WireDialog | None = None
         self.motion_panel = MotionPanel(self.controller, self.display)
         self.motion_panel.hide()
         self.command_manager = CommandManager(settings)
         self.confirmation_corner = ConfirmationCorner(self.viewport)
+        self.chat_panel = ChatPanel(
+            self.controller, self.selection, assembly=True,
+            context_provider=lambda: ai_context.selection_text(self.controller, self.selection),
+        )
+        self.chat_panel.can_start = self._ai_blocker
+        self.task_pane = TaskPane()
+        self.task_pane.add_tab("AI 助手", self.chat_panel)
 
         self._build_layout()
         self._build_actions()
@@ -105,13 +124,17 @@ class AssemblyWindow(QMainWindow):
         self.left_stack = QStackedWidget()
         self.left_stack.addWidget(self.tree)
         self.left_stack.addWidget(self.mate_panel)
+        self.left_stack.addWidget(self.route_panel)
         self.left_stack.setMinimumWidth(280)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.left_stack)
         self.splitter.addWidget(self.viewport)
+        self.splitter.addWidget(self.task_pane)
+        self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([LEFT_WIDTH, 960])
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setSizes([LEFT_WIDTH, 1280 - LEFT_WIDTH - self.task_pane.collapsed_width(), self.task_pane.collapsed_width()])
         central = QWidget()
         column = QVBoxLayout(central)
         column.setContentsMargins(0, 0, 0, 0)
@@ -148,6 +171,15 @@ class AssemblyWindow(QMainWindow):
         self.motion_action = action("動作研究", "motion", "顯示或隱藏動作研究面板（播放馬達或結合的動畫）", self.toggle_motion, checkable=True)
         self.fit_action = action("縮放至適當大小", "fit_all", "把整個組合件放進視窗", self.viewport.fit_all, ["F"])
         self.exit_action = action("離開", "exit", "關閉這個組合件視窗", self.close)
+        self.route_action = action("開始佈線", "sweep_boss", "依序點選連接點與線夾的佈線點，建立 3D 佈線路徑", self.begin_route)
+        self.auto_route_action = action(
+            "自動佈線", "sweep_boss", "點選兩個連接點，自動以水平／垂直線段連接並圓角（可經過線夾）", self.begin_auto_route
+        )
+        self.wires_action = action("電線指派", "distance", "指派電線（從腳位到腳位）、匯入／匯出從／至清單與電線清單", self.edit_wires)
+        self.wire_library_action = action("電線庫", "point", "編輯電線與電纜的規格（外徑、顏色、最小彎折半徑）", self.edit_wire_library)
+        self.wire_list_action = action("匯出電線清單", "save_as", "把電線（含 3D 長度）匯出成 CSV", lambda: self.wire_dialog_for().export_wire_list())
+        self.flatten_action = action("匯出攤平佈線", "save_as", "把線束攤平成 2D 並匯出 DXF", lambda: self.wire_dialog_for().export_flatten())
+        self.task_pane_action = action("任務窗格", "task_pane", "顯示或收合右側的任務窗格（AI 助手）", self.toggle_task_pane)
 
     def _build_menus(self) -> None:
         menus = self.menuBar()
@@ -161,9 +193,26 @@ class AssemblyWindow(QMainWindow):
             edit_menu.addAction(item)
         view_menu = menus.addMenu("檢視")
         view_menu.addAction(self.fit_action)
+        view_menu.addAction(self.task_pane_action)
         insert_menu = menus.addMenu("插入")
         for item in (self.insert_action, self.mate_action, self.motor_action):
             insert_menu.addAction(item)
+        insert_menu.addSeparator()
+        self.electrical_menu = insert_menu.addMenu("電氣零件")
+        self.electrical_actions: dict[str, QAction] = {}
+        for item in BUILTIN_PARTS:
+            electrical = make_action(
+                self, item.label, "part", f"插入內建的電氣零件「{item.label}」",
+                lambda _checked=False, key=item.key: self.insert_electrical_part(key),
+            )
+            self.electrical_menu.addAction(electrical)
+            self.electrical_actions[item.key] = electrical
+        routing_menu = menus.addMenu("佈線")
+        for item in (
+            self.route_action, self.auto_route_action, self.wires_action, self.wire_library_action,
+            self.wire_list_action, self.flatten_action,
+        ):
+            routing_menu.addAction(item)
         tools_menu = menus.addMenu("工具")
         evaluate_menu = tools_menu.addMenu("評估")
         evaluate_menu.addAction(self.interference_action)
@@ -186,6 +235,19 @@ class AssemblyWindow(QMainWindow):
                 self.interference_action,
             ],
         )
+        manager.add_tab(
+            "佈線",
+            [
+                self.route_action,
+                self.auto_route_action,
+                None,
+                self.wires_action,
+                self.wire_library_action,
+                None,
+                self.wire_list_action,
+                self.flatten_action,
+            ],
+        )
         manager.add_tab("評估", [self.interference_action])
         manager.set_current_tab("組合件")
 
@@ -200,12 +262,57 @@ class AssemblyWindow(QMainWindow):
         self.selection.changed.connect(self._selection_changed)
         self.mate_panel.finished.connect(self._mate_finished)
         self.mate_panel.preview_changed.connect(self._preview)
-        self.confirmation_corner.confirmed.connect(self.mate_panel.accept)
-        self.confirmation_corner.cancelled.connect(self.mate_panel.cancel)
+        self.confirmation_corner.confirmed.connect(self._corner_confirm)
+        self.confirmation_corner.cancelled.connect(self._corner_cancel)
+        self.tree.edit_route_requested.connect(self.edit_route)
+        self.tree.edit_wires_requested.connect(self.edit_wires)
+        self.route_panel.finished.connect(self._route_finished)
+        self.picker.handle_begin = self._via_drag_begin
+        self.picker.handle_move = self._via_drag_move
+        self.picker.handle_end = self._via_drag_end
         self.motion_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.motion_panel.running_changed.connect(self._motion_running)
-        self.picker.click_override = self._placing_click
+        self.picker.click_override = self._click_override
         self.picker.on_clear.append(self.cancel_placement)
+        self.task_pane.expanded_changed.connect(self._on_task_pane_toggled)
+        self.chat_panel.settings_requested.connect(self.open_ai_settings)
+
+    # -- AI assistant ---------------------------------------------------------------------------------
+
+    def _ai_blocker(self) -> str | None:
+        """Why the assistant cannot start now: it edits the assembly, so no mate form or motion may be open."""
+        if self.mate_panel.mode != "idle":
+            return "請先完成或取消目前的結合，再請 AI 助手操作。"
+        if self.route_panel.mode != "idle":
+            return "請先完成或取消目前的佈線，再請 AI 助手操作。"
+        if self.motion_panel.playing:
+            return "請先停止動作研究，再請 AI 助手操作。"
+        return None
+
+    def _on_task_pane_toggled(self, expanded: bool) -> None:
+        sizes = self.splitter.sizes()
+        collapsed = self.task_pane.collapsed_width()
+        target = TASK_PANE_WIDTH + collapsed if expanded else collapsed
+        sizes[1] = max(200, sizes[1] + sizes[2] - target)
+        sizes[2] = target
+        self.splitter.setSizes(sizes)
+
+    def toggle_task_pane(self) -> None:
+        if self.task_pane.expanded:
+            self.task_pane.collapse()
+        else:
+            self.task_pane.expand()
+
+    def open_ai_settings(self) -> None:
+        from shincad.gui.ai_settings_dialog import AiSettingsDialog
+
+        dialog = AiSettingsDialog(self)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self.statusBar().showMessage("AI 助手設定已儲存", 5000)
+            self.chat_panel.settings_changed()
+        else:
+            self.chat_panel.refresh_state()
+        dialog.deleteLater()
 
     # -- display -----------------------------------------------------------------------------------
 
@@ -218,6 +325,7 @@ class AssemblyWindow(QMainWindow):
         self.display.clear_overlaps()
         self.display.sync(shapes, poses)
         self.picker.refresh(shapes, poses)
+        self.routing_display.sync(assembly, get_routing_result(self.controller.document))
         if self._fit_next and self.display.drawn():
             self.viewport.scene.reset_camera_iso()
             self._fit_next = False
@@ -231,13 +339,20 @@ class AssemblyWindow(QMainWindow):
         self.setWindowTitle(controller.window_title())
         self.undo_action.setText(controller.undo_text())
         self.redo_action.setText(controller.redo_text())
-        self.undo_action.setEnabled(controller.session.can_undo)
-        self.redo_action.setEnabled(controller.session.can_redo)
+        locked = controller.locked
+        self.undo_action.setEnabled(controller.session.can_undo and not locked)
+        self.redo_action.setEnabled(controller.session.can_redo and not locked)
         status = controller.status
         count = len(controller.assembly.components)
-        busy = self.mate_panel.mode != "idle"
+        busy = self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or locked
         self.mate_action.setEnabled(count >= 2 and not busy)
         self.insert_action.setEnabled(not busy)
+        self.electrical_menu.setEnabled(not busy)
+        for action in (self.route_action, self.auto_route_action):
+            action.setEnabled(count >= 1 and not busy)
+        self.wires_action.setEnabled(count >= 1 and not locked)
+        self.wire_list_action.setEnabled(not locked and bool(self.controller.assembly.routing.wires))
+        self.flatten_action.setEnabled(not locked and bool(self.controller.assembly.routing.routes))
         self.interference_action.setEnabled(count >= 2)
         self.editing_label.setText(f"正在編輯：{controller.display_name}")
         if status.solved:
@@ -260,6 +375,10 @@ class AssemblyWindow(QMainWindow):
     def _tree_chosen(self, kind: str, value: str) -> None:
         if kind == KIND_COMPONENT:
             self.selection.set([Pick("component", key=value)])
+        highlight = value if kind == KIND_ROUTE else None
+        if highlight != self.routing_display.highlight and self.route_panel.mode == "idle":
+            self.routing_display.set_highlight(highlight)
+            self.refresh()
 
     def _selection_changed(self) -> None:
         picks = self.selection.items()
@@ -330,12 +449,27 @@ class AssemblyWindow(QMainWindow):
         path = _pick_part_path(self)
         if not path:
             return False
+        return self._begin_insert(path)
+
+    def insert_electrical_part(self, key: str) -> bool:
+        """插入 → 電氣零件: one of the built-in connectors / clips / terminal blocks."""
+        try:
+            path = str(ensure_builtin_parts()[key])
+        except Exception as exc:  # noqa: BLE001  (a read-only profile folder must not crash the window)
+            self.statusBar().showMessage(f"無法建立內建電氣零件：{exc}", 8000)
+            return False
+        return self._begin_insert(path)
+
+    def _begin_insert(self, path: str) -> bool:
         if not self.controller.assembly.components:
             return self.controller.execute("component_insert", {"path": path}).ok
         self._placing = path
         self.picker.set_hover(None)
         self.statusBar().showMessage("按一下圖形區放置零組件（Esc 取消；Enter 放在預設位置）")
         return True
+
+    def _click_override(self, x: float, y_top: float) -> bool:
+        return self._placing_click(x, y_top) or self._routing_click(x, y_top)
 
     def _placing_click(self, x: float, y_top: float) -> bool:
         if self._placing is None:
@@ -404,6 +538,141 @@ class AssemblyWindow(QMainWindow):
             self.selection.clear()
         self.refresh()
 
+    # -- electrical routing -------------------------------------------------------------------------------
+
+    def begin_route(self, mode: str = "orthogonal") -> None:
+        """開始佈線: pick the connection / routing points in order, then the confirmation corner."""
+        if self.route_panel.mode != "idle" or self.mate_panel.mode != "idle" or self.controller.locked:
+            return
+        self._open_route_panel()
+        self.route_panel.begin_new(mode if isinstance(mode, str) else "orthogonal")
+        self.statusBar().showMessage("依序點選連接點（藍）與佈線點（綠），在路徑旁點一下可加入經過點", 8000)
+        self._refresh_state()
+
+    def begin_auto_route(self) -> None:
+        """自動佈線: the same form, always orthogonal with filleted corners."""
+        self.begin_route("orthogonal")
+
+    def edit_route(self, route_id: str) -> None:
+        if self.route_panel.mode != "idle" or self.mate_panel.mode != "idle" or self.controller.locked:
+            return
+        self._open_route_panel()
+        if not self.route_panel.begin_edit(route_id):
+            self._route_finished(False)
+            return
+        self.routing_display.set_highlight(route_id)
+        self._refresh_state()
+        self.refresh()
+
+    def _open_route_panel(self) -> None:
+        self.left_stack.setCurrentWidget(self.route_panel)
+        self.picker.drag_enabled = False
+        self.confirmation_corner.set_open(True)
+
+    def _route_finished(self, accepted: bool) -> None:
+        self.left_stack.setCurrentWidget(self.tree)
+        self.picker.drag_enabled = True
+        self.confirmation_corner.set_open(False)
+        self.routing_display.set_highlight(None)
+        self.refresh()
+
+    def _corner_confirm(self) -> None:
+        if self.route_panel.mode != "idle":
+            self.route_panel.accept()
+        else:
+            self.mate_panel.accept()
+
+    def _corner_cancel(self) -> None:
+        if self.route_panel.mode != "idle":
+            self.route_panel.cancel()
+        else:
+            self.mate_panel.cancel()
+
+    def _routing_click(self, x: float, y_top: float) -> bool:
+        """A click while a route is being made picks its points; otherwise it selects the route under the cursor."""
+        display = self.routing_display
+        if self.route_panel.mode != "idle":
+            marker = display.pick_marker(x, y_top)
+            if marker is not None:
+                self.route_panel.add_marker(marker)
+                return True
+            hit = display.pick_route(x, y_top)
+            if hit is not None:
+                self.route_panel.add_via([float(c) for c in hit[1]])
+            return True  # no component picking while the form is open
+        marker = display.pick_marker(x, y_top, kinds=("via",))
+        route_id = marker.route if marker is not None else None
+        if route_id is None:
+            hit = display.pick_route(x, y_top)
+            route_id = hit[0] if hit is not None else None
+        if route_id is not None:
+            self.tree.select_route(route_id)
+            display.set_highlight(route_id)
+            self.refresh()
+            return True
+        if display.highlight is not None:
+            display.set_highlight(None)
+            self.refresh()
+        return False
+
+    def _via_drag_begin(self, x: float, y_top: float) -> bool:
+        marker = self.routing_display.pick_marker(x, y_top, kinds=("via",))
+        if marker is None or marker.route is None or self.controller.locked:
+            return False
+        view = View(self.viewport.scene.renderer)
+        self._via_drag = {
+            "marker": marker, "origin": np.array(marker.position), "normal": view.direction.copy(), "target": None,
+        }
+        return True
+
+    def _via_drag_move(self, x: float, y_top: float) -> None:
+        drag = self._via_drag
+        if drag is None:
+            return
+        view = View(self.viewport.scene.renderer)
+        ray_origin, ray_dir = view.ray(x, view.height - 1 - y_top)
+        denominator = float(ray_dir @ drag["normal"])
+        if abs(denominator) < 1e-9:
+            return
+        # the via stays in the plane through it that faces the camera, so a drag never changes its depth
+        target = ray_origin + ray_dir * float((drag["origin"] - ray_origin) @ drag["normal"] / denominator)
+        drag["target"] = target
+        self.routing_display.set_via_position(drag["marker"], target)
+
+    def _via_drag_end(self) -> None:
+        drag, self._via_drag = self._via_drag, None
+        if drag is None or drag["target"] is None:
+            return
+        marker = drag["marker"]
+        result = self.controller.execute(
+            "route_move_via",
+            {"route_id": marker.route, "index": marker.index, "position": [round(float(c), 3) for c in drag["target"]]},
+            report=True,
+        )
+        if self.route_panel.mode == "edit":
+            self.route_panel.reload()
+        if not result.ok:
+            self.refresh()
+
+    def wire_dialog_for(self) -> WireDialog:
+        if self.wire_dialog is None:
+            self.wire_dialog = WireDialog(self.controller, self)
+        self.wire_dialog.refresh()
+        return self.wire_dialog
+
+    def edit_wires(self) -> None:
+        """電線指派: the wire list dialog (non-modal, so the view can still be turned)."""
+        dialog = self.wire_dialog_for()
+        dialog.show()
+        dialog.raise_()
+
+    def edit_wire_library(self) -> None:
+        dialog = WireLibraryDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+        if self.wire_dialog is not None:
+            self.wire_dialog.refresh()
+
     def _preview(self, poses: object) -> None:
         """Show the solved result of the mate being made (None: back to the real positions)."""
         if poses is None:
@@ -430,6 +699,10 @@ class AssemblyWindow(QMainWindow):
             self.tree.act_delete_component(value)
         elif kind == KIND_MATE:
             self.tree.act_delete_mate(value)
+        elif kind == KIND_ROUTE:
+            self.controller.execute("route_delete", {"route_id": value})
+        elif kind == KIND_WIRE:
+            self.controller.execute("wire_delete", {"wire_id": value})
 
     def rebuild(self) -> None:
         """重新計算: reload part files and solve again."""
@@ -499,7 +772,7 @@ class AssemblyWindow(QMainWindow):
 
     def reload_changed_parts(self) -> bool:
         """When a part file changed on disk since it was loaded, reload it and solve again."""
-        if self.mate_panel.mode != "idle" or self.motion_panel.playing:
+        if self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.motion_panel.playing:
             return False
         if not any(library.is_stale(c.part_path) for c in self.controller.assembly.components):
             return False
@@ -508,7 +781,10 @@ class AssemblyWindow(QMainWindow):
         return True
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
         self.motion_panel.stop()
+        if self.wire_dialog is not None:
+            self.wire_dialog.close()
         if not self.confirm_discard():
             event.ignore()
             return

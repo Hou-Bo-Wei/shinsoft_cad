@@ -95,7 +95,7 @@ def mate_pin_in_plate(window, parts, plate, pin, qapp):
 
 def test_empty_assembly_window_has_the_assembly_tab_and_planes(window):
     manager = window.command_manager
-    assert manager.tab_names() == ["組合件", "評估"]
+    assert manager.tab_names() == ["組合件", "佈線", "評估"]
     names = [a.text() for a in manager.actions_in("組合件")]
     for expected in ("插入零組件", "結合", "移動零組件", "旋轉零組件", "干涉檢查", "動作研究", "旋轉馬達"):
         assert expected in names

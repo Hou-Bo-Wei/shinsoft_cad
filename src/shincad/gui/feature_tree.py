@@ -65,6 +65,8 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
         "sketch": "sketch",
         "ref_plane": "ref_plane",
         "ref_axis": "ref_axis",
+        "cpoint": "point",
+        "rpoint": "point",
         "fillet": "fillet",
         "chamfer": "chamfer",
         "hole": "hole",
