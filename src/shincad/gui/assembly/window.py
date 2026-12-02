@@ -130,6 +130,8 @@ class AssemblyWindow(QMainWindow):
         self.explode_animation_enabled = os.environ.get("SHINCAD_VIEW_ANIMATION") != "0"
         self.routing_display = RoutingDisplay(self.viewport)
         self._via_drag: dict | None = None
+        self._refreshing = False
+        self.display.pose_listeners.append(self._poses_drawn)
         self.picker = AssemblyPicker(self.viewport, self.selection)
         self.picker.assembly_source = lambda: self.controller.assembly
         self.picker.on_drag_poses = self.display.set_poses
@@ -216,7 +218,7 @@ class AssemblyWindow(QMainWindow):
         self.exit_action = action("離開", "exit", "關閉這個組合件視窗", self.close)
         self.route_action = action("開始佈線", "sweep_boss", "依序點選連接點與線夾的佈線點，建立 3D 佈線路徑", self.begin_route)
         self.auto_route_action = action(
-            "自動佈線", "sweep_boss", "點選兩個連接點，自動以水平／垂直線段連接並圓角（可經過線夾）", self.begin_auto_route
+            "自動佈線", "sweep_boss", "點選兩個連接點，自動以水平／垂直線段連接並圓角，並避開其他零組件（可經過線夾；在表單可關閉或調整間隙）", self.begin_auto_route
         )
         self.wires_action = action("電線指派", "distance", "指派電線（從腳位到腳位）、匯入／匯出從／至清單與電線清單", self.edit_wires)
         self.wire_library_action = action("電線庫", "point", "編輯電線與電纜的規格（外徑、顏色、最小彎折半徑）", self.edit_wire_library)
@@ -401,8 +403,13 @@ class AssemblyWindow(QMainWindow):
         poses = {c.id: P.from_list(c.transform) for c in assembly.components}
         had = bool(self.display.drawn())
         self.display.clear_overlaps()
-        self.display.sync(shapes, poses)
-        self._sync_explode(render=False)
+        self._refreshing = True
+        try:
+            self.display.sync(shapes, poses)
+            self._sync_explode(render=False)
+        finally:
+            self._refreshing = False
+        self._sync_route_visibility()
         self._sync_datums(shapes)
         self._refresh_picking(shapes)
         self.routing_display.sync(assembly, get_routing_result(self.controller.document))
@@ -413,6 +420,23 @@ class AssemblyWindow(QMainWindow):
             self.viewport.scene.reset_camera_iso()
         self.viewport.render()
         self._refresh_state()
+
+    def _poses_drawn(self, _shown: dict) -> None:
+        """The display moved the components (a drag, the motion study, an explosion): routes follow live.
+
+        While exploded the routes are hidden (they follow the solved, unexploded positions); otherwise the routes
+        that the moved components touch are redrawn as cheap centre lines, at most ~30 times a second. The
+        full solve (tube, lengths, bend checks) happens when the move is committed."""
+        if self._refreshing:
+            return
+        if not self._sync_route_visibility():
+            self.routing_display.request_preview(self.display.poses(), render=False)
+
+    def _sync_route_visibility(self) -> bool:
+        """Hide the routes while the assembly is shown exploded; returns True when they are hidden."""
+        exploded = bool(self.display.explode_offsets) and self.display.explode_scale > 0.0
+        self.routing_display.set_hidden(exploded)
+        return exploded
 
     def _refresh_picking(self, shapes: dict | None = None) -> None:
         """Rebuild what can be clicked from the poses as drawn (explosion included)."""
@@ -876,7 +900,7 @@ class AssemblyWindow(QMainWindow):
         self._refresh_state()
 
     def begin_auto_route(self) -> None:
-        """自動佈線: the same form, always orthogonal with filleted corners."""
+        """自動佈線: the same form, orthogonal with filleted corners, 避開零組件 on."""
         self.begin_route("orthogonal")
 
     def edit_route(self, route_id: str) -> None:
@@ -1009,7 +1033,9 @@ class AssemblyWindow(QMainWindow):
         # the via stays in the plane through it that faces the camera, so a drag never changes its depth
         target = ray_origin + ray_dir * float((drag["origin"] - ray_origin) @ drag["normal"] / denominator)
         drag["target"] = target
-        self.routing_display.set_via_position(drag["marker"], target)
+        marker = drag["marker"]
+        self.routing_display.set_via_position(marker, target)
+        self.routing_display.request_preview(vias={(marker.route, marker.index): target})
 
     def _via_drag_end(self) -> None:
         drag, self._via_drag = self._via_drag, None

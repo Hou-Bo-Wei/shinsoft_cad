@@ -64,7 +64,7 @@
 | 零件：連接點與佈線點 | 零件視窗「插入 → 電氣佈線 → 連接點／佈線點」（特徵類型 `cpoint`、`rpoint`，不產生幾何）。**連接點**＝電線接上連接器的位置：來源選面（平面取中心與外法向；圓柱面取軸線）、圓形邊（圓心與法向）、頂點或固定點；可另給方向（向量或參照）、反向、腳位清單（`pins`，例如 `1, 2, 3`）、出線直行長度 `stub`（預設 10 mm）。**佈線點**＝線夾環孔：位置、穿過方向、內徑 `inner_diameter`。在組合件裡會跟著零組件的位姿移動 |
 | 內建電氣零件 | 組合件「插入 → 電氣零件」：2 孔連接器、4 孔連接器、P 型線夾、端子台（含連接點／佈線點）。檔案產生在 `%APPDATA%\shincad\routing_parts\`（有版本記號，內容更新時自動重建） |
 | 電線庫 | 「佈線 → 電線庫」或電線指派視窗的「電線庫…」：可編輯的表格（名稱、面積、AWG、外徑、顏色、最小彎折半徑、電纜的芯線顏色），存在 `%APPDATA%\shincad\wires.json`；內建 AWG24～16 單芯線與 2 芯、4 芯電纜。數字格式錯誤時指出第幾列，不會覆蓋原檔 |
-| 佈線（3D 路徑） | 組合件「佈線」分頁「開始佈線」／「自動佈線」（或右鍵特徵樹的佈線 → 編輯佈線）：左窗格出現佈線表單，在 3D 依序點連接點（藍）、線夾佈線點（綠）、最後點另一個連接點；點在路徑旁可加經過點；表單可移除、上移／下移節點，選佈線方式（正交＝自動以水平／垂直線段連接、轉角自動圓角；折線；曲線＝樣條）、彎折半徑（至少取佈線內電線的最小彎折半徑）、線束直徑（自動＝依電線計算：單線＝外徑，多條＝√(Σd²/0.75)）。路徑從連接點沿其方向先直行 `stub` 再轉彎；通過線夾時在佈線點前後各保留直線段。路徑以圓形斷面掃出成 3D 實體顯示（管狀，顏色＝電線顏色）。經過點可直接在圖形區拖曳（限制在面向相機的平面，放開一個復原步驟）。彎折空間不足、折返、線夾內徑小於線束直徑、找不到連接點等都以中文訊息說明，建立失敗不會留下半成品 |
+| 佈線（3D 路徑） | 組合件「佈線」分頁「開始佈線」／「自動佈線」（或右鍵特徵樹的佈線 → 編輯佈線）：左窗格出現佈線表單，在 3D 依序點連接點（藍）、線夾佈線點（綠）、最後點另一個連接點；點在路徑旁可加經過點；表單可移除、上移／下移節點，選佈線方式（正交＝自動以水平／垂直線段連接、轉角自動圓角；折線；曲線＝樣條）、彎折半徑（至少取佈線內電線的最小彎折半徑）、線束直徑（自動＝依電線計算：單線＝外徑，多條＝√(Σd²/0.75)）。路徑從連接點沿其方向先直行 `stub` 再轉彎；通過線夾時在佈線點前後各保留直線段。路徑以圓形斷面掃出成 3D 實體顯示（管狀，顏色＝電線顏色）。經過點可直接在圖形區拖曳（限制在面向相機的平面，放開一個復原步驟）。彎折空間不足、折返、線夾內徑小於線束直徑、找不到連接點等都以中文訊息說明，建立失敗不會留下半成品。**Wave P**：正交佈線預設「避開零組件」（表單核取方塊，間隙預設 3 mm）：自動搜尋水平／垂直的最短、最少彎折路徑繞過其他零組件（不含起點、終點與經過的接頭、線夾），繞不過去時改用直接的正交路徑並在訊息裡點名擋住的零組件；表單有「從清單選點」下拉（零組件名稱 – 連接點名稱）＋「加入」；拖曳零組件（或動作研究、拖曳經過點）時路徑以細管即時跟隨（≤30 Hz），放開才做完整計算；爆炸中佈線暫時隱藏 |
 | 電線指派與從／至清單 | 「佈線 → 電線指派」（非強制回應的對話框）：電線表（編號、規格、顏色、從、至、3D 長度、經過的佈線、備註）、新增電線（規格＋兩端零組件與腳位；電纜用 `pins` 一芯一對）、刪除、額外長度 %。「匯入從／至清單」讀 CSV（欄位：電線編號、規格、顏色、從 零組件、從 腳位、至 零組件、至 腳位）；有問題的列略過並說明原因（第幾列、什麼原因），其餘照建；電纜芯線編號寫成 `C1-1`、`C1-2`。每條電線以佈線網路（連接點、佈線點、經過點為節點；距離 0.5 mm 內的經過點視為同一個分岔）上的最短路徑自動選路，不連通時說明是哪一端到不了 |
 | 電氣輸出 | 電線長度＝3D 路徑長度（含連接點引出段）×（1＋額外長度 %）；電線清單 CSV（`wire_list_export`，UTF-8 含 BOM，Excel 可直接開）；從／至清單匯出（`wire_fromto_export`）；**攤平佈線匯出為 DXF**（`harness_flatten_export`，各分支依實際長度攤平成 2D 線束圖，ezdxf；工程圖模組尚未存在，所以沒有放進工程圖） |
 | 電氣佈線指令（AI 可用） | 都標 `assembly_only`、可復原：`route_create/edit/delete/suppress`、`route_add_via/move_via/remove_node`、`wire_assign/edit/delete`、`routing_settings`、`wire_fromto_import/import_file/export`、`wire_list_export`、`harness_flatten_export`；唯讀：`routing_info`、`component_routing_points`、`wire_library_list`。節點以零組件名稱＋連接點名稱指定。零件的 `cpoint`／`rpoint` 特徵也能用 `feature_add` 建立。組合件的特徵管理員有「電氣佈線」資料夾：佈線N → 電線、線夾，沒有路徑的電線放在「未佈線的電線」。移動零組件（或結合解出新位置）後路徑與長度自動重算 |
@@ -120,6 +120,7 @@
 | M5-5 | 建模評測 | 腳本已寫、未執行（會花 API 費用） |
 | M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖、基準面結合、角度結合改良見 Wave M；組合件 AI 面板見 Wave L） |
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
+| Wave P | 佈線即時跟隨（拖曳零組件／經過點）、自動佈線避開零組件、從清單選連接點 | 完成（見 Wave P 備忘） |
 | M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；見備忘的限制） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
@@ -159,6 +160,15 @@
 - 測試：`tests/assembly/test_angle_mate_stable.py`（24）、`tests/assembly/test_wave_m_engine.py`（14）、`tests/gui/test_wave_m_ui.py`（13，真實 Qt 平台）；探測腳本 `build/probe_wave_m.py`（截圖 `build/waveM_*.png`）。
 - 已知缺口：**工程圖不能「以爆炸狀態顯示」**（`src/shincad/drawing` 由另一個 Wave 負責，沒有碰；引擎已提供 `explode_offsets`，工程圖載入組合件時套用 `exploded_poses` 即可）；爆炸方向沒有在 3D 直接拖到任意方向（只能三軸箭頭或選邊／面／軸）；爆炸步驟的零組件不能是子組合件（沒有子組合件）；爆炸直線是零組件包圍盒中心的直線，不是 SolidWorks 的折線；多個零組件的自動間隔只沿單一方向；角度結合沒有正負號（見上）；檢視選單裡組合件的「基準面／原點」與零組件的是分開的開關（零組件預設隱藏）；步驟名稱預設「步驟N」，沒有「爆炸視圖」改名。
 
+### Wave P 實作備忘（佈線即時跟隨、避障自動佈線）
+- 避障：`assembly/routing_avoid.py`（無 Qt）。障礙物＝每個零組件在世界座標的軸向包圍盒（`component_obstacles`）；佈線自己的起點、終點、經過的接頭／線夾零組件不算。每一段（航點之間）先用原本的正交角點檢查，沒撞到就**完全沿用舊結果**；撞到才在「逃逸格線」上跑 A*（格線座標＝端點與各障礙盒膨脹後的面，另加端點±轉彎最短直線長；成本＝長度＋每個彎 `10+R`；兩彎之間直線至少 `2R` 讓圓角放得下；有泛洪連通檢查，封閉時立刻判無路）。間隙＝線束半徑＋「間隙」欄；端點本來就離障礙更近時，那一段只要求端點有的距離。圓角會往內切，所以圓角離障礙小於線束半徑時以多 0.41R 的膨脹重搜一次。找不到路、或避障後的圓角放不下時退回直接正交路徑，`RouteResult.warnings`／`PathResult.warnings` 以中文點名擋住的零組件，並進 `RoutingResult.messages`（→ 指令結果的 `warnings`、AI 助手看得到）。
+- 資料／指令：`Route.avoid`（預設 true）、`Route.clearance`（預設 3 mm），非預設值才寫進檔案；`route_create`／`route_edit` 新增 `avoid`、`clearance`（含完整中文 schema），`route_create/edit` 回傳 `warnings`，`routing_info` 也列出。
+- 即時跟隨：`assembly/routing_preview.py` 的 `preview_routes(assembly, poses, vias, solved, obstacles)` 只重算被動到的佈線（中心線折線，無圓角檢查，避障沿用上一次解的障礙盒位置；約 20 ms／次含搜尋）。GUI：`RoutingDisplay.request_preview`（節流 30 Hz，來不及的最後一次由單發 QTimer 補畫）以 8 邊細管取代完整管體，連接點標記與引出線用使用者矩陣跟著零組件動；`window._poses_drawn` 掛在 `AssemblyDisplay.pose_listeners`（所以拖曳、動作研究都會跟隨），經過點拖曳在 `_via_drag_move`。放開時照舊走 `component_move`／`route_move_via`（一個復原步驟）完整重算並重畫。
+- 爆炸視圖：佈線跟著**未爆炸**的解，所以爆炸中整個佈線繪圖（管、標記）隱藏（`RoutingDisplay.set_hidden`），收合後恢復；沒有做「佈線隨爆炸位移」。
+- 表單：`route_panel.py` 新增「避開零組件」核取方塊、「間隙」、「從清單選點」下拉（`零組件名稱 – 連接點名稱（連接點／佈線點）`）＋「加入」（`add_selected_point`）。
+- 測試：`tests/assembly/test_routing_avoid.py`（16）、`tests/gui/test_wave_p_ui.py`（9，真實 Qt 平台）；探測腳本 `build/probe_wave_p.py`（截圖 `build/waveP_*.png`）。
+- 已知缺口：障礙物只用零組件整體包圍盒（L 形或中空零件會被當成實心方塊，旋轉非 90° 倍數的零件包圍盒偏大）；只對正交模式避障（折線／曲線不會）；避障只保證路徑段，電線穿過線夾與線夾所在零組件之間不另外檢查；拖曳預覽用的障礙盒是拖曳開始前的位置（被拖的零組件對「其他」佈線不會即時變成新障礙）；預覽沒有圓角與彎折半徑檢查，錯誤要放開才看到；佈線搜尋沒有考慮「線束沿著零件表面走」的偏好；預覽用 30 Hz 節流，零組件很多時障礙搜尋可能略超過 33 ms。
+
 ### Wave L 實作備忘（電氣佈線、組合件 AI 面板、圓弧條件）
 - 資料：佈線存在 `Document.assembly_data` 的 `routes`／`wires`／`extra_pct`（只在非空時寫出，舊檔相容）；型別化檢視 `assembly/routing_model.py`（`Route`、`RouteNode`、`WireAssignment`、`WireEnd`、`Routing`）。零件節點存「零組件 id＋零件裡連接點／佈線點的特徵 id」，所以隨零組件位姿移動；經過點存世界座標。求解結果放 `Document.runtime["routing"]`（`routing_solve.solve_routing`，掛在結合求解之後的 rebuild hook）。
 - 零件特徵：`core/routing_features.py`（`cpoint`、`rpoint`，`produces_geometry=False`，結果放 `Part.resolved`）；`assembly/library.py` 的 `PartLibrary.routing_points(path)` 讀出（`PartPoint`）。
@@ -168,7 +178,7 @@
 - GUI：`gui/assembly/routing_display.py`（管狀路徑、藍／綠／黃標記、螢幕空間點選）、`route_panel.py`（佈線表單）、`wire_dialogs.py`（電線指派、電線庫）、`tree.py`（電氣佈線資料夾）、`picker.py`（新增 `handle_begin/move/end` 掛鉤，經過點拖曳走這條路）、`window.py`（佈線分頁、選單、點選／拖曳接線）。零件視窗：`property_panel.py`（`cpoint`／`rpoint` 選取框與腳位欄）、`main_window.py`（插入 → 電氣佈線）。
 - 草圖圓弧條件：限制類型 `edge_distance`（`Constraint.conditions`，每個圖元 `center/min/max/""`）；求解器用隱藏的 `PT_ON_CIRCLE`＋共線／垂徑建構點，點到線的有號距離由初始所在側決定正負；值 0 改成相切／點在圓上（相碰的最近點會讓系統奇異）。GUI：`DimensionTool.arc_choice/edge_clicks`（面板按鈕與 Shift 點擊）。
 - 測試：`tests/assembly/test_routing.py`（28）、`tests/gui/test_assembly_routing_ui.py`、`tests/gui/test_routing_part_ui.py`、`tests/gui/test_assembly_chat.py`、`tests/gui/test_sketch_arc_conditions.py`；探測腳本 `build/probe_wave_l.py`（截圖 `build/waveL_*.png`）。
-- 已知缺口：攤平佈線除了 DXF，也可在工程圖放成圖頁（Wave J，靜態表格欄位）；零組件拖曳時路徑不即時跟隨（放開後重算）；經過點拖曳只更新標記，路徑放開才重算；佈線表單沒有「從清單選連接點」的下拉（只能在 3D 點選標記）；電纜以單一束徑走同一路徑，不模擬芯線扭絞；沒有線夾自動吸附或剝線／端子標示；自動佈線只做正交（與「正交」模式相同），不會自己找路避開零件；樣條模式沒有逐段彎折半徑下限的自動放寬；部分未用真實 CAD 零件驗證（只用內建零件）。
+- 已知缺口：攤平佈線除了 DXF，也可在工程圖放成圖頁（Wave J，靜態表格欄位）；（零組件拖曳、經過點拖曳的即時跟隨與「從清單選連接點」已在 Wave P 完成）；電纜以單一束徑走同一路徑，不模擬芯線扭絞；沒有線夾自動吸附或剝線／端子標示；（自動佈線避開零件已在 Wave P 完成，限制見 Wave P 備忘）；樣條模式沒有逐段彎折半徑下限的自動放寬；部分未用真實 CAD 零件驗證（只用內建零件）。
 
 ### Wave I 實作備忘（組合件）
 - 資料：組合件存在 `Document.assembly_data`（純 dict），所以既有的快照式復原／存檔不用改；型別化檢視在 `assembly/model.py`（`Assembly`、`Component`、`Mate`、`Motor`、`MateRef`）。`Document.runtime`（不存檔）放求解狀態與警告；`Document.rebuild_hooks`（類別層級）在 `rebuild_all` 尾端呼叫，`assembly/problem.py` 註冊求解器。`core/commands.default_registry()` 用字串延遲載入 `shincad.assembly.commands`，所以 `core` 沒有靜態 import `assembly`。

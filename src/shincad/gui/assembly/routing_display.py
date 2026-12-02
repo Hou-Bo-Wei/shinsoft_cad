@@ -7,16 +7,22 @@ components when they move. Markers can be picked in screen space (no vtk picking
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 
 import numpy as np
+from PySide6.QtCore import QTimer
 from shincad.gui import vtk_api as vtk
 
+from shincad.assembly import poses as P
 from shincad.assembly.library import library
 from shincad.assembly.model import Assembly
+from shincad.assembly.routing_avoid import component_obstacles
 from shincad.assembly.routing_path import path_samples
+from shincad.assembly.routing_preview import preview_routes
 from shincad.assembly.routing_solve import RoutingResult, world_point
 from shincad.assembly.routing_wires import COLOR_NAMES
+from shincad.gui.assembly.display import to_vtk_matrix
 from shincad.gui.pick_scene import View
 from shincad.gui.viewport import ViewportWidget
 
@@ -30,6 +36,9 @@ DEFAULT_ROUTE_COLOR = (0.93, 0.55, 0.12)
 SELECTED_COLOR = (0.30, 0.85, 0.95)
 MARKER_PICK_PX = 10.0
 ROUTE_PICK_PX = 8.0
+#: Live preview while dragging: at most this many redraws per second.
+PREVIEW_RATE_HZ = 30.0
+PREVIEW_SIDES = 8
 
 
 @dataclass(frozen=True)
@@ -59,11 +68,13 @@ def _polyline(points: np.ndarray) -> vtk.vtkPolyData:
     return poly
 
 
-def _tube_actor(points: np.ndarray, diameter: float, color: tuple[float, float, float]) -> vtk.vtkActor:
+def _tube_actor(
+    points: np.ndarray, diameter: float, color: tuple[float, float, float], sides: int = 16
+) -> vtk.vtkActor:
     tube = vtk.vtkTubeFilter()
     tube.SetInputData(_polyline(points))
     tube.SetRadius(diameter / 2.0)
-    tube.SetNumberOfSides(16)
+    tube.SetNumberOfSides(sides)
     tube.CappingOn()
     mapper = vtk.vtkPolyDataMapper()
     mapper.SetInputConnection(tube.GetOutputPort())
@@ -118,21 +129,70 @@ class RoutingDisplay:
         self.route_diameters: dict[str, float] = {}
         self.highlight: str | None = None
         self.show_markers = True
+        # live preview (drag): what was last solved, the actors that move with a component, the cheap tubes
+        self._assembly: Assembly | None = None
+        self._result: RoutingResult | None = None
+        self._route_actors: dict[str, vtk.vtkActor] = {}
+        self._route_colors: dict[str, tuple[float, float, float]] = {}
+        self._component_actors: dict[str, list[vtk.vtkActor]] = {}
+        self._solved_poses: dict[str, np.ndarray] = {}
+        self._preview_actors: dict[str, vtk.vtkActor] = {}
+        self._hidden = False
+        self._obstacles: list | None = None
+        self._pending: tuple[dict | None, dict | None] | None = None
+        self._last_preview = 0.0
+        self._timer = QTimer()
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._flush_pending)
+        #: how many live previews were drawn since creation (tests and diagnostics)
+        self.preview_count = 0
 
     # -- content -----------------------------------------------------------------------------
 
     def clear(self) -> None:
+        self._timer.stop()
+        self._pending = None
         for actor in self._actors:
+            self.renderer.RemoveActor(actor)
+        for actor in self._preview_actors.values():
             self.renderer.RemoveActor(actor)
         self._actors.clear()
         self._marker_actors.clear()
+        self._route_actors.clear()
+        self._route_colors.clear()
+        self._component_actors.clear()
+        self._preview_actors.clear()
         self.markers = []
         self.centre_lines = {}
         self.route_diameters = {}
 
+    @property
+    def hidden(self) -> bool:
+        return self._hidden
+
+    def set_hidden(self, hidden: bool) -> None:
+        """Hide / show the whole routing drawing. It is hidden while the assembly is shown exploded: the routes
+        follow the solved (unexploded) positions, so they would hang in the air."""
+        if hidden == self._hidden:
+            return
+        self._hidden = hidden
+        if hidden:
+            self._timer.stop()
+            self._pending = None
+        for actor in self._actors:
+            actor.SetVisibility(0 if hidden else 1)
+        for route_id, actor in self._preview_actors.items():
+            actor.SetVisibility(0 if hidden else 1)
+            if not hidden and route_id in self._route_actors:
+                self._route_actors[route_id].SetVisibility(0)
+        self.viewport.render()
+
     def sync(self, assembly: Assembly, result: RoutingResult) -> None:
         """Redraw from the solved routing."""
         self.clear()
+        self._assembly, self._result = assembly, result
+        self._obstacles = None
+        self._solved_poses = {c.id: P.from_list(c.transform) for c in assembly.components}
         if assembly.routing.is_empty() and not self._has_points(assembly):
             return
         size = self._marker_size(assembly)
@@ -148,7 +208,10 @@ class RoutingDisplay:
                     color = SELECTED_COLOR
                 points = path_samples(rr.path, 1.5)
                 diameter = rr.diameter if rr.diameter > 0 else 2.0
-                self._add(_tube_actor(points, diameter, color))
+                tube = _tube_actor(points, diameter, color)
+                self._add(tube)
+                self._route_actors[route.id] = tube
+                self._route_colors[route.id] = color
                 self.centre_lines[route.id] = points
                 self.route_diameters[route.id] = diameter
             else:
@@ -179,7 +242,12 @@ class RoutingDisplay:
                 )
                 if point.kind == "cpoint" and point.stub > 0:
                     tip = position + direction * point.stub
-                    self._add(_line_actor(np.array([position, tip]), color, 1.5))
+                    stub = _line_actor(np.array([position, tip]), color, 1.5)
+                    self._add(stub)
+                    self._component_actors.setdefault(component.id, []).append(stub)
+        if self._hidden:
+            for actor in self._actors:
+                actor.SetVisibility(0)
         self.viewport.render()
 
     def _has_points(self, assembly: Assembly) -> bool:
@@ -208,6 +276,8 @@ class RoutingDisplay:
         self._add(actor)
         self._marker_actors[marker] = actor
         self.markers.append(marker)
+        if marker.component is not None:
+            self._component_actors.setdefault(marker.component, []).append(actor)
 
     def set_via_position(self, marker: Marker, position: np.ndarray) -> None:
         """Move a via marker while it is being dragged (the route itself is only recomputed when the drag ends)."""
@@ -217,6 +287,75 @@ class RoutingDisplay:
         source_position = np.array(marker.position)
         actor.SetPosition(*(np.asarray(position, dtype=float) - source_position))
         self.viewport.render()
+
+    # -- live preview (dragging) ---------------------------------------------------------------
+
+    def request_preview(
+        self,
+        poses: dict[str, np.ndarray] | None = None,
+        vias: dict[tuple[str, int], np.ndarray] | None = None,
+        *,
+        render: bool = True,
+    ) -> None:
+        """Redraw the routes that the shown ``poses`` / dragged ``vias`` change as cheap centre-line tubes.
+
+        Throttled to ``PREVIEW_RATE_HZ``: a call that comes too soon is remembered and drawn by a single-shot
+        timer, so the last position is never lost. The full solve still happens when the drag ends."""
+        if self._hidden or self._assembly is None:
+            return
+        wait = 1.0 / PREVIEW_RATE_HZ - (time.monotonic() - self._last_preview)
+        if wait <= 0 and not self._timer.isActive():
+            self._draw_preview(poses, vias, render)
+            return
+        self._pending = (poses, vias)
+        if not self._timer.isActive():
+            self._timer.start(max(1, int(wait * 1000)))
+
+    def flush_preview(self) -> None:
+        """Draw a remembered preview now (tests)."""
+        self._flush_pending()
+
+    def _flush_pending(self) -> None:
+        pending, self._pending = self._pending, None
+        self._timer.stop()
+        if pending is not None and not self._hidden and self._assembly is not None:
+            self._draw_preview(pending[0], pending[1], True)
+
+    def _draw_preview(self, poses: dict | None, vias: dict | None, render: bool) -> None:
+        assert self._assembly is not None
+        self._last_preview = time.monotonic()
+        if self._obstacles is None:
+            self._obstacles = component_obstacles(self._assembly)
+        lines = preview_routes(self._assembly, poses, vias, solved=self._result, obstacles=self._obstacles)
+        self.preview_count += 1
+        for route_id in list(self._preview_actors):
+            if route_id not in lines:  # back where it was solved: show the full body again
+                self.renderer.RemoveActor(self._preview_actors.pop(route_id))
+                full = self._route_actors.get(route_id)
+                if full is not None:
+                    full.SetVisibility(1)
+        for route_id, points in lines.items():
+            old = self._preview_actors.pop(route_id, None)
+            if old is not None:
+                self.renderer.RemoveActor(old)
+            diameter = self.route_diameters.get(route_id, 0.0) or 2.0
+            actor = _tube_actor(points, diameter, self._route_colors.get(route_id, DEFAULT_ROUTE_COLOR), PREVIEW_SIDES)
+            self.renderer.AddActor(actor)
+            self._preview_actors[route_id] = actor
+            full = self._route_actors.get(route_id)
+            if full is not None:
+                full.SetVisibility(0)
+        # markers and stubs of a moved component move with it
+        for component_id, actors in self._component_actors.items():
+            pose = (poses or {}).get(component_id)
+            solved = self._solved_poses.get(component_id)
+            if pose is None or solved is None:
+                continue
+            matrix = to_vtk_matrix(pose @ P.inverse(solved))
+            for actor in actors:
+                actor.SetUserMatrix(matrix)
+        if render:
+            self.viewport.render()
 
     # -- picking -----------------------------------------------------------------------------
 

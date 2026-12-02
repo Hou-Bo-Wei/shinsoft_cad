@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import cadquery
 import numpy as np
 
+from shincad.assembly.routing_avoid import ARC_CUT, AvoidSpec
 from shincad.kernel.errors import KernelError
 
 __all__ = [
@@ -27,6 +28,7 @@ __all__ = [
     "orthogonal_corners",
     "path_samples",
     "path_to_wire",
+    "preview_polyline",
     "route_solid",
 ]
 
@@ -79,6 +81,8 @@ class PathResult:
     #: spline only: the points it interpolates and end tangents
     spline_points: list[np.ndarray] = field(default_factory=list)
     spline_tangents: tuple[np.ndarray, np.ndarray] | None = None
+    #: zh-TW notes about the layout that are not errors (e.g. no way around a component was found)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -184,7 +188,9 @@ def _waypoints(anchors: list[Anchor], radius: float, spline: bool = False) -> li
     return ways
 
 
-def _with_corners(ways: list[_Way], mode: str) -> list[_Way]:
+def _with_corners(
+    ways: list[_Way], mode: str, avoid: AvoidSpec | None = None, radius: float = 0.0, min_radius: float = 0.0
+) -> list[_Way]:
     if mode != "orthogonal":
         return ways
     out: list[_Way] = []
@@ -193,9 +199,25 @@ def _with_corners(ways: list[_Way], mode: str) -> list[_Way]:
         if i + 1 >= len(ways) or way.rigid_next:
             continue
         nxt = ways[i + 1]
-        for corner in orthogonal_corners(way.pos, nxt.pos, way.out_dir, nxt.in_dir):
+        corners = orthogonal_corners(way.pos, nxt.pos, way.out_dir, nxt.in_dir)
+        if avoid is not None:
+            label = f"「{way.label}」到「{nxt.label}」之間" if way.label and nxt.label else ""
+            corners = avoid.leg_corners(
+                way.pos, nxt.pos, way.out_dir, nxt.in_dir, corners, radius, min_radius, label or "這段路徑"
+            )
+        for corner in corners:
             out.append(_Way(corner, None))
     return out
+
+
+def preview_polyline(
+    anchors: list[Anchor], mode: str, radius: float, avoid: AvoidSpec | None = None
+) -> np.ndarray:
+    """The centre line of a route as a plain polyline (sharp corners, no fillet checks): cheap enough to redraw live.
+
+    With ``avoid`` the orthogonal legs that hit an obstacle are searched around it (no retry, no warnings)."""
+    ways, _ = _dedupe(_with_corners(_waypoints(anchors, radius, mode == "spline"), mode, avoid, radius, 0.0))
+    return np.array([w.pos for w in ways])
 
 
 # ---------------------------------------------------------------------------
@@ -353,19 +375,59 @@ def _min_curvature_radius(samples: np.ndarray) -> float:
 # entry point
 
 
-def layout_route(anchors: list[Anchor], mode: str, radius: float, min_radius: float = 0.0) -> PathResult:
+def _lay(
+    anchors: list[Anchor], mode: str, radius: float, min_radius: float, avoid: AvoidSpec | None
+) -> PathResult:
+    ways, aliases = _dedupe(_with_corners(_waypoints(anchors, radius, mode == "spline"), mode, avoid, radius, min_radius))
+    result = _spline(ways, min_radius) if mode == "spline" else _fillet(ways, radius, min_radius)
+    for dropped, kept in aliases.items():
+        result.node_s[dropped] = result.node_s[kept]
+    return result
+
+
+def _arc_points(path: PathResult) -> list[np.ndarray]:
+    points: list[np.ndarray] = []
+    for piece in path.pieces:
+        if piece.kind == "arc" and piece.mid is not None:
+            points += [piece.start, piece.mid, piece.end]
+    return points
+
+
+def layout_route(
+    anchors: list[Anchor], mode: str, radius: float, min_radius: float = 0.0, avoid: AvoidSpec | None = None
+) -> PathResult:
     """Lay out the route through ``anchors``.
 
     ``radius``: the fillet radius wanted at corners (at least ``min_radius``, the tightest bend the wires
     inside tolerate). A corner with less room gets a smaller fillet, but never below ``min_radius``.
+    ``avoid`` (orthogonal mode): legs that would run into a component are searched a way around it; when
+    there is none the straight orthogonal leg is kept and a warning is added to ``PathResult.warnings``.
     """
     if len(anchors) < 2:
         raise PathError("佈線至少需要兩個節點")
     radius = max(radius, min_radius, 0.0)
-    ways, aliases = _dedupe(_with_corners(_waypoints(anchors, radius, mode == "spline"), mode))
-    result = _spline(ways, min_radius) if mode == "spline" else _fillet(ways, radius, min_radius)
-    for dropped, kept in aliases.items():
-        result.node_s[dropped] = result.node_s[kept]
+    if avoid is None or mode != "orthogonal" or not avoid.obstacles:
+        return _lay(anchors, mode, radius, min_radius, None)
+    result: PathResult | None = None
+    # a fillet cuts the corner toward the inside: if it then comes too close, search again with more room
+    for extra in (0.0, ARC_CUT * radius):
+        avoid.reset(extra)
+        try:
+            result = _lay(anchors, mode, radius, min_radius, avoid)
+        except PathError as exc:
+            if not avoid.used:
+                raise
+            plain = _lay(anchors, mode, radius, min_radius, None)
+            plain.warnings.append(f"避開零組件後的路徑放不下圓角（{exc}），已改用直接的正交路徑")
+            return plain
+        if not avoid.used or avoid.arcs_clear(_arc_points(result)) is None:
+            break
+    assert result is not None
+    result.warnings.extend(avoid.warnings)
+    if avoid.used:
+        close = avoid.arcs_clear(_arc_points(result))
+        if close is not None:
+            result.warnings.append(f"圓角處離「{close}」很近（小於線束半徑），請拉開距離或調小彎折半徑")
     return result
 
 

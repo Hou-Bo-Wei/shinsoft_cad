@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = [
+    "DEFAULT_CLEARANCE",
     "NODE_KINDS",
     "ROUTE_MODES",
     "ROUTE_MODE_LABELS",
@@ -28,6 +29,8 @@ __all__ = [
 NODE_KINDS = ("cpoint", "rpoint", "via")
 ROUTE_MODES = ("orthogonal", "polyline", "spline")
 ROUTE_MODE_LABELS = {"orthogonal": "正交", "polyline": "折線（手動）", "spline": "曲線"}
+#: Default gap (mm) between the bundle surface and the components an orthogonal route keeps away from.
+DEFAULT_CLEARANCE = 3.0
 
 
 def _vec3(value: Any, what: str) -> list[float]:
@@ -96,9 +99,13 @@ class Route:
     #: Bundle diameter override (mm); 0 = computed from the wires.
     diameter: float = 0.0
     suppressed: bool = False
+    #: 避開零組件: an orthogonal route searches a path around the components (not the ones it starts, ends or
+    #: passes through), keeping ``clearance`` mm between the bundle surface and them.
+    avoid: bool = True
+    clearance: float = DEFAULT_CLEARANCE
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "nodes": [n.to_dict() for n in self.nodes],
@@ -107,6 +114,11 @@ class Route:
             "diameter": self.diameter,
             "suppressed": self.suppressed,
         }
+        if not self.avoid:
+            data["avoid"] = False
+        if self.clearance != DEFAULT_CLEARANCE:
+            data["clearance"] = self.clearance
+        return data
 
     @classmethod
     def from_dict(cls, d: Any) -> "Route":
@@ -129,6 +141,8 @@ class Route:
             bend_radius=float(d.get("bend_radius", 10.0)),
             diameter=float(d.get("diameter", 0.0)),
             suppressed=bool(d.get("suppressed", False)),
+            avoid=bool(d.get("avoid", True)),
+            clearance=max(0.0, float(d.get("clearance", DEFAULT_CLEARANCE))),
         )
 
 

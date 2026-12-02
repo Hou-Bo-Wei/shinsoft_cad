@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from shincad.assembly.library import library
 from shincad.assembly.model import Assembly
-from shincad.assembly.routing_model import ROUTE_MODE_LABELS, ROUTE_MODES, RouteNode
+from shincad.assembly.routing_model import DEFAULT_CLEARANCE, ROUTE_MODE_LABELS, ROUTE_MODES, RouteNode
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.routing_display import Marker
 from shincad.gui.icons import icon
@@ -94,7 +95,30 @@ class RoutePanel(QWidget):
         self.diameter_spin.setSpecialValueText("自動")
         self.diameter_spin.setToolTip("線束直徑；自動＝依指派的電線計算")
         form.addRow("線束直徑", self.diameter_spin)
+        self.avoid_check = QCheckBox("避開零組件")
+        self.avoid_check.setChecked(True)
+        self.avoid_check.setToolTip("正交佈線自動繞開其他零組件（不含起點、終點與經過的接頭、線夾）；繞不過去時改用直接的正交路徑並提示")
+        form.addRow("自動佈線", self.avoid_check)
+        self.clearance_spin = QDoubleSpinBox()
+        self.clearance_spin.setRange(0.0, 200.0)
+        self.clearance_spin.setDecimals(1)
+        self.clearance_spin.setSuffix(" mm")
+        self.clearance_spin.setValue(DEFAULT_CLEARANCE)
+        self.clearance_spin.setToolTip("線束表面與零組件之間保持的間隙")
+        form.addRow("間隙", self.clearance_spin)
         layout.addLayout(form)
+
+        pick_row = QHBoxLayout()
+        self.point_combo = QComboBox()
+        self.point_combo.setToolTip("從清單選連接點／佈線點（也可以直接在圖形區點選標記）")
+        self.point_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.point_combo.setMinimumContentsLength(14)
+        pick_row.addWidget(self.point_combo, 1)
+        self.add_point_button = QPushButton("加入")
+        self.add_point_button.setToolTip("把清單選到的點加入下面的節點清單")
+        pick_row.addWidget(self.add_point_button)
+        layout.addWidget(QLabel("從清單選點（零組件名稱 – 連接點名稱）"))
+        layout.addLayout(pick_row)
 
         layout.addWidget(QLabel("節點（依序）"))
         self.node_list = QListWidget()
@@ -114,6 +138,9 @@ class RoutePanel(QWidget):
 
         self.ok_button.clicked.connect(self.accept)
         self.cancel_button.clicked.connect(self.cancel)
+        self.mode_combo.currentIndexChanged.connect(self._mode_changed)
+        self.avoid_check.toggled.connect(lambda _checked: self._mode_changed())
+        self.add_point_button.clicked.connect(self.add_selected_point)
         self.remove_button.clicked.connect(self.remove_selected)
         self.up_button.clicked.connect(lambda: self.move_selected(-1))
         self.down_button.clicked.connect(lambda: self.move_selected(1))
@@ -130,7 +157,10 @@ class RoutePanel(QWidget):
         self.mode_combo.setCurrentIndex(max(0, ROUTE_MODES.index(mode)))
         self.bend_spin.setValue(DEFAULT_BEND_RADIUS)
         self.diameter_spin.setValue(0.0)
+        self.avoid_check.setChecked(True)
+        self.clearance_spin.setValue(DEFAULT_CLEARANCE)
         self.error_label.setText("")
+        self._fill_point_combo()
         self._refresh_list()
 
     def begin_edit(self, route_id: str) -> bool:
@@ -147,7 +177,40 @@ class RoutePanel(QWidget):
         self.mode_combo.setCurrentIndex(max(0, ROUTE_MODES.index(route.mode)))
         self.bend_spin.setValue(route.bend_radius)
         self.diameter_spin.setValue(route.diameter)
+        self.avoid_check.setChecked(route.avoid)
+        self.clearance_spin.setValue(route.clearance)
         self.error_label.setText("")
+        self._fill_point_combo()
+        self._refresh_list()
+        return True
+
+    def _mode_changed(self) -> None:
+        orthogonal = self.mode_combo.currentData() == "orthogonal"
+        self.avoid_check.setEnabled(orthogonal)
+        self.clearance_spin.setEnabled(orthogonal and self.avoid_check.isChecked())
+
+    def _fill_point_combo(self) -> None:
+        """All connector CPoints and clip RPoints of the assembly, as 「零組件名稱 – 連接點名稱」."""
+        self.point_combo.clear()
+        for component in self.controller.assembly.components:
+            if component.suppressed:
+                continue
+            for point in library.routing_points(component.part_path):
+                kind = "連接點" if point.kind == "cpoint" else "佈線點"
+                self.point_combo.addItem(
+                    f"{component.name} – {point.name}（{kind}）", (point.kind, component.id, point.id)
+                )
+        self._mode_changed()
+
+    def add_selected_point(self) -> bool:
+        """加入: append the point chosen in the list (same as clicking its marker in 3D)."""
+        data = self.point_combo.currentData()
+        if data is None or self.mode == "idle":
+            return False
+        kind, component, feature = data
+        if self._nodes and self._nodes[-1].get("component") == component and self._nodes[-1].get("point") == feature:
+            return False
+        self._nodes.append({"kind": kind, "component": component, "point": feature})
         self._refresh_list()
         return True
 
@@ -224,6 +287,8 @@ class RoutePanel(QWidget):
             "mode": self.mode_combo.currentData(),
             "bend_radius": self.bend_spin.value(),
             "diameter": self.diameter_spin.value(),
+            "avoid": self.avoid_check.isChecked(),
+            "clearance": self.clearance_spin.value(),
         }
         name = self.name_edit.text().strip()
         if self.mode == "edit":

@@ -24,6 +24,7 @@ import numpy as np
 
 from shincad.assembly import poses as P
 from shincad.assembly.library import PartPoint, library
+from shincad.assembly.routing_avoid import AvoidSpec, Obstacle, component_obstacles
 from shincad.assembly.model import Assembly, Component
 from shincad.assembly.routing_model import Route, WireAssignment, WireEnd
 from shincad.assembly.routing_path import Anchor, PathError, PathResult, layout_route
@@ -48,6 +49,7 @@ PACKING_FACTOR = 0.75  # share of the bundle's cross-section that the wires fill
 DEFAULT_ROUTE_DIAMETER = 2.0  # mm, a route with no wires yet
 
 PointsOf = Callable[[Component], tuple[PartPoint, ...]]
+ObstaclesOf = Callable[[Assembly], list[Obstacle]]
 Key = tuple
 
 
@@ -122,6 +124,8 @@ class RouteResult:
     piece_diameters: list[float] = field(default_factory=list)
     #: wire ids per piece
     piece_wires: list[list[str]] = field(default_factory=list)
+    #: zh-TW notes that are not errors (e.g. no way around a component was found)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -233,7 +237,10 @@ def _cluster_vias(routes: list[Route]) -> dict[tuple[str, int], int]:
     return out
 
 
-def solve_routing(assembly: Assembly, points_of: PointsOf = _default_points) -> RoutingResult:
+def solve_routing(
+    assembly: Assembly, points_of: PointsOf = _default_points, obstacles_of: ObstaclesOf | None = None
+) -> RoutingResult:
+    """Solve every route and wire. ``obstacles_of(assembly)`` lists the boxes orthogonal routes keep away from."""
     routing = assembly.routing
     result = RoutingResult()
     if routing.is_empty():
@@ -288,6 +295,13 @@ def solve_routing(assembly: Assembly, points_of: PointsOf = _default_points) -> 
 
     # 4. bend radius and bundle diameters
     _collect_pieces(result)
+    obstacle_cache: list[list[Obstacle]] = []
+
+    def obstacles() -> list[Obstacle]:
+        if not obstacle_cache:
+            obstacle_cache.append((obstacles_of or component_obstacles)(assembly))
+        return obstacle_cache[0]
+
     for route in active_routes:
         rr = result.routes[route.id]
         if rr.error:
@@ -296,14 +310,25 @@ def solve_routing(assembly: Assembly, points_of: PointsOf = _default_points) -> 
         rr.required_bend = max((result.wires[w].wire.bend_radius for w in users), default=0.0)
         rr.radius = max(route.bend_radius, rr.required_bend)
         anchors = [rn.anchor for rn in rr.nodes]
+        avoid = None
+        if route.avoid and route.mode == "orthogonal":
+            owners = {n.component for n in route.nodes if n.component}
+            others = [o for o in obstacles() if o.component not in owners]
+            if others:
+                avoid = AvoidSpec(others, _estimated_diameter(result, rr) / 2.0, route.clearance)
         try:
-            rr.path = layout_route([a for a in anchors if a is not None], route.mode, rr.radius, rr.required_bend)
+            rr.path = layout_route(
+                [a for a in anchors if a is not None], route.mode, rr.radius, rr.required_bend, avoid
+            )
+            rr.warnings = list(rr.path.warnings)
         except PathError as exc:
             rr.error = str(exc)
     for route in active_routes:
         rr = result.routes[route.id]
         if rr.error:
             result.messages.append(f"佈線「{route.name}」：{rr.error}")
+        for text in rr.warnings:
+            result.messages.append(f"佈線「{route.name}」：{text}")
 
     # 5. lengths and checks
     for wire in routing.wires:
@@ -431,6 +456,14 @@ def _wire_diameters(result: RoutingResult, wire_ids: list[str]) -> list[float]:
             seen_cables.add(wire.cable)
         diameters.append(wire.diameter)
     return diameters
+
+
+def _estimated_diameter(result: RoutingResult, rr: RouteResult) -> float:
+    """Bundle diameter of a route before it is laid out (the same rule ``_diameters`` applies afterwards)."""
+    if rr.route.diameter > 0:
+        return rr.route.diameter
+    biggest = max((bundle_diameter(_wire_diameters(result, ids)) for ids in rr.piece_wires), default=0.0)
+    return biggest or DEFAULT_ROUTE_DIAMETER
 
 
 def _diameters(result: RoutingResult, wires: list[WireAssignment]) -> None:

@@ -17,6 +17,7 @@ import numpy as np
 from shincad.assembly.library import PartPoint, library
 from shincad.assembly.model import Assembly, Component, get_assembly, set_assembly
 from shincad.assembly.routing_model import (
+    DEFAULT_CLEARANCE,
     ROUTE_MODES,
     Route,
     RouteNode,
@@ -216,6 +217,7 @@ def _cmd_route_create(document: "Document", params: dict) -> dict:
     route = Route(
         id=document.new_id("route"), name=name, nodes=nodes, mode=params["mode"],
         bend_radius=float(params["bend_radius"]), diameter=float(params["diameter"]),
+        avoid=bool(params.get("avoid", True)), clearance=float(params.get("clearance", DEFAULT_CLEARANCE)),
     )
     assembly.routing.routes.append(route)
     result = _solve(assembly)
@@ -229,6 +231,7 @@ def _cmd_route_create(document: "Document", params: dict) -> dict:
         "length": round(rr.path.length, 2),
         "diameter": round(rr.diameter, 3),
         "min_bend_radius": None if math.isinf(rr.path.min_radius) else round(rr.path.min_radius, 2),
+        "warnings": list(rr.warnings),
     }
 
 
@@ -244,9 +247,11 @@ def _cmd_route_edit(document: "Document", params: dict) -> dict:
         route.name = name
     if "nodes" in params:
         route.nodes = [_node_from_spec(assembly, spec) for spec in params["nodes"]]
-    for key in ("mode", "bend_radius", "diameter"):
+    for key in ("mode", "bend_radius", "diameter", "clearance"):
         if key in params:
             setattr(route, key, params[key] if key == "mode" else float(params[key]))
+    if "avoid" in params:
+        route.avoid = bool(params["avoid"])
     return _finish_route_change(document, assembly, route)
 
 
@@ -262,6 +267,7 @@ def _finish_route_change(document: "Document", assembly: Assembly, route: Route)
         "route_id": route.id,
         "length": None if rr.path is None else round(rr.path.length, 2),
         "diameter": round(rr.diameter, 3),
+        "warnings": list(rr.warnings),
     }
 
 
@@ -593,11 +599,14 @@ def _cmd_routing_info(document: "Document", params: dict) -> dict:
             "id": route.id,
             "name": route.name,
             "mode": route.mode,
+            "avoid": route.avoid,
+            "clearance": route.clearance,
             "suppressed": route.suppressed,
             "nodes": [_node_text(assembly, n) for n in route.nodes],
             "length": None if rr.path is None else round(rr.path.length, 2),
             "diameter": round(rr.diameter, 3) if rr.path is not None else None,
             "error": rr.error,
+            "warnings": list(rr.warnings),
         })
     wires = []
     for row in wire_rows(assembly, result):
@@ -696,6 +705,8 @@ def _specs() -> list[CommandSpec]:
             "依序經過線夾的佈線點 (rpoint) 與自由經過點 (via)，到另一個連接點結束。路徑從連接點沿其方向先直行（stub），"
             "mode：orthogonal 正交（自動以水平／垂直線段連接，轉角自動圓角）、polyline 折線（只經過你給的點）、"
             "spline 曲線。bend_radius：轉角圓角半徑 (mm)，至少會取佈線內電線的最小彎折半徑。"
+            "正交佈線預設會避開零組件（avoid=true；不含它起點、終點與經過的接頭、線夾），線束表面與零組件保持 clearance (mm，預設 3) 的間隙，"
+            "以最短、最少彎折的水平／垂直路徑繞過；繞不過去時改用直接的正交路徑並在 warnings 說明擋住的零組件。"
             "彎折空間不足、線夾穿不過等情況會失敗並說明原因。回傳 data.route_id、路徑長度與直徑。",
             "建立佈線",
             _schema(
@@ -705,12 +716,15 @@ def _specs() -> list[CommandSpec]:
                 bend_radius={"type": "number", "minimum": 0, "default": 10, "description": "轉角圓角半徑 (mm)"},
                 diameter={"type": "number", "minimum": 0, "default": 0, "description": "線束直徑 (mm)；0＝依電線自動計算"},
                 name={"type": "string", "description": "佈線名稱（可省略，預設「佈線1」…）"},
+                avoid={"type": "boolean", "default": True, "description": "避開零組件（只對正交佈線有效）"},
+                clearance={"type": "number", "minimum": 0, "default": 3, "description": "線束表面與零組件的間隙 (mm)"},
             ),
             _cmd_route_create,
         ),
         spec(
             "route_edit",
-            "修改佈線：名稱、方式 (mode)、轉角圓角半徑 (bend_radius)、線束直徑 (diameter)，或用 nodes 整個換掉節點清單。參數 route_id。",
+            "修改佈線：名稱、方式 (mode)、轉角圓角半徑 (bend_radius)、線束直徑 (diameter)、是否避開零組件 (avoid)與間隙 (clearance, mm)，"
+            "或用 nodes 整個換掉節點清單。參數 route_id。",
             "編輯佈線",
             _schema(
                 "route_id",
@@ -719,6 +733,8 @@ def _specs() -> list[CommandSpec]:
                 mode={"type": "string", "enum": list(ROUTE_MODES)},
                 bend_radius={"type": "number", "minimum": 0},
                 diameter={"type": "number", "minimum": 0},
+                avoid={"type": "boolean", "description": "避開零組件（只對正交佈線有效）"},
+                clearance={"type": "number", "minimum": 0, "description": "線束表面與零組件的間隙 (mm)"},
                 nodes={"type": "array", "items": _NODE_SCHEMA, "minItems": 2},
             ),
             _cmd_route_edit,
