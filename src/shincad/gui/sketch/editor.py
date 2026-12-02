@@ -36,9 +36,9 @@ from shincad.gui.sketch.tools_edit import ConvertContext, ConvertItem
 from shincad.gui.sketch.workspace import SketchWorkspace
 from shincad.kernel import projection
 from shincad.kernel import references as refs
-from shincad.sketch import ops
+from shincad.sketch import external, ops
 from shincad.sketch.errors import SketchError
-from shincad.sketch.features import effective_sketch_data
+from shincad.sketch.features import effective_sketch_data, external_env_for_part
 from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Line, Point, Sketch
 from shincad.sketch.plane import SketchPlane
 
@@ -400,12 +400,14 @@ class SketchEditor(QObject):
         self.feature_id = feature_id
         self._panel_key = None
         self.ws = SketchWorkspace(sketch)
+        self.ws.external_items = self._external_items_provider(feature_id)
         self.ws.show_relations = self.relations_action.isChecked()
         self.ws.grid_visible = self.grid_action.isChecked()
         self.ws.grid_snap = self.grid_snap_action.isChecked()
         plane = sketch.plane
         self.projector = PlaneProjector(scene.renderer, plane)
         self.renderer = SketchRenderer(scene.renderer, plane)
+        self.viewport.finish_view_animation()
         self._saved_camera = self._read_camera()
         self._saved_planes_visible = self.viewport.is_datum_visible("planes")
         self._saved_reference_visible = self.viewport.is_datum_visible("reference")
@@ -477,15 +479,19 @@ class SketchEditor(QObject):
         saved = self._saved_camera
         if saved is None:
             return
-        camera = self.viewport.scene.renderer.GetActiveCamera()
-        camera.SetPosition(*saved["position"])
-        camera.SetFocalPoint(*saved["focal"])
-        camera.SetViewUp(*saved["up"])
-        camera.SetParallelProjection(saved["parallel"])
-        camera.SetParallelScale(saved["scale"])
-        self.viewport.camera_held = saved["manipulated"]
-        self.viewport.scene.refresh_clipping_range()
         self._saved_camera = None
+
+        def apply() -> None:
+            camera = self.viewport.scene.renderer.GetActiveCamera()
+            camera.SetPosition(*saved["position"])
+            camera.SetFocalPoint(*saved["focal"])
+            camera.SetViewUp(*saved["up"])
+            camera.SetParallelProjection(saved["parallel"])
+            camera.SetParallelScale(saved["scale"])
+            self.viewport.camera_held = saved["manipulated"]
+            self.viewport.scene.refresh_clipping_range()
+
+        self.viewport.change_view(apply)  # animated, like SolidWorks leaving the sketch view
 
     def _frame_sketch_in_3d(self, sketch: Sketch) -> None:
         box = sketch.bounding_box()
@@ -507,7 +513,10 @@ class SketchEditor(QObject):
             self.refresh()
 
     def _enter_plane_view(self, sketch: Sketch) -> None:
-        """Camera normal to the plane, parallel projection, fitted to the sketch."""
+        """Camera normal to the plane, parallel projection, fitted to the sketch (animated)."""
+        self.viewport.change_view(lambda: self._set_plane_view(sketch))
+
+    def _set_plane_view(self, sketch: Sketch) -> None:
         plane = sketch.plane
         box = sketch.bounding_box()
         camera = self.viewport.scene.renderer.GetActiveCamera()
@@ -877,6 +886,27 @@ class SketchEditor(QObject):
 
         return ConvertContext(items=items, selected_keys=selected, face_keys=face_edges)
 
+    def _external_items_provider(self, feature_id: str | None):  # type: ignore[no-untyped-def]
+        """What the dimension tool may pick besides the sketch itself: the model as it is before
+        this sketch (edges, vertices, origin, planes, axes) and the earlier sketches; built once."""
+        cache: list[list[external.ExternalItem]] = []
+
+        def items() -> list[external.ExternalItem]:
+            if cache or self.ws is None:
+                return cache[0] if cache else []
+            part = self.controller.part
+            found: list[external.ExternalItem] = []
+            if part is not None:
+                try:
+                    env, listing = external_env_for_part(part, feature_id)
+                    found = external.collect_items(self.ws.sketch.plane, env, listing)
+                except Exception:  # noqa: BLE001  (the model must not stop the sketch from working)
+                    found = []
+            cache.append(found)
+            return found
+
+        return items
+
     def _edges_of_face(self, face_index: int):  # type: ignore[no-untyped-def]
         plane = self.ws.sketch.plane if self.ws is not None else None
         if plane is None:
@@ -1086,6 +1116,7 @@ class SketchEditor(QObject):
         part_id = self.controller.part_id
         if ws is None or part_id is None:
             return False
+        ws.prune_externals()
         data = ws.sketch.to_dict()
         if self.feature_id is None:
             if not ws.sketch.entities:

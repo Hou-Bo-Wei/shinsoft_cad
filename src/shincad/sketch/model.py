@@ -405,6 +405,8 @@ class Sketch:
         self._entities: dict[str, Entity] = {}
         self._constraints: dict[str, Constraint] = {}
         self._counters: dict[str, int] = {}
+        # entity id -> source record of an external reference (see ``add_external``)
+        self._externals: dict[str, dict[str, Any]] = {}
 
     @property
     def plane(self) -> SketchPlane:
@@ -1065,6 +1067,8 @@ class Sketch:
         if remove_orphan_points:
             for pid in orphans:
                 self._entities.pop(pid, None)
+        for eid in removed_entities:
+            self._externals.pop(eid, None)
         return removed_all
 
     def remove_constraint(self, id: str) -> None:
@@ -1072,8 +1076,100 @@ class Sketch:
             raise SketchError(f"找不到約束 id「{id}」")
         del self._constraints[id]
 
+    # -- external references ---------------------------------------------------------------------
+
+    @property
+    def externals(self) -> dict[str, dict[str, Any]]:
+        """External references: entity id -> ``source`` record (a copy)."""
+        return copy.deepcopy(self._externals)
+
+    def external_members(self) -> set[str]:
+        """Ids of the external entities and of the points they are made of (all fixed for the solver)."""
+        members: set[str] = set()
+        for eid in self._externals:
+            entity = self._entities.get(eid)
+            if entity is None:
+                continue
+            members.add(eid)
+            members.update(_entity_point_refs(entity))
+        return members
+
+    def is_external(self, id: str) -> bool:
+        return id in self.external_members()
+
+    def external_source(self, id: str) -> dict[str, Any] | None:
+        source = self._externals.get(id)
+        return copy.deepcopy(source) if source is not None else None
+
+    def find_external(self, source: Mapping[str, Any]) -> str | None:
+        """Id of the external entity made from the same ``source``, if the sketch has one."""
+        for eid, existing in self._externals.items():
+            if existing == source and eid in self._entities:
+                return eid
+        return None
+
+    def add_external(self, geometry: tuple, source: Mapping[str, Any]) -> str:
+        """Add a linked external reference and return the id of its entity.
+
+        ``geometry`` is ``("point", (x, y))``, ``("line", a, b)``, ``("circle", centre, r)`` or
+        ``("arc", centre, start, end)`` in sketch coordinates; the entity is a construction one,
+        fixed for the solver, and ``source`` (a JSON-safe dict, see ``sketch.external``) is how
+        its position is found again at every rebuild. The same source gives the same entity.
+        """
+        if not isinstance(source, Mapping) or not isinstance(source.get("type"), str):
+            raise SketchError(f"外部參考的來源必須是含 type 的物件，收到：{_short_repr(source)}")
+        source = copy.deepcopy(dict(source))
+        existing = self.find_external(source)
+        if existing is not None:
+            return existing
+        kind = geometry[0]
+        snapshot = self._snapshot_counters()
+        added: list[str] = []
+        try:
+            if kind == "point":
+                eid = self.add_point(*geometry[1])
+                added.append(eid)
+            elif kind == "line":
+                eid, p1, p2 = self.add_line_xy(*geometry[1], *geometry[2], construction=True)
+                added += [eid, p1, p2]
+            elif kind == "circle":
+                eid, center = self.add_circle_xy(*geometry[1], geometry[2], construction=True)
+                added += [eid, center]
+            elif kind == "arc":
+                center = self.add_point(*geometry[1])
+                start = self.add_point(*geometry[2])
+                end = self.add_point(*geometry[3])
+                eid = self.add_arc(center, start, end, construction=True)
+                added += [eid, center, start, end]
+            else:
+                raise SketchError(f"未知的外部參考幾何：{_short_repr(kind)}")
+        except SketchError:
+            for new_id in added:
+                self._entities.pop(new_id, None)
+            self._restore_counters(snapshot)
+            raise
+        self._externals[eid] = source
+        return eid
+
+    def remove_unused_externals(self, keep: Any = ()) -> list[str]:
+        """Remove external references nothing depends on (no constraint touches them); returns removed ids."""
+        used: set[str] = set(keep)
+        for constraint in self._constraints.values():
+            used.update(constraint.refs)
+        removed: list[str] = []
+        for eid in list(self._externals):
+            entity = self._entities.get(eid)
+            if entity is None:
+                del self._externals[eid]
+                continue
+            members = {eid, *_entity_point_refs(entity)}
+            if not (members & used):
+                removed.extend(self.remove_entity(eid))
+        return removed
+
     def bounding_box(self) -> tuple[float, float, float, float] | None:
-        if not self._entities:
+        external = self.external_members()
+        if not any(eid not in external for eid in self._entities):
             return None
         xmin = ymin = math.inf
         xmax = ymax = -math.inf
@@ -1086,6 +1182,8 @@ class Sketch:
             ymax = max(ymax, py)
 
         for entity in self._entities.values():
+            if entity.id in external:  # references follow the model; they do not make the sketch bigger
+                continue
             if isinstance(entity, Point):
                 include(entity.x, entity.y)
             elif isinstance(entity, Line):
@@ -1135,7 +1233,7 @@ class Sketch:
             if c.reference:
                 record_c["reference"] = True
             constraints.append(record_c)
-        return {
+        data: dict[str, Any] = {
             "version": 1,
             "name": self._name,
             "plane": self._plane.to_dict(),
@@ -1143,6 +1241,11 @@ class Sketch:
             "constraints": constraints,
             "counters": dict(self._counters),
         }
+        if self._externals:  # written only when used, so sketches without references stay as before
+            data["externals"] = [
+                {"id": eid, "source": copy.deepcopy(source)} for eid, source in self._externals.items()
+            ]
+        return data
 
     @classmethod
     def from_dict(cls, d: Any) -> "Sketch":
@@ -1152,7 +1255,7 @@ class Sketch:
         missing = expected - set(d)
         if missing:
             raise SketchError(f"草圖資料缺少鍵：{sorted(map(str, missing))}")
-        unknown = set(d) - expected
+        unknown = set(d) - expected - {"externals"}
         if unknown:
             raise SketchError(f"草圖資料有未知鍵：{sorted(map(str, unknown))}")
         version = d["version"]
@@ -1221,6 +1324,20 @@ class Sketch:
             except SketchError as exc:
                 raise SketchError(f"constraints[{index}] 無效：{exc}") from exc
             sketch._constraints[constraint.id] = constraint
+        raw_externals = d.get("externals", [])
+        if not isinstance(raw_externals, list):
+            raise SketchError(f"externals 必須是 list，收到：{_short_repr(raw_externals)}")
+        for index, record in enumerate(raw_externals):
+            if (
+                not isinstance(record, dict)
+                or set(record) != {"id", "source"}
+                or not isinstance(record["source"], dict)
+                or not isinstance(record["source"].get("type"), str)
+            ):
+                raise SketchError(f"externals[{index}] 必須是 {{id, source: {{type, ...}}}}，收到：{_short_repr(record)}")
+            if record["id"] not in sketch._entities:
+                raise SketchError(f"externals[{index}] 的圖元「{record['id']}」不存在")
+            sketch._externals[record["id"]] = copy.deepcopy(record["source"])
         counters = d["counters"]
         if not isinstance(counters, dict):
             raise SketchError(f"counters 必須是物件，收到：{_short_repr(counters)}")

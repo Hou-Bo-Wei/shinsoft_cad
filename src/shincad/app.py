@@ -191,6 +191,14 @@ def _preload_llm_sdk() -> None:
     threading.Thread(target=run, name="shincad-llm-preload", daemon=True).start()
 
 
+def preload_llm_later(timer_class) -> None:  # type: ignore[no-untyped-def]
+    """Importing the SDK takes seconds, so the first request should not have to do it.
+
+    Waiting until the window has painted keeps the import out of the way of start-up.
+    """
+    timer_class.singleShot(_SDK_PRELOAD_DELAY_MS, _preload_llm_sdk)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="shincad")
     parser.add_argument("--screenshot", metavar="PATH", help="render demo box to PNG and exit")
@@ -207,18 +215,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SCREENSHOT OK {args.screenshot}")
         return 0
 
-    from PySide6.QtCore import QSettings, QTimer
-    from PySide6.QtWidgets import QApplication
+    from shincad.launcher import main_gui
 
-    from shincad.gui.main_window import MainWindow
-    from shincad.gui.qt_translation import install_qt_translations
-
-    # Reusing an existing instance lets a caller set up the application first.
-    app = QApplication.instance() or QApplication(argv or [])
-    install_qt_translations(app)
-    window = MainWindow(QSettings("ShinSoft", "ShinCAD"))
-    window.show()
-    # Importing the SDK takes seconds, so the first request should not have to do it.
-    # Waiting until the window has painted keeps the import out of the way of start-up.
-    QTimer.singleShot(_SDK_PRELOAD_DELAY_MS, _preload_llm_sdk)
-    return app.exec()
+    return main_gui(argv)

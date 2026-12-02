@@ -31,6 +31,10 @@ from shincad.kernel.inspect import shape_summary
 
 __all__ = ["Document", "FeatureStatus", "Part", "RebuildResult"]
 
+#: Optional ``(feature index, feature count, feature name)`` callback the GUI sets while a command
+#: runs, so a long rebuild can show progress. Called before each feature that is built.
+rebuild_progress: Callable[[int, int, str], None] | None = None
+
 _logger = logging.getLogger("shincad.core")
 
 _ID_PREFIX_RE = re.compile(r"[A-Za-z_]+")
@@ -189,6 +193,11 @@ class Part:
             if feature.suppressed:
                 statuses[feature.id] = FeatureStatus(state="suppressed")
                 continue
+            if rebuild_progress is not None:
+                try:
+                    rebuild_progress(index, len(self.features), feature.name)
+                except Exception:  # noqa: BLE001 - a progress display must never break a rebuild
+                    _logger.exception("rebuild progress callback raised")
             try:
                 feature_type: FeatureType = get_feature_type(feature.type)
             except KeyError:

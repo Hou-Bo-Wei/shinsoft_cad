@@ -291,7 +291,7 @@ def test_task_pane_slides_out_and_back(window, qapp):
 def test_view_menu_and_hud_share_the_actions(window):
     view = next(a.menu() for a in window.menuBar().actions() if a.text() == "檢視")
     texts = [a.text().split("（")[0] for a in view.actions() if a.text()]
-    assert texts == ["放大至適當大小", "局部放大", "上一個視角", "視角方位", "顯示樣式", "隱藏/顯示項目", "任務窗格"]
+    assert texts == ["放大至適當大小", "局部放大", "上一個視角", "視角方位", "顯示樣式", "隱藏/顯示項目", "檢視動畫", "任務窗格"]
     va = window.view_actions
     assert window.hud.buttons[0].defaultAction() is va.fit_action
     assert window.hud.buttons[3].menu() is va.orientation_menu

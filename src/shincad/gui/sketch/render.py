@@ -18,7 +18,7 @@ from vtkmodules.util import numpy_support
 
 from shincad.gui import icons
 from shincad.gui.sketch import dimensioning
-from shincad.gui.sketch.geometry2d import Vec2, entity_polyline
+from shincad.gui.sketch.geometry2d import Vec2, arc_polyline, circle_polyline, entity_polyline
 from shincad.gui.sketch.tools import Hint, Tool
 from shincad.gui.sketch.workspace import SketchWorkspace
 from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
@@ -33,6 +33,8 @@ HOVER: Color = (1.0, 0.75, 0.30)
 RED: Color = (0.9, 0.05, 0.05)
 GREY: Color = (0.35, 0.35, 0.40)
 GREEN: Color = (0.0, 0.6, 0.15)
+#: Linked external references (model geometry): dashed dark purple.
+PURPLE: Color = (0.42, 0.10, 0.55)
 GRID: Color = (0.80, 0.82, 0.87)
 #: Most grid lines drawn at once (a very large view just shows a coarser grid).
 MAX_GRID_LINES = 240
@@ -294,6 +296,16 @@ def _diamond(center: Vec2, half: float) -> list[Vec2]:
     return [(x - half, y), (x, y - half), (x + half, y), (x, y + half), (x - half, y)]
 
 
+def _geometry_polyline(geometry: tuple) -> list[Vec2]:
+    """Polyline of a projected external geometry (``("line", a, b)``, ``("circle", c, r)``, ``("arc", c, s, e)``)."""
+    kind = geometry[0]
+    if kind == "line":
+        return [geometry[1], geometry[2]]
+    if kind == "circle":
+        return circle_polyline(geometry[1], geometry[2])
+    return arc_polyline(geometry[1], geometry[2], geometry[3])
+
+
 def _ring(center: Vec2, radius: float) -> list[Vec2]:
     return [
         (center[0] + radius * math.cos(2 * math.pi * i / 24), center[1] + radius * math.sin(2 * math.pi * i / 24))
@@ -311,6 +323,8 @@ class SketchRenderer:
         self.grid = Layer(renderer, GRID, line_width=1.0)
         self.geometry = Layer(renderer, BLUE, line_width=2.5)
         self.construction = Layer(renderer, GREY, line_width=1.5)
+        self.external = Layer(renderer, PURPLE, line_width=2.0)
+        self.external_points = Layer(renderer, PURPLE, point_size=7.0)
         self.points = Layer(renderer, BLUE, point_size=7.0)
         self.selected = Layer(renderer, ORANGE, line_width=3.5)
         self.selected_points = Layer(renderer, ORANGE, point_size=9.0)
@@ -322,7 +336,8 @@ class SketchRenderer:
         self.dim_lines = {key: Layer(renderer, color, line_width=1.5) for key, color in DIM_COLORS.items()}
         self.dim_fills = {key: FillLayer(renderer, color) for key, color in DIM_COLORS.items()}
         self._layers = [
-            self.grid, self.geometry, self.construction, self.points, self.selected, self.selected_points,
+            self.grid, self.geometry, self.construction, self.external, self.external_points,
+            self.points, self.selected, self.selected_points,
             self.hover, self.conflict, self.preview, self.hint, self.origin,
             *self.dim_lines.values(),
         ]
@@ -385,8 +400,11 @@ class SketchRenderer:
         bad_entities = {ref for c in sketch.constraints if c.id in conflicts for ref in c.refs}
         selected = set(ws.selection) | set(tool.highlight() if tool is not None else [])
         hover = ws.hover
+        members = sketch.external_members()
         normal: list[list[Vec2]] = []
         construction: list[list[Vec2]] = []
+        external_lines: list[list[Vec2]] = []
+        external_points: list[Vec2] = []
         sel_lines: list[list[Vec2]] = []
         hover_lines: list[list[Vec2]] = []
         bad_lines: list[list[Vec2]] = []
@@ -394,7 +412,10 @@ class SketchRenderer:
         sel_points: list[Vec2] = []
         for entity_id, entity in sketch.entities.items():
             if isinstance(entity, Point):
-                (sel_points if entity_id in selected or entity_id == hover else plain_points).append((entity.x, entity.y))
+                if entity_id in selected or entity_id == hover:
+                    sel_points.append((entity.x, entity.y))
+                else:
+                    (external_points if entity_id in members else plain_points).append((entity.x, entity.y))
                 continue
             polyline = entity_polyline(sketch, entity_id)
             if entity_id in selected:
@@ -403,12 +424,22 @@ class SketchRenderer:
                 hover_lines.append(polyline)
             elif entity_id in bad_entities:
                 bad_lines.append(polyline)
+            elif entity_id in members:
+                external_lines.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
             elif entity.construction:
                 construction.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
             else:
                 normal.append(polyline)
         self.geometry.set_data(self._lines3(normal))
         self.construction.set_data(self._lines3(construction))
+        self.external.set_data(self._lines3(external_lines))
+        self.external_points.set_data([[self._p3(p)] for p in external_points])
+        candidate = ws.hover_external
+        if candidate is not None:  # model geometry offered under the pointer
+            if candidate.kind == "point":
+                sel_points.append(candidate.geometry[1])
+            else:
+                hover_lines.append(_geometry_polyline(candidate.geometry))
         self.selected.set_data(self._lines3(sel_lines))
         self.hover.set_data(self._lines3(hover_lines))
         self.conflict.set_data(self._lines3(bad_lines))
@@ -553,8 +584,9 @@ def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:
     except Exception:  # noqa: BLE001  (a broken sketch must not break the view)
         return []
     polylines = []
+    references = sketch.external_members()  # model references are not part of the sketch's own wire
     for entity_id, entity in sketch.entities.items():
-        if isinstance(entity, (Line, Circle, Arc)):
+        if isinstance(entity, (Line, Circle, Arc)) and entity_id not in references:
             polylines.append([sketch.plane.to_3d(x, y) for x, y in entity_polyline(sketch, entity_id)])
     return polylines
 

@@ -376,6 +376,22 @@ class _Context:
             self.system.dragged(self.points[pid], self.wp)
 
 
+def _pin_externals(ctx: _Context, sketch: Sketch, drag_map: Mapping[str, tuple[float, float]]) -> None:
+    """External references follow the model, not the solver: their points and radii are held fixed."""
+    members = sketch.external_members()
+    if not members:
+        return
+    # An arc already ties centre->end to centre->start, so pinning all three of its points would
+    # be redundant (and inconsistent): the end stays free here and is put back after the solve.
+    free_ends = {arc.end for arc in sketch.arcs if arc.id in members}
+    for point in sketch.points:
+        if point.id in members and point.id not in drag_map and point.id not in free_ends:
+            ctx.system.dragged(ctx.points[point.id], ctx.wp)
+    for circle in sketch.circles:
+        if circle.id in members:
+            ctx.system.diameter(ctx.circles[circle.id][0], 2.0 * circle.radius)
+
+
 def _curve_radius(
     entity: Circle | Arc,
     coords: Mapping[str, tuple[float, float]],
@@ -941,6 +957,7 @@ def solve_sketch(
     ctx = _Context(coords)
     ctx.add_entities(sketch)
     ctx.apply_drag(drag_map)
+    _pin_externals(ctx, sketch, drag_map)
 
     order: list[str | None] = [None] * ctx.system.cons_len()
     unsupported: list[str] = []
@@ -972,6 +989,9 @@ def solve_sketch(
             conflicting = tuple(_map_failures(ctx.system.failures(), order))
     else:
         points_out, radii_out = solved
+        for arc in sketch.arcs:
+            if arc.id in sketch.external_members():
+                points_out[arc.end] = original_points[arc.end]
         if unsupported:
             status = "unsupported"
     dof = -1
@@ -980,6 +1000,8 @@ def solve_sketch(
             dof = int(ctx.system.dof())
         except Exception:
             dof = -1
+        if dof > 0:  # the free end of an external arc is not a real degree of freedom
+            dof = max(0, dof - sum(1 for arc in sketch.arcs if arc.id in sketch.external_members()))
     if apply and status == "ok":
         sketch.set_geometry(points_out, radii_out)
     return SolveResult(status, dof, points_out, radii_out, conflicting, tuple(unsupported))

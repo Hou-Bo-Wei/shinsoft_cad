@@ -18,6 +18,7 @@ from shincad.core.features import Feature
 from shincad.core.exporting import ExportResult, export_part
 from shincad.core.fileio import FILE_EXTENSION, load_document, save_document
 from shincad.core.session import Session
+from shincad.gui.busy import BusyIndicator
 
 DEFAULT_PART_NAME = "零件1"
 UNTITLED = "未命名"
@@ -47,6 +48,8 @@ class DocumentController(QObject):
         self._saved_state: dict = {}
         self._edit_context: str | None = None
         self._context_shape = None
+        #: wait cursor + busy bar around anything that rebuilds; the main window attaches the status-bar display
+        self.busy = BusyIndicator()
         self._install(self._blank_document(), None)
 
     # -- document lifecycle ----------------------------------------------------
@@ -83,9 +86,10 @@ class DocumentController(QObject):
 
     def open(self, path: str | os.PathLike) -> None:
         """Load a ``.shcad`` file; raises ``FileFormatError`` and keeps the current document."""
-        document = load_document(path)
-        self._install(document, Path(path))
-        self._announce_replacement()
+        with self.busy.guard():
+            document = load_document(path)
+            self._install(document, Path(path))
+            self._announce_replacement()
 
     def save(self, path: str | os.PathLike | None = None) -> Path:
         """Write the document (to ``path`` or the current path); returns the final path."""
@@ -185,7 +189,8 @@ class DocumentController(QObject):
             if position < len(trial.features):
                 # like the form: show the model up to the edited feature, later ones do not matter here
                 trial.rollback = position
-        trial.rebuild()
+        with self.busy.guard():
+            trial.rebuild()
         status = trial.statuses.get(target)
         if status is None or status.state == "error":
             return None, status.message if status is not None else "預覽失敗"
@@ -196,10 +201,11 @@ class DocumentController(QObject):
         part = self.part
         if part is None:
             return
-        part.rebuild()
-        self._refresh_context()
-        self.changed.emit()
-        self.state_changed.emit()
+        with self.busy.guard():
+            part.rebuild()
+            self._refresh_context()
+            self.changed.emit()
+            self.state_changed.emit()
 
     def rebuild_errors(self) -> list[tuple[str, str, str]]:
         """(feature_id, feature_name, message) for every feature that failed to build."""
@@ -217,7 +223,8 @@ class DocumentController(QObject):
 
     def execute(self, name: str, params: dict | None = None, *, report: bool = True) -> CommandResult:
         """Run a command through the session; failures are reported via ``error``."""
-        result = self.session.execute(name, params)
+        with self.busy.guard():
+            result = self.session.execute(name, params)
         self.state_changed.emit()
         if report and not result.ok:
             self.error.emit(result.message)
@@ -233,23 +240,26 @@ class DocumentController(QObject):
         before = self.document.to_dict()
         self.session.begin_group(label)
         try:
-            result = self.session.execute(name, params)
-            if result.ok and result.data.get("state") == "error":
-                message = result.data.get("message") or "特徵重建失敗"
-                self.session.revert_in_group(before)
-                result = CommandResult(ok=False, message=message)
+            with self.busy.guard():
+                result = self.session.execute(name, params)
+                if result.ok and result.data.get("state") == "error":
+                    message = result.data.get("message") or "特徵重建失敗"
+                    self.session.revert_in_group(before)
+                    result = CommandResult(ok=False, message=message)
         finally:
             self.session.end_group()
         self.state_changed.emit()
         return result
 
     def undo(self) -> bool:
-        done = self.session.undo()
+        with self.busy.guard():
+            done = self.session.undo()
         self.state_changed.emit()
         return done
 
     def redo(self) -> bool:
-        done = self.session.redo()
+        with self.busy.guard():
+            done = self.session.redo()
         self.state_changed.emit()
         return done
 

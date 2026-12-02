@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -19,7 +19,7 @@ from collections.abc import Callable
 
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
 from shincad.sketch import curves as cv
-from shincad.sketch import ops
+from shincad.sketch import external, ops
 from shincad.sketch.errors import SketchError
 from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Line, Point, Sketch
 from shincad.sketch.solver import SolveResult, solve_sketch
@@ -83,6 +83,10 @@ class SketchWorkspace:
         self.grid_spacing = 10.0
         #: Whether the constraint glyphs are drawn in the view.
         self.show_relations = True
+        #: Model geometry that can be referenced (set by the editor; None: nothing to offer).
+        self.external_items: Callable[[], list[external.ExternalItem]] | None = None
+        #: The model geometry under the pointer while a tool offers it (drawn highlighted).
+        self.hover_external: external.ExternalItem | None = None
         self.solve(apply=False)
 
     # -- state ----------------------------------------------------------------------------
@@ -359,6 +363,35 @@ class SketchWorkspace:
 
     # -- constraints and dimensions -------------------------------------------------------
 
+    # -- external references (model geometry) -------------------------------------------------
+
+    def pick_external(self, pos: Vec2, tol: float) -> external.ExternalItem | None:
+        """The model geometry (edge, vertex, origin, plane, axis, other sketch) under ``pos``."""
+        if self.external_items is None:
+            return None
+        return external.pick_item(self.external_items(), pos, tol)
+
+    def adopt_external(self, item: external.ExternalItem) -> str:
+        """Make ``item`` a linked reference of the sketch and return the id of its entity.
+
+        Not an undo step of its own: it belongs to the dimension or constraint made with it, and a
+        reference nothing uses is dropped again (``prune_externals``).
+        """
+        entity_id = self.sketch.add_external(item.geometry, item.source)
+        self.hover_external = None
+        return entity_id
+
+    def prune_externals(self, keep: Iterable[str] = ()) -> None:
+        """Drop references that no dimension or constraint uses (and are not selected or in ``keep``)."""
+        if not self.sketch.externals:
+            return
+        removed = self.sketch.remove_unused_externals([*self.selection, *keep])
+        if removed:
+            alive = set(self.sketch.entities) | {c.id for c in self.sketch.constraints}
+            self.selection = [i for i in self.selection if i in alive]
+            if self.hover not in alive:
+                self.hover = None
+
     def add_constraint(self, type_name: str, refs: tuple[str, ...], value: float | None = None) -> str:
         with self.transaction():
             constraint_id = self.sketch.add_constraint(type_name, list(refs), value)
@@ -388,6 +421,8 @@ class SketchWorkspace:
         self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None, reference: bool
     ) -> str:
         existing = self.find_dimension(dim_type, refs, reference)
+        if existing is None:
+            self._orient_external(self.sketch, dim_type, refs)
         effective = placement if placement is not None else (existing.placement if existing else None)
         stored = (
             dimensioning.to_stored_angle(self.sketch, refs, shown_value, effective)
@@ -407,6 +442,7 @@ class SketchWorkspace:
             return False
         probe = self.sketch.copy()
         try:
+            self._orient_external(probe, dim_type, refs)
             stored = (
                 dimensioning.to_stored_angle(probe, refs, shown_value, placement)
                 if dim_type == "angle"
@@ -437,6 +473,14 @@ class SketchWorkspace:
             measured = dimensioning.measure(self.sketch, dim_type, refs, placement)
             return self.set_dimension(dim_type, refs, measured, placement, reference=True)
         return self.set_dimension(dim_type, refs, shown_value, placement)
+
+    @staticmethod
+    def _orient_external(sketch: Sketch, dim_type: str, refs: tuple[str, ...]) -> None:
+        """A distance from a point to a referenced line needs the point on the line's right (signed solver)."""
+        if dim_type == "distance" and len(refs) == 2:
+            entities = sketch.entities
+            if isinstance(entities.get(refs[0]), Point) and isinstance(entities.get(refs[1]), Line):
+                external.orient_line_for_point(sketch, refs[1], refs[0])
 
     def set_dimension_placement(self, constraint_id: str, placement: Vec2) -> None:
         """Move a dimension's text/line (one undo step; used outside a drag)."""
@@ -656,6 +700,7 @@ class SketchWorkspace:
         return [i for i in self.selection if i in self.sketch.entities]
 
     def trim(self, entity_id: str, pos: Vec2) -> str:
+        self._reject_external([entity_id])
         with self.transaction(apply=False):
             what = ops.trim_at(self.sketch, entity_id, pos)
         self._forget_missing()
@@ -691,6 +736,7 @@ class SketchWorkspace:
         return count
 
     def extend(self, entity_id: str, pos: Vec2) -> str:
+        self._reject_external([entity_id])
         with self.transaction(apply=False):
             what = ops.extend_at(self.sketch, entity_id, pos)
         self._forget_missing()
@@ -731,15 +777,27 @@ class SketchWorkspace:
         with self.transaction(apply=False):
             return ops.circular_pattern(self.sketch, ids, center, **options)
 
+    def _reject_external(self, ids: list[str]) -> None:
+        """References follow the model; editing their geometry would only be undone by the next rebuild."""
+        members = self.sketch.external_members()
+        if any(i in members for i in ids):
+            raise SketchError("連動的模型參考（紫色虛線）會隨模型改變，不能移動、旋轉、縮放或修剪；要移除請選取後刪除")
+
     def move(self, ids: list[str], dx: float, dy: float, copy: bool = False) -> list[str]:
+        if not copy:
+            self._reject_external(ids)
         with self.transaction(apply=False):
             return ops.move_entities(self.sketch, ids, dx, dy, copy=copy)
 
     def rotate(self, ids: list[str], center: Vec2, degrees: float, copy: bool = False) -> list[str]:
+        if not copy:
+            self._reject_external(ids)
         with self.transaction(apply=False):
             return ops.rotate_entities(self.sketch, ids, center, degrees, copy=copy)
 
     def scale(self, ids: list[str], center: Vec2, factor: float, copy: bool = False) -> list[str]:
+        if not copy:
+            self._reject_external(ids)
         with self.transaction(apply=False):
             return ops.scale_entities(self.sketch, ids, center, factor, copy=copy)
 

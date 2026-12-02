@@ -650,6 +650,8 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self.on_double_click: Callable[[float, float], None] | None = None
         #: ``f(x, y)`` (y from the top) while the mouse moves with no camera drag.
         self.on_hover: Callable[[float, float], None] | None = None
+        #: ``f()`` when the user starts to use the camera with the mouse (cancels a view animation).
+        self.on_camera_input: Callable[[], None] | None = None
         self._drag_mode: str | None = None
         self._last_pos: tuple[int, int] | None = None
         # Press positions are tracked per button so mixed presses (e.g.
@@ -704,7 +706,12 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self._last_pos = None
         self._press_pos.clear()
 
+    def _camera_input(self) -> None:
+        if self.on_camera_input is not None:
+            self.on_camera_input()
+
     def _on_middle_press(self, obj: vtk.vtkObject, event: str) -> None:
+        self._camera_input()
         if self._interactor.GetControlKey():  # type: ignore[union-attr]
             self._drag_mode = "pan"
         elif self._interactor.GetShiftKey():  # type: ignore[union-attr]
@@ -751,6 +758,7 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
     def _wheel(self, backward: bool) -> None:
         if self._renderer is None:
             return
+        self._camera_input()
         ex, ey_bottom = self._interactor.GetEventPosition()  # type: ignore[union-attr]
         factor = 1.0 / WHEEL_ZOOM_STEP if backward else WHEEL_ZOOM_STEP
         zoom_at(self._camera(), self._renderer, ex, ey_bottom, factor)

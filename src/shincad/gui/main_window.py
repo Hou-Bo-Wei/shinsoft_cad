@@ -10,12 +10,15 @@ Mostly wiring: the document lives in ``DocumentController``, file dialogs in ``F
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import QSettings, QSize, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QDialog,
     QLabel,
     QMainWindow,
+    QProgressBar,
     QSplitter,
     QTextEdit,
     QToolBar,
@@ -71,30 +74,36 @@ PLACEHOLDER_CHAT = "對話助手將在後續版本提供"
 class MainWindow(QMainWindow):
     """Top-level window: menus and quick access, CommandManager, left pane, graphics area, task pane."""
 
-    def __init__(self, settings: QSettings | None = None) -> None:
+    def __init__(self, settings: QSettings | None = None, progress: Callable[[str], None] | None = None) -> None:
         super().__init__()
+        step = progress or (lambda _text: None)  # start-up splash status line
         self.resize(1280, 800)
         self._settings = settings
+        step("建立文件與指令…")
         self.controller = DocumentController(self)
         self.file_ui = FileUi(self, self.controller)
         self.file_ui.notify = lambda text: self.statusBar().showMessage(text, 5000)
         self._rebuild_error_shown = False
         self.selection = SelectionModel(self)
+        step("建立圖形視窗與面板…")
         self._build_central()
         self.view_actions = ViewActions(self)
         self.evaluate = EvaluateTools(self)
         self._build_menus()
+        step("建立選單與選取工具…")
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
         self.picker = ModelPicker(self.viewport, self.selection, self.viewport_sync)
         self.viewport_sync.after_update.append(self.picker.refresh)
         self.picker.refresh()
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
+        step("建立草圖編輯器…")
         self.sketch_editor = SketchEditor(self)
         self.graphics_context = GraphicsContext(self)
         self.dimension_overlay = self.graphics_context.overlay
         self.left_pane.add_property_page(self.property_panel)
         self.left_pane.add_property_page(self.sketch_editor.panel)
         self.view_actions.add_relations_action(self.sketch_editor.relations_action, self.sketch_editor.toggle_relations)
+        step("建立指令列…")
         self._build_status_bar()
         self._build_quick_access()
         self._build_command_manager()
@@ -171,8 +180,30 @@ class MainWindow(QMainWindow):
         self.editing_label = QLabel("")
         self.units_label = QLabel(UNITS_TEXT)
         self.units_label.setToolTip("單位系統：毫米、公克、秒")
+        self.busy_label = QLabel("")
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setFixedWidth(160)
+        self.busy_bar.setTextVisible(False)
+        self.busy_label.hide()
+        self.busy_bar.hide()
+        status.addPermanentWidget(self.busy_label)
+        status.addPermanentWidget(self.busy_bar)
         status.addPermanentWidget(self.editing_label)
         status.addPermanentWidget(self.units_label)
+        self.controller.busy.attach(self._show_busy, self._hide_busy)
+
+    def _show_busy(self, text: str, value: int, total: int) -> None:
+        """Status-bar busy bar 「重新計算中…」; ``total`` 0 means unknown (marquee)."""
+        self.busy_label.setText(text)
+        self.busy_bar.setRange(0, max(0, total))
+        if total > 0:
+            self.busy_bar.setValue(value + 1)
+        self.busy_label.show()
+        self.busy_bar.show()
+
+    def _hide_busy(self) -> None:
+        self.busy_label.hide()
+        self.busy_bar.hide()
 
     def _build_quick_access(self) -> None:
         """New / open / save / undo / redo / rebuild / options, left of the menus like SolidWorks' title bar."""
@@ -230,6 +261,13 @@ class MainWindow(QMainWindow):
         view_menu.addMenu(va.style_menu)
         view_menu.addMenu(va.visibility_menu)
         view_menu.addSeparator()
+        self.view_animation_action = make_action(
+            self, "檢視動畫", "iso_view", "切換視角（正視於、標準視角、進出草圖…）時用 0.35 秒的動畫轉過去",
+            self._set_view_animation, checkable=True,
+        )
+        self.view_animation_action.setChecked(self.viewport.view_animation_enabled)
+        view_menu.addAction(self.view_animation_action)
+        self._load_view_animation_setting()
         self.task_pane_action = self._add_enabled(
             view_menu, "任務窗格", self.toggle_task_pane, "task_pane", "顯示或收合右側的任務窗格（AI 助手）"
         )
@@ -352,6 +390,23 @@ class MainWindow(QMainWindow):
         manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items])
         manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action])
         manager.set_current_tab("特徵")
+
+    def _load_view_animation_setting(self) -> None:
+        """「檢視動畫」: the saved choice wins; without one the viewport default (on) applies."""
+        if self._settings is None:
+            return
+        saved = self._settings.value("view/animate")
+        if saved is None:
+            return
+        enabled = str(saved).lower() in ("1", "true")
+        self.viewport.view_animation_enabled = enabled
+        self.view_animation_action.setChecked(enabled)
+
+    def _set_view_animation(self, enabled: bool) -> None:
+        self.viewport.view_animation_enabled = enabled
+        if self._settings is not None:
+            self._settings.setValue("view/animate", enabled)
+            self._settings.sync()
 
     # -- window layout ------------------------------------------------------------------------
 

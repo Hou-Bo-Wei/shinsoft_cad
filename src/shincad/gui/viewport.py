@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
+
 import numpy as np
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 import vtk
 
-from shincad.gui.camera import CadInteractorStyle, pan, zoom_at
+from shincad.gui.camera import CadInteractorStyle, pan, reset_clipping_range, zoom_at
 from shincad.gui.scene import Scene
+from shincad.gui.view_animator import ViewAnimator
+from shincad.gui.view_interp import read_camera, same_state, write_camera
+
+#: Environment switch used by the test suite: "0" starts every viewport with view animation off.
+ANIMATION_ENV = "SHINCAD_VIEW_ANIMATION"
 
 #: Earlier camera states kept for 上一個視角.
 VIEW_HISTORY_LIMIT = 40
@@ -21,6 +29,9 @@ BOX_ZOOM_MIN_PX = 6
 
 class ViewportWidget(QWidget):
     """Center widget of the main window: interactive 3D view."""
+
+    #: An animated view change reached its target or was interrupted.
+    view_animation_finished = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -41,6 +52,7 @@ class ViewportWidget(QWidget):
         self._pending_refit.setSingleShot(True)
         self._pending_refit.timeout.connect(self._complete_refit)
         self._finalized = False
+        self._init_view_animation()
         self._init_view_history()
         self._init_box_zoom()
 
@@ -73,6 +85,67 @@ class ViewportWidget(QWidget):
         """The mouse style (its ``on_left_click`` / ``on_hover`` callbacks drive 3D picking)."""
         return self._style
 
+    # -- animated view changes ------------------------------------------------------------------
+
+    def _init_view_animation(self) -> None:
+        self._animator = ViewAnimator(self.scene.renderer.GetActiveCamera(), self._animation_frame, self)
+        self._animator.enabled = os.environ.get(ANIMATION_ENV, "1") != "0"
+        self._animator.on_finished = self.view_animation_finished.emit
+        # Any mouse use of the camera (orbit, pan, wheel) takes the camera over.
+        self._style.on_camera_input = self._animator.cancel
+
+    def _animation_frame(self) -> None:
+        if self._finalized:
+            return
+        reset_clipping_range(self.scene.renderer)
+        self.render()
+
+    @property
+    def view_animation_enabled(self) -> bool:
+        return self._animator.enabled
+
+    @view_animation_enabled.setter
+    def view_animation_enabled(self, value: bool) -> None:
+        self._animator.enabled = bool(value)
+        if not value:
+            self._animator.finish_now()
+
+    @property
+    def view_animator(self) -> ViewAnimator:
+        return self._animator
+
+    @property
+    def view_animating(self) -> bool:
+        return self._animator.running
+
+    def finish_view_animation(self) -> None:
+        """Jump to the end of a running view animation."""
+        if self._animator.running:
+            self._animator.finish_now()
+
+    def change_view(self, apply: Callable[[], None]) -> None:
+        """Run ``apply`` (it sets the camera's final state) and show the change animated.
+
+        The camera is put back to where it was and moved to the result over ~350 ms; a change
+        requested during an animation starts from the camera's present (in-between) state. With
+        animation off, a hidden window or no visible change it is just applied.
+        """
+        camera = self.scene.renderer.GetActiveCamera()
+        start = read_camera(camera)
+        self._animator.cancel()
+        apply()
+        target = read_camera(camera)
+        if (
+            self._animator.enabled
+            and not self._finalized
+            and self._vtk_widget.isVisible()
+            and not same_state(start, target)
+        ):
+            write_camera(camera, start)
+            self._animator.animate_to(target)
+        else:
+            self.render()
+
     @property
     def camera_held(self) -> bool:
         """True while the camera is app/user controlled (resizes then keep it where it is)."""
@@ -84,11 +157,14 @@ class ViewportWidget(QWidget):
 
     def frame_bounds(self, bounds: tuple[float, float, float, float, float, float]) -> None:
         """Isometric view fitted to ``bounds`` (for content that is not a model shape)."""
-        self.scene.set_view("iso")
-        self.scene.renderer.ResetCamera(*bounds)
-        self.scene.refresh_clipping_range()
-        self._style.user_manipulated = False
-        self.render()
+
+        def apply() -> None:
+            self.scene.set_view("iso")
+            self.scene.renderer.ResetCamera(*bounds)
+            self.scene.refresh_clipping_range()
+            self._style.user_manipulated = False
+
+        self.change_view(apply)
 
     # -- view history (上一個視角) -----------------------------------------------------------
 
@@ -131,6 +207,7 @@ class ViewportWidget(QWidget):
             self._view_now = state
 
     def can_go_back(self) -> bool:
+        self.finish_view_animation()
         self._view_timer.stop()
         self._commit_view()
         return bool(self._view_stack)
@@ -141,19 +218,22 @@ class ViewportWidget(QWidget):
             return False
         position, focal, up, scale, parallel = self._view_stack.pop()
         camera = self.scene.renderer.GetActiveCamera()
-        self._view_restoring = True
-        try:
-            camera.SetPosition(*position)
-            camera.SetFocalPoint(*focal)
-            camera.SetViewUp(*up)
-            camera.SetParallelProjection(parallel)
-            camera.SetParallelScale(scale)
-            self.scene.refresh_clipping_range()
-        finally:
-            self._view_restoring = False
-        self._view_now = self._camera_state()
-        self._style.user_manipulated = True
-        self.render()
+
+        def restore() -> None:
+            self._view_restoring = True
+            try:
+                camera.SetPosition(*position)
+                camera.SetFocalPoint(*focal)
+                camera.SetViewUp(*up)
+                camera.SetParallelProjection(parallel)
+                camera.SetParallelScale(scale)
+                self.scene.refresh_clipping_range()
+            finally:
+                self._view_restoring = False
+            self._view_now = self._camera_state()
+            self._style.user_manipulated = True
+
+        self.change_view(restore)
         return True
 
     # -- view commands ---------------------------------------------------------------------------
@@ -165,9 +245,12 @@ class ViewportWidget(QWidget):
 
     def view_normal_to(self, normal: tuple[float, float, float], up: tuple[float, float, float] | None = None) -> None:
         """正視於: look at a plane from its ``normal`` side."""
-        self.scene.set_view_normal(normal, up)
-        self._style.user_manipulated = False
-        self.render()
+
+        def apply() -> None:
+            self.scene.set_view_normal(normal, up)
+            self._style.user_manipulated = False
+
+        self.change_view(apply)
 
     # -- box zoom (局部放大) ---------------------------------------------------------------------
 
@@ -294,21 +377,30 @@ class ViewportWidget(QWidget):
 
     def set_view(self, name: str) -> None:
         """Show a standard view (front/back/left/right/top/bottom/iso)."""
-        self.scene.set_view(name)
-        self._style.user_manipulated = False
-        self.render()
+
+        def apply() -> None:
+            self.scene.set_view(name)
+            self._style.user_manipulated = False
+
+        self.change_view(apply)
 
     def fit_all(self) -> None:
         """Zoom to contents, keeping the current view direction."""
-        self.scene.fit()
-        self._style.user_manipulated = False
-        self.render()
+
+        def apply() -> None:
+            self.scene.fit()
+            self._style.user_manipulated = False
+
+        self.change_view(apply)
 
     def iso_view(self) -> None:
         """Isometric view (Z up) fitted to contents."""
-        self.scene.reset_camera_iso()
-        self._style.user_manipulated = False
-        self.render()
+
+        def apply() -> None:
+            self.scene.reset_camera_iso()
+            self._style.user_manipulated = False
+
+        self.change_view(apply)
 
     def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         super().resizeEvent(event)
@@ -324,6 +416,7 @@ class ViewportWidget(QWidget):
     def _complete_refit(self) -> None:
         if self._finalized:
             return
+        self.finish_view_animation()
         if self._style.user_manipulated:
             # The camera stays where the user put it; only the clipping range
             # depends on the new aspect.
@@ -375,6 +468,7 @@ class ViewportWidget(QWidget):
         if self._finalized:
             return
         self._finalized = True
+        self._animator.cancel()
         self._pending_refit.stop()  # type: ignore[union-attr]
         self._view_timer.stop()
         # Qt still delivers input and paint events to the embedded VTK widget

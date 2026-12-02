@@ -575,20 +575,32 @@ class SelectTool(Tool):
         if self._dragging or self._press is not None:
             return
         self.ws.hover = self._at(p)
+        # Shift offers the model's geometry (edges, vertices, origin, planes...) for constraints
+        self.ws.hover_external = (
+            self.ws.pick_external(p.pos, p.tol) if p.shift and self.ws.hover is None else None
+        )
 
     def click(self, p: Pointer) -> None:
         target = self._at(p)
+        if target is None and p.shift:
+            item = self.ws.pick_external(p.pos, p.tol)
+            if item is not None:
+                try:
+                    target = self.ws.adopt_external(item)
+                except SketchError as exc:
+                    self._fail(exc)
+        self.ws.hover_external = None
         if target is None:
             if not p.ctrl:
                 self.ws.selection = []
-            return
-        if p.ctrl:
+        elif p.ctrl or (p.shift and target in self.ws.sketch.externals):
             if target in self.ws.selection:
                 self.ws.selection.remove(target)
             else:
                 self.ws.selection.append(target)
         else:
             self.ws.selection = [target]
+        self.ws.prune_externals()
 
     def double_click(self, p: Pointer) -> None:
         target = self._at(p)
@@ -604,6 +616,11 @@ class SelectTool(Tool):
         super().press(p)
         self._dim_target = self._dimension_at(p)
         target = None if self._dim_target is not None else pick(self.ws.sketch, p.pos, p.tol)
+        if target is not None and self.ws.sketch.is_external(target):
+            self._target = None  # a reference follows the model: it is selected, never dragged
+            self._origins = {}
+            self._box_origin = None
+            return
         self._target = target
         self._origins = {}
         self._grab = p.pos
@@ -748,6 +765,12 @@ class DimensionTool(Tool):
     name = "dimension"
     label = "智慧尺寸"
 
+    @property
+    def prompt(self) -> str:
+        if self.picked:
+            return "再選另一個圖元（草圖或模型的邊線、頂點、原點、基準面…），或在空白處按一下放置尺寸"
+        return "選取要標註的圖元：草圖圖元，或模型的邊線、頂點、圓心、原點、基準面、基準軸、其他草圖（紫色虛線＝連動的模型參考）"
+
     def __init__(self, ws: SketchWorkspace, ask_value: AskValue, ask_reference: AskReference | None = None) -> None:
         super().__init__(ws)
         self.ask_value = ask_value
@@ -769,6 +792,8 @@ class DimensionTool(Tool):
         self.spec = None
         self.round_type = None
         self.ws.selection = []
+        self.ws.hover_external = None
+        self.ws.prune_externals()
         return was_busy
 
     def _refresh_spec(self) -> None:
@@ -780,9 +805,27 @@ class DimensionTool(Tool):
         except dimensioning.DimensionError:
             self.spec = None
 
+    def _target_at(self, p: Pointer, adopt: bool) -> str | None:
+        """The sketch entity under the pointer; else, model geometry (made a reference when ``adopt``)."""
+        target = pick(self.ws.sketch, p.pos, p.tol)
+        if target is not None:
+            return target
+        item = self.ws.pick_external(p.pos, p.tol)
+        if item is None:
+            return None
+        if not adopt:
+            self.ws.hover_external = item
+            return None
+        try:
+            return self.ws.adopt_external(item)
+        except SketchError as exc:
+            self._fail(exc)
+            return None
+
     def move(self, p: Pointer) -> None:
         self.cursor = p.pos
-        self.ws.hover = pick(self.ws.sketch, p.pos, p.tol)
+        self.ws.hover_external = None
+        self.ws.hover = self._target_at(p, adopt=False)
         self._refresh_spec()
 
     def _is_own_endpoint(self, target: str) -> bool:
@@ -792,7 +835,8 @@ class DimensionTool(Tool):
     def click(self, p: Pointer) -> None:
         self.message = ""
         self.cursor = p.pos
-        target = pick(self.ws.sketch, p.pos, p.tol)
+        target = self._target_at(p, adopt=True)
+        self.ws.hover_external = None
         if not self.picked:
             if target is None:
                 return
@@ -815,7 +859,10 @@ class DimensionTool(Tool):
 
     def _place(self, pos: Vec2) -> None:
         picked, round_type = list(self.picked), self.round_type
-        self.cancel()
+        self.picked = []
+        self.spec = None
+        self.round_type = None
+        self.ws.selection = []
         try:
             spec = dimensioning.make_spec(self.ws.sketch, picked, pos, round_type)
             existing = self.ws.find_dimension(spec.type, spec.refs)
@@ -834,6 +881,8 @@ class DimensionTool(Tool):
                 self.message = "已取消：此尺寸會使草圖過度定義"
         except (dimensioning.DimensionError, SketchError) as exc:
             self._fail(exc)
+        finally:
+            self.ws.prune_externals()
 
 
 def edit_dimension(ws: SketchWorkspace, constraint_id: str, ask_value: AskValue) -> bool:

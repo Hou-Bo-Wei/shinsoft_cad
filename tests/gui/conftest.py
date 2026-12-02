@@ -13,6 +13,9 @@ import pytest
 if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
     del os.environ["QT_QPA_PLATFORM"]
 
+# View changes are instant in tests (deterministic camera); animation tests switch it on themselves.
+os.environ.setdefault("SHINCAD_VIEW_ANIMATION", "0")
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _windows_on_secondary_screen():

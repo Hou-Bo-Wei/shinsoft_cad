@@ -26,11 +26,21 @@ from shincad.core.reference_features import (
 from shincad.core.schema import SchemaError, apply_defaults, validate
 from shincad.kernel.errors import KernelError
 from shincad.kernel import solid_ops
+from shincad.kernel.references import PlaneFrame
+from shincad.sketch.errors import SketchError
 from shincad.kernel.extrude import extrude_faces, intersection_volume
 from shincad.kernel.volume import measure_volume
+from shincad.sketch.external import (
+    SOURCE_TYPES,
+    ExternalEnv,
+    ExternalReferenceError,
+    ModelListing,
+    refresh_externals,
+)
 from shincad.sketch.model import CONSTRAINT_SPECS, Sketch
 from shincad.sketch.plane import SketchPlane
 from shincad.sketch.profiles import sketch_to_faces
+from shincad.sketch.solver import solve_sketch
 
 __all__ = ["register_sketch_features"]
 
@@ -221,12 +231,25 @@ def _constraints_schema() -> dict:
     return {"type": "array", "description": description, "items": item}
 
 
+_EXTERNALS_TEXT = (
+    "選填（沒有外部參考時省略）。外部參考＝連動的模型幾何：草圖圖元可以標尺寸或加限制條件到模型的邊線、頂點、"
+    "圓形邊線的圓心、原點、基準面／基準軸、更早草圖的圖元，而且每次重建都會重新找出它的位置，上游特徵改變時尺寸會跟著動；"
+    "找不到時重建失敗並指出是哪一個參考（懸置）。每筆 {id, source}：id 是 entities 裡的一個圖元（point／line／circle／arc，"
+    "投影到本草圖平面後的位置，建構線，求解時固定不動），source 描述來源，type 為："
+    "origin（原點）；datum_plane {name: top|front|right}（標準基準面，從側面看成一條線）；ref_plane {feature: 基準面特徵 id}；"
+    "datum_axis {name: x|y|z}；ref_axis {feature: 基準軸特徵 id}；edge {ref: 邊的選取器規格}（直線、圓或圓弧邊，圓只限與草圖平行）；"
+    "vertex {edge: 邊的選取器規格, near: [x,y,z]}（該邊上最靠近 near 的端點）；edge_center {ref: 圓形邊的選取器規格}（圓心）；"
+    "sketch_entity {feature: 草圖特徵 id, entity: 該草圖的圖元 id}。"
+    "選取器規格與 face_ref 內的 selector 相同格式。外部圖元本身要照一般圖元寫進 entities（座標寫目前投影位置即可，重建會重算），"
+    "尺寸與限制條件照常引用它的 id。"
+)
+
 # Documentation only (FeatureType.tool_schema): validation stays with
 # Sketch.from_dict, whose messages the build reports.
 _SKETCH_DATA_SCHEMA = {
     "type": "object",
     "description": (
-        "草圖資料（6 個鍵都必填，不可有其他鍵）。範例（上視面 100×60 矩形）："
+        "草圖資料（6 個鍵都必填，另有選填的 externals，不可有其他鍵）。範例（上視面 100×60 矩形）："
         '{"version": 1, "name": "草圖", "plane": {"name": "top"}, "entities": ['
         '{"kind": "point", "id": "p1", "x": 0, "y": 0}, {"kind": "point", "id": "p2", "x": 100, "y": 0}, '
         '{"kind": "point", "id": "p3", "x": 100, "y": 60}, {"kind": "point", "id": "p4", "x": 0, "y": 60}, '
@@ -259,6 +282,16 @@ _SKETCH_DATA_SCHEMA = {
         },
         "constraints": _constraints_schema(),
         "counters": {"type": "object", "description": "id 計數器：新草圖給 {}，讀回的值原樣寫回"},
+        "externals": {
+            "type": "array",
+            "description": _EXTERNALS_TEXT,
+            "items": {
+                "type": "object",
+                "properties": {"id": _ID, "source": {"type": "object", "properties": {"type": {"type": "string", "enum": list(SOURCE_TYPES)}}, "required": ["type"]}},
+                "required": ["id", "source"],
+                "additionalProperties": False,
+            },
+        },
     },
     "required": ["version", "name", "plane", "entities", "constraints", "counters"],
     "additionalProperties": False,
@@ -369,24 +402,49 @@ def _build_sketch(ctx: BuildContext) -> dict | None:
     """
     ctx = _apply_schema(ctx, _SKETCH_SCHEMA)
     try:
-        Sketch.from_dict(ctx.feature.params["sketch"])
+        sketch = Sketch.from_dict(ctx.feature.params["sketch"])
     except Exception as exc:
         raise FeatureError(f"特徵 {ctx.feature.name!r} 的草圖資料無法解析：{exc}") from None
     face_ref = ctx.feature.params.get("face_ref")
-    if face_ref is None:
-        return None
-    frame = resolve_plane_ref(ctx, face_ref, "草圖的 face_ref")
-    return {
-        "plane": {
+    resolved: dict = {}
+    if face_ref is not None:
+        frame = resolve_plane_ref(ctx, face_ref, "草圖的 face_ref")
+        resolved["plane"] = {
             "origin": list(frame.origin),
             "x_dir": list(frame.x_dir),
             "y_dir": list(frame.y_dir),
         }
-    }
+    if sketch.externals:
+        resolved["sketch"] = _follow_externals(ctx, sketch, resolved.get("plane"))
+    return resolved or None
+
+
+def _follow_externals(ctx: BuildContext, sketch: Sketch, plane: dict | None) -> dict:
+    """Re-resolve the external references, solve the dimensions against them, return the sketch data.
+
+    The stored sketch keeps the positions it was saved with; the result (kept as the feature's
+    resolved data) is what later features and the editor use.
+    """
+    name = ctx.feature.name
+    data = sketch.to_dict()
+    if plane is not None:
+        data = {**data, "plane": plane}
+    sketch = Sketch.from_dict(data)
+    try:
+        refresh_externals(sketch, _env_from_context(ctx))
+    except ExternalReferenceError as exc:
+        raise FeatureError(f"草圖 {name!r}：{exc}") from None
+    result = solve_sketch(sketch, apply=True)
+    if result.status != "ok":
+        detail = f"（衝突的限制條件：{'、'.join(result.conflicting)}）" if result.conflicting else ""
+        raise FeatureError(f"草圖 {name!r} 的外部參考移動後，尺寸與限制條件無法求解（{result.status}）{detail}")
+    return sketch.to_dict()
 
 
 def effective_sketch_data(record_params: dict, resolved: dict | None) -> dict:
     """Stored sketch dict with the plane replaced by the resolved one, when there is one."""
+    if resolved and isinstance(resolved.get("sketch"), dict):
+        return resolved["sketch"]  # solved against its external references (the plane is in it)
     data = record_params["sketch"]
     if resolved and isinstance(resolved.get("plane"), dict):
         data = {**data, "plane": resolved["plane"]}
@@ -407,7 +465,10 @@ def _upstream_sketch(ctx: BuildContext):
 
 def _upstream_sketch_model(ctx: BuildContext, record) -> Sketch:
     """The upstream sketch on its current (resolved) plane."""
-    resolved = ctx.upstream_resolved(record.id) if "face_ref" in record.params else None
+    try:
+        resolved = ctx.upstream_resolved(record.id)
+    except FeatureError:  # a plain sketch resolves nothing
+        resolved = None
     return Sketch.from_dict(effective_sketch_data(record.params, resolved))
 
 
@@ -680,7 +741,7 @@ def _sketch_axis(ctx: BuildContext, sketch: Sketch) -> tuple[tuple[float, float,
             raise FeatureError(f"特徵 {name!r} 的旋轉軸指向草圖內不存在的線 {entity_id!r}")
         line = entity
     elif ref is None:
-        candidates = [item for item in sketch.lines if item.construction]
+        candidates = [item for item in sketch.lines if item.construction and not sketch.is_external(item.id)]
         if len(candidates) != 1:
             found = "沒有建構線" if not candidates else f"有 {len(candidates)} 條建構線"
             raise FeatureError(
@@ -863,6 +924,87 @@ _REVOLVE = FeatureType(
     ),
     label_for=_boss_or_cut("旋轉填料", "旋轉除料"),
 )
+
+
+def _env_from_context(ctx: BuildContext) -> ExternalEnv:
+    """What the external references of the sketch being built resolve against."""
+
+    def ref_plane(feature_id: str):  # type: ignore[no-untyped-def]
+        try:
+            record = ctx.upstream_feature(feature_id)
+            data = ctx.upstream_resolved(feature_id)
+        except FeatureError as exc:
+            raise ExternalReferenceError(str(exc)) from None
+        if record.type != "ref_plane":
+            raise ExternalReferenceError(f"特徵 {record.name!r} 不是基準面")
+        return record.name, PlaneFrame(tuple(data["origin"]), tuple(data["x_dir"]), tuple(data["y_dir"]))  # type: ignore[arg-type]
+
+    def ref_axis(feature_id: str):  # type: ignore[no-untyped-def]
+        try:
+            record = ctx.upstream_feature(feature_id)
+            data = ctx.upstream_resolved(feature_id)
+        except FeatureError as exc:
+            raise ExternalReferenceError(str(exc)) from None
+        if record.type != "ref_axis":
+            raise ExternalReferenceError(f"特徵 {record.name!r} 不是基準軸")
+        return record.name, tuple(data["origin"]), tuple(data["direction"])
+
+    def sketch_of(feature_id: str):  # type: ignore[no-untyped-def]
+        try:
+            record = ctx.upstream_feature(feature_id)
+            if record.type != _SKETCH_FEATURE_TYPE:
+                raise ExternalReferenceError(f"特徵 {record.name!r} 不是草圖")
+            return record.name, _upstream_sketch_model(ctx, record)
+        except FeatureError as exc:
+            raise ExternalReferenceError(str(exc)) from None
+        except SketchError as exc:
+            raise ExternalReferenceError(str(exc)) from None
+
+    return ExternalEnv(ctx.shape, ref_plane, ref_axis, sketch_of)
+
+
+def external_env_for_part(part, before_feature_id: str | None = None) -> tuple[ExternalEnv, ModelListing]:  # type: ignore[no-untyped-def]
+    """The environment (and the list of referenceable features) of a sketch that sits before
+    ``before_feature_id`` (None: after every feature). Used by the sketch editor to offer and
+    resolve references the same way a rebuild does."""
+    features = []
+    for feature in part.features:
+        if feature.id == before_feature_id:
+            break
+        status = part.statuses.get(feature.id)
+        if feature.suppressed or (status is not None and status.state != "ok"):
+            continue
+        features.append(feature)
+    by_id = {f.id: f for f in features}
+    listing = ModelListing(
+        ref_planes=[(f.id, f.name) for f in features if f.type == "ref_plane"],
+        ref_axes=[(f.id, f.name) for f in features if f.type == "ref_axis"],
+        sketches=[(f.id, f.name) for f in features if f.type == _SKETCH_FEATURE_TYPE],
+    )
+
+    def need(feature_id: str, kind: str):  # type: ignore[no-untyped-def]
+        feature = by_id.get(feature_id)
+        if feature is None or feature.type != kind:
+            raise ExternalReferenceError("找不到該特徵（不存在、在這個草圖之後，或建構失敗）")
+        return feature, part.resolved.get(feature_id) or {}
+
+    def ref_plane(feature_id: str):  # type: ignore[no-untyped-def]
+        feature, data = need(feature_id, "ref_plane")
+        return feature.name, PlaneFrame(tuple(data["origin"]), tuple(data["x_dir"]), tuple(data["y_dir"]))  # type: ignore[arg-type]
+
+    def ref_axis(feature_id: str):  # type: ignore[no-untyped-def]
+        feature, data = need(feature_id, "ref_axis")
+        return feature.name, tuple(data["origin"]), tuple(data["direction"])
+
+    def sketch_of(feature_id: str):  # type: ignore[no-untyped-def]
+        feature, data = need(feature_id, _SKETCH_FEATURE_TYPE)
+        try:
+            return feature.name, Sketch.from_dict(effective_sketch_data(feature.params, data))
+        except Exception as exc:  # noqa: BLE001  (a broken sketch is just not offered)
+            raise ExternalReferenceError(str(exc)) from None
+
+    shape = part.shape_before(before_feature_id) if before_feature_id is not None else part.shape
+    return ExternalEnv(shape, ref_plane, ref_axis, sketch_of), listing
 
 
 def register_sketch_features() -> None:
