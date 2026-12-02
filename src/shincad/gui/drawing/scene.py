@@ -25,7 +25,7 @@ from shincad.drawing.prims import Prim, SheetRender
 
 SCREEN_COLORS = {
     "VISIBLE": "#1a1a1a", "HIDDEN": "#6b7280", "CENTER": "#c0392b", "DIMENSIONS": "#1d4e89", "HATCH": "#4b5563",
-    "TEXT": "#111111", "BORDER": "#111111", "TABLE": "#111111",
+    "TEXT": "#111111", "BORDER": "#111111", "TABLE": "#111111", "DANGLING": "#8a7a1e",
 }
 SELECTED_COLOR = "#0b5fff"
 HOVER_COLOR = "#e8820c"
@@ -113,11 +113,13 @@ class SheetScene(QGraphicsScene):
             shadow.setZValue(-3)
         paper = self.addRect(QRectF(0, -h, w, h), QPen(QColor("#999999"), 0.2) if not self.print_mode else QPen(Qt.PenStyle.NoPen), QBrush(Qt.GlobalColor.white))
         paper.setZValue(-2)
-        order = {"HATCH": 0, "TABLE": 1, "BORDER": 1, "HIDDEN": 2, "VISIBLE": 3, "CENTER": 4, "DIMENSIONS": 5, "TEXT": 6}
+        order = {"HATCH": 0, "TABLE": 1, "BORDER": 1, "HIDDEN": 2, "VISIBLE": 3, "CENTER": 4, "DIMENSIONS": 5, "DANGLING": 5, "TEXT": 6}
         for prim in sorted(render.prims, key=lambda p: order.get(p.layer, 3)):
             item = self._item_for(prim)
             if item is None:
                 continue
+            if prim.owner in render.dangling:
+                item.setToolTip(f"懸置：{render.dangling[prim.owner]}")
             self._owner_group(prim).addToGroup(item)
 
     def _owner_group(self, prim: Prim) -> QGraphicsItemGroup:

@@ -38,6 +38,8 @@ def measure(dim: dict[str, Any]) -> float:
         return 2.0 * float(dim["radius"])
     if kind == "radius":
         return float(dim["radius"])
+    if kind == "callout":
+        return 2.0 * float(dim.get("radius") or 0.0)
     v, a, b = pts[0], pts[1], pts[2]
     a1 = math.atan2(a[1] - v[1], a[0] - v[0])
     a2 = math.atan2(b[1] - v[1], b[0] - v[0])
@@ -47,8 +49,12 @@ def measure(dim: dict[str, Any]) -> float:
 
 def dim_text(dim: dict[str, Any]) -> str:
     """The text shown: the measured value with its prefix/suffix, or the user's override (``<DIM>`` = the value)."""
-    value = _fmt(measure(dim))
     kind = dim["type"]
+    if kind == "callout":
+        override = dim.get("text")
+        lines = str(override).split(chr(10)) if isinstance(override, str) and override else dim.get("lines") or []
+        return chr(10).join(lines)
+    value = _fmt(measure(dim))
     shown = {"diameter": f"Ø{value}", "radius": f"R{value}", "angle": f"{value}°"}.get(kind, value)
     override = dim.get("text")
     if isinstance(override, str) and override:
@@ -138,6 +144,21 @@ def _circular(centre: Vec2, radius: float, place: Vec2, label: str, diameter: bo
     out.append(P.text(DIM, ((place[0] + end[0]) / 2, place[1] + TEXT_H * 0.35), label, height=TEXT_H, anchor="bc", owner=owner))
 
 
+def _callout(tip: Vec2, place: Vec2, lines: list[str], owner: str, out: list[Prim]) -> None:
+    """A leader from ``tip`` to ``place`` ending in a shoulder, with the text lines stacked above it."""
+    d = _sub(place, tip)
+    u = _unit(d) if math.hypot(*d) > 1e-9 else _unit((1.0, 1.0))
+    out.append(P.line(DIM, tip, place, owner=owner))
+    out.append(P.arrow_head(tip, (-u[0], -u[1]), ARROW, owner=owner))
+    width = max((P.text_width(line, TEXT_H) for line in lines), default=0.0) + 2.0
+    sign = 1.0 if u[0] >= 0 else -1.0
+    end = (place[0] + sign * width, place[1])
+    out.append(P.line(DIM, place, end, owner=owner))
+    mid_x = (place[0] + end[0]) / 2
+    for k, line in enumerate(reversed(lines)):
+        out.append(P.text(DIM, (mid_x, place[1] + TEXT_H * 0.35 + k * TEXT_H * 1.4), line, height=TEXT_H, anchor="bc", owner=owner))
+
+
 def _angular(vertex: Vec2, a: Vec2, b: Vec2, place: Vec2, label: str, owner: str, out: list[Prim]) -> None:
     radius = max(math.dist(vertex, place), 1.0)
     a1 = math.atan2(a[1] - vertex[1], a[0] - vertex[0])
@@ -180,6 +201,13 @@ def dim_prims(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: floa
             line_a, line_b = (a[0] + n[0] * off, a[1] + n[1] * off), (b[0] + n[0] * off, b[1] + n[1] * off)
         if math.dist(line_a, line_b) > 1e-6:
             _linear(a, b, line_a, line_b, label, owner, out)
+    elif kind == "callout":
+        target = to_paper(tuple(dim["pts"][0]))  # type: ignore[arg-type]
+        radius = float(dim.get("radius") or 0.0) * scale
+        d = _sub(place, target)
+        u = _unit(d)
+        tip = (target[0] + u[0] * radius, target[1] + u[1] * radius) if radius > 0 and math.hypot(*d) > radius else target
+        _callout(tip, place, label.split(chr(10)), owner, out)
     elif kind in ("diameter", "radius"):
         centre = to_paper(tuple(dim["pts"][0]))  # type: ignore[arg-type]
         _circular(centre, float(dim["radius"]) * scale, place, label, kind == "diameter", owner, out)

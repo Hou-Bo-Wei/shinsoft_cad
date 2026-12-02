@@ -56,6 +56,7 @@ DISPLAY_LABELS = {"hidden_removed": "移除隱藏線", "hidden_dashed": "隱藏�
 DIM_TYPES = ("horizontal", "vertical", "aligned", "diameter", "radius", "angle")
 DIM_LABELS = {
     "horizontal": "水平", "vertical": "垂直", "aligned": "對齊", "diameter": "直徑", "radius": "半徑", "angle": "角度",
+    "callout": "標註",
 }
 STANDARD_SCALES = (
     10.0, 5.0, 4.0, 2.5, 2.0, 1.0, 1 / 2, 1 / 2.5, 1 / 4, 1 / 5, 1 / 10, 1 / 20, 1 / 25, 1 / 50, 1 / 100, 1 / 200, 1 / 500,

@@ -21,6 +21,7 @@ from shincad.drawing.model import (
     view_scale,
 )
 from shincad.drawing.prims import Prim, SheetRender, Vec2
+from shincad.drawing.resolve import resolve_dimension, resolve_mark
 from shincad.drawing.source import ModelSource, source_for
 from shincad.drawing.views import ViewGeometry, compute_view
 
@@ -309,13 +310,24 @@ def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: 
         if view is None or view["id"] not in geometries or geometries[view["id"]].error:
             continue
         to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
-        result.prims.extend(replace(p, group=view["id"]) for p in dim_prims(dim, to_paper, scale))
+        effective, dangling = resolve_dimension(drawing, dim, view, source)
+        layer = "DANGLING" if dangling else None
+        if dangling:
+            result.dangling[f"dim:{dim['id']}"] = dangling
+        result.prims.extend(
+            replace(p, group=view["id"], **({"layer": layer} if layer else {})) for p in dim_prims(effective, to_paper, scale)
+        )
     for mark in drawing.get("marks", []):
         view = on_sheet.get(mark.get("view"))
         if view is None or view["id"] not in geometries or geometries[view["id"]].error:
             continue
         to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
-        result.prims.extend(replace(p, group=view["id"]) for p in mark_prims(mark, to_paper, scale))
+        effective, dangling = resolve_mark(drawing, mark, view, source)
+        if dangling:
+            result.dangling[f"mark:{mark['id']}"] = dangling
+        result.prims.extend(
+            replace(p, group=view["id"], **({"layer": "DANGLING"} if dangling else {})) for p in mark_prims(effective, to_paper, scale)
+        )
     for balloon in drawing.get("balloons", []):
         view = on_sheet.get(balloon.get("view"))
         if view is None or view["id"] not in geometries or geometries[view["id"]].error:

@@ -73,10 +73,10 @@
 | AI 助手（對話建模） | 右側工作窗格「AI 助手」分頁（「檢視 → 任務窗格」）。沒設金鑰時顯示提示與「開啟『AI 助手設定』」鈕；有金鑰時：上方是模型名稱與「新對話」，中間是對話（使用者藍色泡泡、助理白色泡泡，支援 Markdown 簡易格式：段落、清單、**粗體**、`程式碼`、程式碼區塊），助理的字邊收邊顯示；每次工具呼叫是一行小字（「✓ 新增特徵 方塊1」「✗ 新增特徵 孔失敗：原因」），點左邊的箭頭展開看參數與結果；下方是每回合與整段對話的 token 用量、目前選取了幾個項目、輸入框（Enter 送出、Shift+Enter 換行）與「送出」「停止」。助理用和介面完全相同的指令建模，樹與 3D 視窗邊做邊更新；**一個請求＝一個復原步驟「AI：…」**（Ctrl+Z 一次還原）。請求進行中，文件被鎖住（復原／重做／新增／開啟／草圖／特徵表單／特徵樹都停用，可以轉動視角），按「停止」或請求結束後解除；停止時已套用的變更保留（仍是一個復原步驟）。草圖或特徵表單開著時不能送出（會提示先結束）。3D 或特徵樹目前選取的面／邊／頂點／特徵會附在每個請求裡（含可直接用於特徵參數的 reference），所以可以說「把這個面打孔」「這幾條邊倒角」。網路／驗證／限流／過載等錯誤顯示紅色中文訊息與「重試」鈕（金鑰不會出現在畫面或記錄）。對話超過約 12 萬字元時，下一次送出前自動把較舊的工具結果與模型狀態縮成一行（保留你的訊息、助理的回覆與最近 2 輪）並在對話裡說明。開新檔案或開啟檔案、改設定都會讓對話重新開始（對話綁定文件） |
 | 工程圖：建立 | 「檔案 → 新建」第三顆「工程圖」鈕（先選零件／組合件檔，再選 A0～A4／橫直／第一角或第三角，自動放標準三視圖＋等角視）；零件視窗「檔案 → 從零件建立工程圖…」、組合件視窗「從組合件建立工程圖…」（未存檔會先存）。`.shdrw` 檔存模型的相對路徑與全部圖頁資料，開檔時模型改過會重算視圖。圖框＋標題欄（公司、名稱、圖號、材質、比例、日期、繪圖者，皆可在屬性欄編輯）＋ISO 5456-2 投影符號 |
 | 工程圖：視圖 | 「工程圖」分頁：模型視角（前後左右上下、等角，OCC HLR）、標準三視圖、投影視圖（點選父視圖，依第一／第三角往被點的那一側投影，與父視圖對齊拖曳）、剖面視圖（在父視圖點三下：線的兩端＋箭頭側，3 mm 間距 45° 剖面線）、細部放大圖（圓＋放置點，預設 2 倍）。每個視圖可改比例、顯示樣式（移除隱藏線／虛線顯示／線架構）、相切邊；模型改變後按「重建」重算 |
-| 工程圖：標註 | 模型項目（匯入零件草圖尺寸＋拉伸深度，落在各視圖上，可重複匯入、保留使用者移過的位置）；智慧型尺寸（水平／垂直／對齊／直徑／半徑／角度，依點選的圖元與放置位置推斷）；中心符號線（整圓）、中心線（兩圓心或兩平行線）；註解（多行文字）；零件號球（點組合件視圖的零組件）＋材料明細表（項次／名稱／數量／檔案）；尺寸、註解、號球可拖曳，雙擊改文字 |
+| 工程圖：標註 | 模型項目（匯入零件草圖尺寸（含邊距離）＋拉伸深度，落在各視圖上；**Wave N**：另匯入孔標註 `4X Ø6 通孔`／`Ø6 ▽10`（柱孔、錐孔多一行）、圓角 `R5`、倒角 `C2`／`1 x 45°`、薄殼壁厚、拔模角度、旋轉角度（<180°），這幾種每個特徵只放在第一個看得到真實大小的視圖；可重複匯入、保留使用者移過的位置）；智慧型尺寸（水平／垂直／對齊／直徑／半徑／角度，依點選的圖元與放置位置推斷）；中心符號線（整圓）、中心線（兩圓心或兩平行線）；註解（多行文字）；零件號球（點組合件視圖的零組件）＋材料明細表（項次／名稱／數量／檔案）；尺寸、註解、號球可拖曳，雙擊改文字；**尺寸會重新吸附（Wave N）**：模型項目與落在頂點／圓心上的手動尺寸、中心符號線會跟著模型改變自動更新位置與數值（重開檔也是），對應幾何消失時顯示成橄欖色「懸置」（提示文字、狀態列、特徵樹標示；可刪除、重新匯入模型項目，或在屬性欄按「重新吸附」） |
 | 工程圖：輸出 | 「輸出」分頁：PDF（向量，`QPdfWriter`，每頁依圖頁紙張大小，文字為輪廓）、DXF（R2000，圖層 BORDER／VISIBLE／HIDDEN／CENTER／DIMENSIONS／HATCH／TEXT／TABLE；尺寸拆成線、箭頭實心填色與文字） |
 | 工程圖：攤平佈線 | 組合件工程圖的「攤平佈線」鈕（`harness_view_add`）：新增一張圖頁，放平面展開的線束＋電線清單表（編號、規格、顏色、從、至、長度） |
-| 工程圖 AI 指令 | `drawing_info`、`drawing_properties`、`sheet_add/edit/delete`、`view_add/view_standard_add/view_projected_add/view_section_add/view_detail_add/view_edit/view_delete`、`dimension_import_model/dimension_add/edit/delete`、`center_mark_add`、`centerline_add`、`mark_delete`、`note_add/edit/delete`、`balloon_add/balloon_auto_add/balloon_edit/balloon_delete`、`bom_add`、`table_edit/delete`、`harness_view_add`、`drawing_export_dxf`（都標 `drawing_only`，零件／組合件的 AI 工具集看不到；工程圖視窗還沒有 AI 面板） |
+| 工程圖 AI 指令 | `drawing_info`、`drawing_properties`、`sheet_add/edit/delete`、`view_add/view_standard_add/view_projected_add/view_section_add/view_detail_add/view_edit/view_delete`、`dimension_import_model/dimension_add/edit/reattach/delete`、`center_mark_add`、`centerline_add`、`mark_delete`、`note_add/edit/delete`、`balloon_add/balloon_auto_add/balloon_edit/balloon_delete`、`bom_add`、`table_edit/delete`、`harness_view_add`、`drawing_export_dxf`（都標 `drawing_only`，零件／組合件的 AI 工具集看不到；工程圖視窗還沒有 AI 面板） |
 
 **還不能用：** 曲線導出的複製排列、「連動」的轉換圖元（轉換進來的幾何仍是固定的複本；尺寸用的外部參考才是連動的，兩者是不同機制，沒有合併）、樣條曲線與橢圓、交錯曲線、掃出引導線、放樣引導曲線與相切、組合件、工程圖。
 
@@ -120,10 +120,17 @@
 | M5-5 | 建模評測 | 腳本已寫、未執行（會花 API 費用） |
 | M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖、基準面結合、角度結合改良見 Wave M；組合件 AI 面板見 Wave L） |
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
-| M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；見 Wave J 備忘的限制） |
+| M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；見備忘的限制） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave N 實作備忘（工程圖尺寸升級）
+- **模型項目**（`drawing/feature_dims.py`，由 `model_items.model_dimensions` 呼叫）：用 `Part.traces`（特徵前後形狀）找出特徵做了什麼——孔取「移除的實體」的重心當孔中心（所以孔排列／鏡射的副本也算，`4X` 前綴＝實例數），圓角找新出現的圓柱面、倒角找新出現的平面（只認平面倒角）、薄殼找開口面的環形面、拔模找拔模後的平面。新增尺寸型別 `callout`（引線＋多行文字；`annotate._callout`），`DIM_TYPES`／`dimension_add` 的 enum 不變（AI 只能經 `dimension_import_model` 產生）。每個特徵只放在**第一個**同時「看得到真實大小」且「在 HLR 可見線裡找得到對應圓／弧／線」的視圖（`once=True`；草圖尺寸與拉伸深度維持舊行為：每個符合平面的視圖都放）。旋轉角度只處理單向、<180°、軸為草圖線；`edge_distance` 轉成對齊／水平／垂直尺寸（圓用最近／最遠邊或圓心）。
+- **重新吸附**：模型項目不再只靠匯入時存的座標——`drawing/resolve.py` 在每次 `render_sheet` 時用 `ref`（特徵＋草圖尺寸／參數／callout）向目前的零件重算 `fresh_items`（每個載入的零件快取在 `ModelSource.cache`），找不到就懸置。手動尺寸與中心符號線在建立時（`dimension_add`／`dimension_edit pts`／`center_mark_add`）若每個點都落在模型頂點（邊端點）或圓心上，就存 `attach.anchors`：每個 anchor 是 `kernel.references.edge_reference` 的邊選取器＋`at`（`end`＝沿 `dir` 方向的那一端、`center`＝圓心與半徑；`drawing/anchors.py`）。只要有一點不在頂點上就維持舊的純座標尺寸（舊 `.shdrw` 不受影響）。**渲染不寫文件**：存的座標是「基準」，顯示時尺寸線位置＝存的 `placement`＋點的位移平均（拖曳尺寸仍直接改 `placement`，匯入更新時一併換新基準）。懸置時用存的座標與數值畫出、圖層 `DANGLING`（橄欖色，DXF 也有此圖層）、`SheetRender.dangling[owner]` 帶原因；`dimension_reattach`（綁到最後顯示位置或給 `pts`）可救手動尺寸，模型項目請「重新匯入」（會清掉懸置的）。
+- **爆炸狀態視圖**（Wave M 加的 `assembly.explode`）：模型視角的 `exploded: true`（`view_add`／`view_standard_add`／`view_edit`，屬性欄「以爆炸狀態顯示」），投影／剖面／細部視圖跟隨來源視圖（`views.is_exploded`／`view_source`）；`source.exploded_source` 用 `explode_offsets`＋`exploded_poses` 重新擺零件，座標原點仍用組合狀態的包圍盒中心（切換時視圖不跳位置），零件號球的目標點也用爆炸後的位置。組合件沒有爆炸步驟時等於沒作用。
+- 測試：`tests/drawing/test_wave_n.py`（16）、`tests/gui/test_wave_n_ui.py`（4，真實 Qt 平台）；探測 `build/probe_wave_n.py`（板＋4X 孔＋圓角＋倒角→模型項目→改寬度與孔徑→跟著更新→刪倒角→懸置），截圖 `build/waveN_1_model_items.png`／`waveN_2_followed.png`／`waveN_3_dangling.png`。
+- **沒做／限制**：DXF 仍把尺寸拆成基本圖元（沒寫 `DIMENSION` 實體）；錨點只認頂點與圓心（邊中點、邊上任意點、曲線交點不認，所以標在這些位置的尺寸維持舊的座標型）；頂點的身分是「它所在的邊」，上游特徵改動該邊（例如刪掉倒角、圓角吃掉頂點）就會懸置；剖面／細部視圖上的手動尺寸幾乎不會吸附；組合件圖的尺寸不吸附；拔模只標註文字（`拔模 3°`，不是角度尺寸）、薄殼壁厚用水平尺寸量開口環的右側壁、只處理平面倒角與直線邊的圓角（圓邊圓角是環面，不處理）；孔標註的引線預設指向最外圈圓、不迴避其他尺寸（可拖曳）；沒用真實 CAD 零件驗證（只用測試用零件）。
 
 ### Wave K 實作備忘（打包）
 - **建置**：`packaging/shincad.spec` + `packaging/build.ps1`（只清 `build\pyinstaller` 與 `dist\ShinCAD`，`build\` 其他檔案保留；PyInstaller 訊息 `-WARN`）。入口是 `__main__` → `launcher.main`，所以凍結版也有啟動畫面（用 `build\probe_wave_k.py`（不進版控）在副螢幕啟動凍結版、不搶焦點，截圖 `build\waveK_frozen_splash.png`／`waveK_frozen.png` 驗證）。`collect_submodules("shincad")` 涵蓋以字串動態載入的外掛（`_plugins`、`core.commands._COMMAND_PROVIDERS`、`llm.claude_client` 的 `.claude_transport`）——這些載入失敗會被吞掉，所以自我測試的 `providers` 項目專門檢查指令與特徵型別真的註冊了。`anthropic`（`collect_submodules`，略過 bedrock／vertex／foundry）、`httpx2`、`httpcore2` 等隱含匯入都在 spec 裡；舊版「打包版載不到 Claude 套件」的問題已解。
@@ -143,7 +150,7 @@
 - 視圖座標＝模型 mm（x 向右、y 向上，原點＝模型包圍盒中心）；紙面座標 `pos + (p - offset) * scale`。第一角／第三角只差在投影視圖的方位對調。剖面保留箭頭側、切面用半空間盒裁切；細部放大圖是父視圖曲線裁切到圓內（不重新 HLR）。
 - GUI（`gui/drawing/`）：`controller.py`（文件、Session、復原）、`scene.py`（`SheetScene`／`DrawingView`，文字用 `QPainterPath` 輪廓）、`tools.py`（選取、各放置／標註工具）、`panels.py`（圖頁特徵樹、屬性欄、工具面板）、`window.py`、`pdf.py`、`setup_dialog.py`。`gui/windows.py` 的 `open_drawing_window`／`new_drawing_flow` 串接新建與「從零件建立工程圖」。
 - 測試：`tests/kernel/test_hlr.py`（4）、`tests/drawing/test_drawing_engine.py`（37）、`tests/drawing/test_picking.py`（6）、`tests/gui/test_drawing_window.py`（23，真實 Qt 平台，放副螢幕）；探測腳本 `build/probe_wave_j.py`（截圖 `build/waveJ_*.png`，PDF 轉 PNG `build/waveJ_plate_pdf.png`）。
-- 已知缺口：模型項目只匯入零件草圖尺寸（距離／水平／垂直／直徑／半徑／角度，沒有 `edge_distance`）與拉伸深度，沒有孔／圓角特徵尺寸，組合件尺寸只能手動標；手動尺寸存的是視圖座標，模型改變後不會重新吸附；剖面不支援偏移／轉折／對齊剖面；細部放大圖由父視圖曲線衍生；剖面線只有單一角度；PDF 文字是輪廓；DXF 尺寸拆成基本圖元（沒有 DIMENSION 實體）；攤平佈線表格欄位固定；工程圖視窗沒有 AI 面板；剖面視圖第一下點擊必須落在父視圖框（外加 2 mm）內。
+- 已知缺口（Wave N 已補：`edge_distance`、孔／圓角／倒角等模型項目、尺寸重新吸附）：組合件尺寸只能手動標（也不會重新吸附）；剖面不支援偏移／轉折／對齊剖面；細部放大圖由父視圖曲線衍生；剖面線只有單一角度；PDF 文字是輪廓；DXF 尺寸拆成基本圖元（沒有 DIMENSION 實體）；攤平佈線表格欄位固定；工程圖視窗沒有 AI 面板；剖面視圖第一下點擊必須落在父視圖框（外加 2 mm）內。
 
 ### Wave M 實作備忘（爆炸視圖、基準面結合、角度結合）
 - 角度結合（`assembly/solver.py` `_angle_residual`）：殘差改成幾何角 `atan2(|d1×d2|, d1·d2) − θ`（平面—直線則是線對面的角，`atan2(d1·d2, |d1×d2|)`），梯度到處長度 1，不再像 cos／sin 在 0°／180°（平面—直線是 90°）梯度為 0；目標剛好在錐頂（0°、180°）時改用平行／反向平行的向量方程式，自由度回報也正確（移除 2 個而不是 0 個）。值先化到 [0°, 180°]（`value` 超出範圍時等同其圓錐，和以前的 cos 一樣），參數名稱不變，舊檔照常載入。從錐頂起算的第一步方向由有限差分決定（任意但固定）；沒有「對角度取正負號」的表示，所以從 +30° 掃到 −30° 是鏡射回來而不是轉到另一側。`measure_angle` 供結合表單取初值。

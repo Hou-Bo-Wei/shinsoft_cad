@@ -11,7 +11,7 @@ from typing import Any
 import cadquery
 import numpy as np
 
-__all__ = ["ModelSource", "SourceComponent", "load_source", "source_for", "invalidate"]
+__all__ = ["ModelSource", "SourceComponent", "exploded_source", "load_source", "source_for", "invalidate"]
 
 Vec3 = tuple[float, float, float]
 
@@ -37,6 +37,11 @@ class ModelSource:
     assembly: Any = None
     error: str = ""
     deps: list[tuple[str, int, int]] = field(default_factory=list)
+    #: Derived data that is valid as long as this loaded model is (edge tables, resolved references, model items).
+    cache: dict = field(default_factory=dict, repr=False, compare=False)
+    #: View coordinates are measured from this point (default: the centre of the bounding box).
+    origin: Vec3 | None = None
+    exploded: bool = False
 
     @property
     def bbox(self) -> tuple[Vec3, Vec3]:
@@ -47,13 +52,15 @@ class ModelSource:
 
     @property
     def center(self) -> Vec3:
+        if self.origin is not None:
+            return self.origin
         lo, hi = self.bbox
         return ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2)
 
     @property
     def key(self) -> tuple:
         """Changes whenever a file the model depends on changes (used to invalidate view geometry)."""
-        return (self.kind, self.path, tuple(self.deps))
+        return (self.kind, self.path, tuple(self.deps), self.exploded)
 
 
 _cache: dict[str, ModelSource] = {}
@@ -116,6 +123,7 @@ def _load_assembly(path: str) -> ModelSource:
         return source
     source.assembly = assembly
     shapes, errors = component_shapes(assembly)
+    source.cache["local_shapes"] = shapes
     solids: list[cadquery.Shape] = []
     for component in assembly.components:
         source.deps.append(_stamp(component.part_path))
@@ -136,6 +144,41 @@ def _load_assembly(path: str) -> ModelSource:
         return source
     source.shape = cadquery.Compound.makeCompound(solids)
     return source
+
+
+def exploded_source(source: ModelSource) -> ModelSource:
+    """The assembly with its 爆炸視圖 steps applied (the same source when it has none or is not an assembly).
+
+    View coordinates keep the origin of the assembled model, so a view switched to the exploded state stays where it is.
+    """
+    assembly = source.assembly
+    if source.exploded or assembly is None or not assembly.explode.steps or source.shape is None:
+        return source
+    cached = source.cache.get("exploded")
+    if cached is not None:
+        return cached
+    from shincad.assembly import poses as P
+    from shincad.assembly.explode import explode_offsets, exploded_poses
+    from shincad.assembly.problem import world_shape
+
+    solved = {c.id: np.array(P.from_list(c.transform)) for c in assembly.components}
+    moved = exploded_poses(solved, explode_offsets(assembly, solved))
+    local = source.cache.get("local_shapes", {})
+    result = ModelSource("assembly", source.path, assembly=assembly, deps=source.deps, origin=source.center, exploded=True)
+    solids: list[cadquery.Shape] = []
+    for original in source.components:
+        shape = local.get(original.id)
+        if shape is None:
+            continue
+        world = world_shape(shape, moved[original.id])
+        box = world.BoundingBox()
+        result.components.append(
+            SourceComponent(original.id, original.name, original.path, world, ((box.xmin + box.xmax) / 2, (box.ymin + box.ymax) / 2, (box.zmin + box.zmax) / 2))
+        )
+        solids.append(world)
+    result.shape = cadquery.Compound.makeCompound(solids)
+    source.cache["exploded"] = result
+    return result
 
 
 def load_source(path: str, kind: str) -> ModelSource:

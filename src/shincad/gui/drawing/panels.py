@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -93,7 +94,12 @@ class DrawingTree(QTreeWidget):
                         add_views(item, view["id"])
                         for dim in drawing["dimensions"]:
                             if dim["view"] == view["id"]:
-                                self._add(item, "dim", dim["id"], f"{DIM_LABELS[dim['type']]}尺寸 {dim_text(dim)}", "dimension")
+                                effective, dangling = self.controller.effective_dimension(dim)
+                                label = f"{DIM_LABELS[dim['type']]}尺寸 {dim_text(effective).splitlines()[0] if dim_text(effective) else ''}"
+                                dim_item = self._add(item, "dim", dim["id"], label + ("（懸置）" if dangling else ""), "dimension")
+                                if dangling:
+                                    dim_item.setToolTip(0, dangling)
+                                    dim_item.setForeground(0, QBrush(QColor("#8a7a1e")))
                         for mark in drawing["marks"]:
                             if mark["view"] == view["id"]:
                                 self._add(item, "mark", mark["id"], "中心符號線" if mark["kind"] == "center_mark" else "中心線", "center_mark")
@@ -275,6 +281,13 @@ class PropertiesPanel(QWidget):
             orientation.activated.connect(lambda _i: self._run("view_edit", {"view_id": view_id, "orientation": orientation.currentData()}))
             self.fields["orientation"] = orientation
             form.addRow("視角", orientation)
+            if self.controller.source.assembly is not None:
+                exploded = QCheckBox("以爆炸狀態顯示")
+                exploded.setToolTip("使用組合件的爆炸視圖步驟；由它產生的投影、剖面、細部視圖會跟著")
+                exploded.setChecked(bool(view.get("exploded")))
+                exploded.clicked.connect(lambda checked: self._run("view_edit", {"view_id": view_id, "exploded": bool(checked)}))
+                self.fields["exploded"] = exploded
+                form.addRow(exploded)
         if view["kind"] != "harness":
             display = QComboBox()
             for key in DISPLAY_MODES:
@@ -303,7 +316,19 @@ class PropertiesPanel(QWidget):
         from shincad.drawing.model import item_by_id
 
         dim = item_by_id(drawing, "dimensions", dim_id)
-        form.addRow(QLabel(f"<b>{DIM_LABELS[dim['type']]}尺寸　{dim_text({**dim, 'text': ''})}</b>"))
+        effective, dangling = self.controller.effective_dimension(dim)
+        form.addRow(QLabel(f"<b>{DIM_LABELS[dim['type']]}尺寸　{dim_text({**effective, 'text': ''}).replace(chr(10), ' / ')}</b>"))
+        if dangling:
+            warning = QLabel(f"<span style='color:#8a7a1e'><b>懸置</b>：{dangling}</span>")
+            warning.setWordWrap(True)
+            self.fields["dangling"] = warning
+            form.addRow(warning)
+            if dim["type"] != "callout" and dim.get("source") != "model":
+                reattach = QPushButton("重新吸附")
+                reattach.setToolTip("綁到尺寸最後顯示位置上的模型頂點或圓心（也可刪除尺寸後重新標註）")
+                reattach.clicked.connect(lambda: self._run("dimension_reattach", {"dimension_id": dim_id}))
+                self.fields["reattach"] = reattach
+                form.addRow(reattach)
         form.addRow("取代文字", self._line("text", dim.get("text", ""), lambda text: self._run("dimension_edit", {"dimension_id": dim_id, "text": text}) if text != dim.get("text", "") else None))
         hint = QLabel("文字可用 <DIM> 代表量測值，例如 <DIM> 通孔")
         hint.setWordWrap(True)

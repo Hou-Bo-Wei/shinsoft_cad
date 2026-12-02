@@ -34,10 +34,12 @@ from shincad.drawing.model import (
     sheet_dimensions,
     view_scale,
 )
-from shincad.drawing.model_items import auto_placement, model_dimensions
+from shincad.drawing.anchors import attach_circle, attach_points
+from shincad.drawing.model_items import auto_placement, model_dimensions, ref_key
+from shincad.drawing.resolve import _shifted as shifted_placement
 from shincad.drawing.render import MARGIN_LEFT, MARGIN_OTHER, TITLE_HEIGHT, border_rect
 from shincad.drawing.source import ModelSource, source_for
-from shincad.drawing.views import compute_view, view_extent
+from shincad.drawing.views import compute_view, view_extent, view_source
 
 if TYPE_CHECKING:
     from shincad.core.document import Document
@@ -115,7 +117,7 @@ def _children(drawing: dict[str, Any], view_id: str) -> list[dict[str, Any]]:
 
 
 def _extent_paper(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> tuple[float, float]:
-    w, h = view_extent(source, resolve_frame(drawing, view))
+    w, h = view_extent(view_source(drawing, view, source), resolve_frame(drawing, view))
     s = view_scale(drawing, view)
     return (w * s, h * s)
 
@@ -242,6 +244,15 @@ def _cmd_sheet_delete(document: "Document", params: dict) -> dict:
 # views
 
 
+def _check_exploded(drawing: dict[str, Any], params: dict, fields: dict[str, Any]) -> None:
+    """Copy the 「以爆炸狀態顯示」 option into a new model view's fields (assembly drawings only)."""
+    if not params.get("exploded"):
+        return
+    if _source(drawing, need_shape=False).assembly is None:
+        raise CommandError("只有組合件工程圖可以用爆炸狀態顯示")
+    fields["exploded"] = True
+
+
 def _cmd_view_add(document: "Document", params: dict) -> dict:
     drawing = _drawing(document)
     sheet = _sheet(drawing, params.get("sheet_id"))
@@ -254,6 +265,7 @@ def _cmd_view_add(document: "Document", params: dict) -> dict:
     }
     if params.get("scale") is not None:
         fields["scale"] = _scale_value(params["scale"])
+    _check_exploded(drawing, params, fields)
     view = _new_view(document, drawing, sheet, "model", **fields)
     if params.get("position") is not None:
         view["position"] = _point(params["position"], "position")
@@ -292,10 +304,12 @@ def _cmd_view_standard_add(document: "Document", params: dict) -> dict:
     sheet["scale"] = scale
     first = drawing.get("projection", "first") == "first"
     display = params.get("display", "hidden_removed")
-    front = _new_view(document, drawing, sheet, "model", orientation="front", name="前視", scale=None, display=display)
+    flags: dict[str, Any] = {}
+    _check_exploded(drawing, params, flags)
+    front = _new_view(document, drawing, sheet, "model", orientation="front", name="前視", scale=None, display=display, **flags)
     top = _new_view(document, drawing, sheet, "projected", parent=front["id"], direction="down" if first else "up", name="上視", display=display)
     right = _new_view(document, drawing, sheet, "projected", parent=front["id"], direction="left" if first else "right", name="右視", display=display)
-    iso = _new_view(document, drawing, sheet, "model", orientation="iso", name="等角視", display=display) if with_iso else None
+    iso = _new_view(document, drawing, sheet, "model", orientation="iso", name="等角視", display=display, **flags) if with_iso else None
     fw, fh = _extent_paper(drawing, front, source)
     tw, th = _extent_paper(drawing, top, source)
     rw, rh = _extent_paper(drawing, right, source)
@@ -436,6 +450,14 @@ def _cmd_view_edit(document: "Document", params: dict) -> dict:
         if view["kind"] != "detail":
             raise CommandError("只有細部放大圖有放大圓")
         view["detail"] = {"center": _point(params["detail_circle"]["center"], "center"), "radius": float(params["detail_circle"]["radius"])}
+    if params.get("exploded") is not None:
+        if view["kind"] != "model":
+            raise CommandError("投影、剖面與細部視圖跟隨來源視圖的爆炸狀態，請改來源的模型視角")
+        if params["exploded"] and source_for(drawing).assembly is None:
+            raise CommandError("只有組合件工程圖可以用爆炸狀態顯示")
+        view["exploded"] = bool(params["exploded"])
+        if not view["exploded"]:
+            view.pop("exploded")
     if params.get("position") is not None:
         view["position"] = _point(params["position"], "position")
     _enforce_alignment(drawing, view)
@@ -467,7 +489,7 @@ def _view_box(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource
     return box or (-10.0, -10.0, 10.0, 10.0)
 
 
-_PTS_NEEDED = {"horizontal": 2, "vertical": 2, "aligned": 2, "diameter": 1, "radius": 1, "angle": 3}
+_PTS_NEEDED = {"horizontal": 2, "vertical": 2, "aligned": 2, "diameter": 1, "radius": 1, "angle": 3, "callout": 1}
 
 
 def _cmd_dimension_import_model(document: "Document", params: dict) -> dict:
@@ -486,19 +508,24 @@ def _cmd_dimension_import_model(document: "Document", params: dict) -> dict:
             continue
         fresh = model_dimensions(drawing, view, source)
         existing = {
-            (d["ref"]["feature"], d["ref"].get("constraint") or d["ref"].get("param")): d
+            ref_key(d["ref"]): d
             for d in dimensions
             if d.get("view") == view["id"] and d.get("source") == "model" and isinstance(d.get("ref"), dict)
         }
         seen: set[tuple] = set()
         for dim in fresh:
-            key = (dim["ref"]["feature"], dim["ref"].get("constraint") or dim["ref"].get("param"))
+            key = ref_key(dim["ref"])
             seen.add(key)
             old = existing.get(key)
             if old is not None:
-                old.update({"type": dim["type"], "pts": dim["pts"], "radius": dim.get("radius")})
-                if old["type"] not in ("diameter", "radius"):
-                    old.pop("radius", None)
+                # keep where the user put it: the placement moves with the geometry, then the baseline is renewed
+                old["placement"] = shifted_placement(old["placement"], old["pts"], dim["pts"])
+                old.update({"type": dim["type"], "pts": dim["pts"]})
+                for field_name in ("radius", "lines"):
+                    if dim.get(field_name) is None:
+                        old.pop(field_name, None)
+                    else:
+                        old[field_name] = dim[field_name]
                 updated += 1
             else:
                 dimensions.append({"id": document.new_id("dim"), "view": view["id"], "source": "model", "text": "", **dim})
@@ -536,8 +563,27 @@ def _cmd_dimension_add(document: "Document", params: dict) -> dict:
         stacks["top"] = stacks["bottom"] = stacks["right"] = stacks["left"] = stacks["aligned"] = existing
         stacks["circ"] = existing
         dim["placement"] = auto_placement(dim, box, view_scale(drawing, view), stacks)
+    _attach(drawing, view, dim)
     drawing["dimensions"].append(dim)
-    return {"dimension_id": dim["id"], "value": round(measure(dim), 6)}
+    return {"dimension_id": dim["id"], "value": round(measure(dim), 6), "attached": "attach" in dim}
+
+
+def _attach(drawing: dict[str, Any], view: dict[str, Any], dim: dict[str, Any]) -> bool:
+    """Tie the points of a manual dimension to the model vertices / circle centres they lie on (all or nothing)."""
+    dim.pop("attach", None)
+    source = source_for(drawing)
+    if source.part is None or source.shape is None or view.get("kind") in ("harness",):
+        return False
+    frame = resolve_frame(drawing, view)
+    if dim["type"] in ("diameter", "radius"):
+        anchor = attach_circle(source, frame, tuple(dim["pts"][0]), float(dim["radius"]))  # type: ignore[arg-type]
+        anchors = [anchor] if anchor is not None else None
+    else:
+        anchors = attach_points(source, frame, [tuple(p) for p in dim["pts"]])  # type: ignore[misc]
+    if anchors is None:
+        return False
+    dim["attach"] = {"anchors": anchors}
+    return True
 
 
 def _cmd_dimension_edit(document: "Document", params: dict) -> dict:
@@ -553,6 +599,31 @@ def _cmd_dimension_edit(document: "Document", params: dict) -> dict:
             raise CommandError(f"{dim['type']} 尺寸需要 {_PTS_NEEDED[dim['type']]} 個點")
         dim["pts"] = pts
         dim["source"] = "manual"
+        dim.pop("ref", None)
+        _attach(drawing, _lookup(drawing, "views", dim["view"]), dim)
+    return {"dimension_id": dim["id"], "value": round(measure(dim), 6)}
+
+
+def _cmd_dimension_reattach(document: "Document", params: dict) -> dict:
+    """Re-pick a dangling dimension: attach it to the geometry now lying at ``pts`` (default: where it was last drawn)."""
+    drawing = _drawing(document)
+    dim = _lookup(drawing, "dimensions", params["dimension_id"])
+    view = _lookup(drawing, "views", dim["view"])
+    if dim.get("type") == "callout":
+        raise CommandError("孔、倒角等標註請用「匯入模型項目」重新產生")
+    probe = {**dim}
+    if params.get("pts") is not None:
+        probe["pts"] = [_point(p, "pts 的每個點") for p in params["pts"]]
+        if len(probe["pts"]) != _PTS_NEEDED[dim["type"]]:
+            raise CommandError(f"{dim['type']} 尺寸需要 {_PTS_NEEDED[dim['type']]} 個點")
+    if params.get("radius") is not None:
+        probe["radius"] = float(params["radius"])
+    if not _attach(drawing, view, probe):
+        raise CommandError("在這個位置找不到模型的頂點或圓心，無法重新吸附；請用 pts 指定視圖上的點")
+    dim.update({"pts": probe["pts"], "attach": probe["attach"], "source": "manual"})
+    if "radius" in probe:
+        dim["radius"] = probe["radius"]
+    dim.pop("ref", None)
     return {"dimension_id": dim["id"], "value": round(measure(dim), 6)}
 
 
@@ -575,6 +646,11 @@ def _cmd_center_mark_add(document: "Document", params: dict) -> dict:
     def add(centre: list[float], radius: float) -> None:
         if not exists(centre):
             mark = {"id": document.new_id("mark"), "view": view["id"], "kind": "center_mark", "center": centre, "radius": radius}
+            model = source_for(drawing)
+            if model.part is not None and model.shape is not None:
+                anchor = attach_circle(model, resolve_frame(drawing, view), (centre[0], centre[1]), radius)
+                if anchor is not None:
+                    mark["attach"] = {"anchors": [anchor]}
             marks.append(mark)
             added.append(mark["id"])
 
@@ -655,7 +731,9 @@ def _bom_item_for(source: ModelSource, path: str) -> int | None:
 
 def _component_target(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource, component) -> list[float]:  # type: ignore[no-untyped-def]
     frame = resolve_frame(drawing, view)
-    x, y = frame.to_view(component.center, source.center)
+    shown = view_source(drawing, view, source)  # the exploded view shows the components where the explosion put them
+    placed = next((c for c in shown.components if c.id == component.id), component)
+    x, y = frame.to_view(placed.center, shown.center)
     return [x, y]
 
 
@@ -850,6 +928,7 @@ def _specs() -> list[CommandSpec]:
             _schema(
                 "orientation", sheet_id=_SHEET_ID, orientation={"type": "string", "enum": list(ORIENTATIONS)}, position=_POSITION,
                 scale=_SCALE, display=_DISPLAY, tangent={"type": "boolean", "description": "是否顯示相切邊線"}, name={"type": "string"},
+                exploded={"type": "boolean", "description": "以爆炸狀態顯示（只用於組合件工程圖；採用組合件的爆炸視圖步驟；投影、剖面、細部視圖跟隨來源視圖）"},
             ),
             _cmd_view_add,
         ),
@@ -860,6 +939,7 @@ def _specs() -> list[CommandSpec]:
             "標準三視圖",
             _schema(
                 sheet_id=_SHEET_ID, scale=_SCALE, with_iso={"type": "boolean", "description": "是否加等角視（預設 true）"}, display=_DISPLAY,
+                exploded={"type": "boolean", "description": "以爆炸狀態顯示（只用於組合件工程圖；採用組合件的爆炸視圖步驟；投影、剖面、細部視圖跟隨來源視圖）"},
             ),
             _cmd_view_standard_add,
         ),
@@ -899,16 +979,19 @@ def _specs() -> list[CommandSpec]:
             _schema(
                 "view_id", view_id=_VIEW_ID, position=_POSITION, scale=_SCALE, display=_DISPLAY, tangent={"type": "boolean"},
                 name={"type": "string"}, orientation={"type": "string", "enum": list(ORIENTATIONS)}, flip={"type": "boolean"},
-                section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
+section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
                 detail_circle={"type": "object", "properties": {"center": _VEC2, "radius": {"type": "number", "exclusiveMinimum": 0}}, "required": ["center", "radius"]},
+                exploded={"type": "boolean", "description": "以爆炸狀態顯示（只用於組合件工程圖；採用組合件的爆炸視圖步驟；投影、剖面、細部視圖跟隨來源視圖）"},
             ),
             _cmd_view_edit,
         ),
         spec("view_delete", "刪除視圖（含由它產生的投影、剖面、細部視圖，以及這些視圖上的尺寸與符號）。", "刪除視圖", _schema("view_id", view_id=_VIEW_ID), _cmd_view_delete),
         spec(
             "dimension_import_model",
-            "模型項目：把零件草圖的尺寸（距離、水平／垂直距離、直徑、半徑、角度）與伸長深度匯入視圖——只匯入落在該視圖平面上的草圖。"
-            "view_id 省略＝所有模型／投影視圖。再次匯入會更新既有的模型尺寸（保留位置），已不存在的刪除。",
+            "模型項目：把零件草圖的尺寸（距離、水平／垂直距離、直徑、半徑、角度、邊距離）與伸長深度匯入視圖——只匯入落在該視圖平面上的草圖；"
+            "另外匯入孔標註（Ø6 通孔、Ø6 ▽10、柱孔／錐孔第二行，孔排列時加 4X）、圓角半徑 R3、倒角 C1 或 1 x 45°、薄殼壁厚、拔模角度——"
+            "這幾種每個特徵只放在第一個能看到真實大小的視圖。view_id 省略＝所有模型／投影視圖。"
+            "匯入的尺寸會隨模型變動自動更新位置與數值；對應特徵被刪除時顯示為「懸置」（橄欖色）。再次匯入會更新既有的模型尺寸（保留位置），已不存在的刪除。",
             "模型項目",
             _schema(view_id=_VIEW_ID),
             _cmd_dimension_import_model,
@@ -930,6 +1013,14 @@ def _specs() -> list[CommandSpec]:
             "dimension_edit", "修改尺寸：placement 移動尺寸線／文字；text 取代文字（<DIM> 代表量測值，空字串＝還原）；pts 改量測點。", "編輯尺寸",
             _schema("dimension_id", dimension_id={"type": "string"}, placement=_VEC2, text={"type": "string"}, pts={"type": "array", "items": _VEC2}),
             _cmd_dimension_edit,
+        ),
+        spec(
+            "dimension_reattach",
+            "重新吸附：把「懸置」（參照的模型邊已不存在）的尺寸重新綁到模型。pts 省略＝綁到尺寸最後顯示位置上的頂點／圓心；"
+            "也可用 pts（視圖模型座標）指定新的量測點。孔標註等模型項目請改用 dimension_import_model。",
+            "重新吸附尺寸",
+            _schema("dimension_id", dimension_id={"type": "string"}, pts={"type": "array", "items": _VEC2}, radius={"type": "number", "exclusiveMinimum": 0}),
+            _cmd_dimension_reattach,
         ),
         spec("dimension_delete", "刪除尺寸。", "刪除尺寸", _schema("dimension_id", dimension_id={"type": "string"}), _cmd_dimension_delete),
         spec(

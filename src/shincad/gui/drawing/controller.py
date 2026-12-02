@@ -94,6 +94,16 @@ class DrawingController(QObject):
     def window_title(self) -> str:
         return f"ShinCAD 工程圖 - {self.display_name}{'*' if self.is_dirty else ''}"
 
+    def effective_dimension(self, dim: dict) -> tuple[dict, str]:
+        """The dimension as it is drawn now (followed the model) and the 懸置 reason, if any."""
+        from shincad.drawing.model import item_by_id
+        from shincad.drawing.resolve import resolve_dimension
+
+        try:
+            return resolve_dimension(self.drawing, dim, item_by_id(self.drawing, "views", dim["view"]), self.source)
+        except Exception:  # noqa: BLE001  (a label must never break the tree)
+            return dim, ""
+
     def render(self, sheet_id: str | None = None):  # type: ignore[no-untyped-def]
         with self.busy.guard():
             return render_sheet(self.drawing, sheet_id)

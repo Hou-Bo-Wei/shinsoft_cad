@@ -469,6 +469,10 @@ class DrawingWindow(QMainWindow):
                 self.view.fit_sheet()
             for problem in self.render.problems[:1]:
                 self.statusBar().showMessage(problem, 10000)
+            if self.render.dangling and not self.render.problems:
+                self.statusBar().showMessage(
+                    f"有 {len(self.render.dangling)} 個尺寸或符號懸置（模型中對應的幾何已不存在，以橄欖色顯示）：{next(iter(self.render.dangling.values()))}", 10000
+                )
             self._source_key = self.controller.source.key
             self._refresh_state()
         finally:
@@ -533,7 +537,8 @@ class DrawingWindow(QMainWindow):
 
     def rebuild(self) -> None:
         self.controller.recompute()
-        self.statusBar().showMessage("已重新計算", 3000)
+        dangling = len(self.render.dangling) if self.render is not None else 0
+        self.statusBar().showMessage("已重新計算" + (f"；{dangling} 個尺寸或符號懸置（橄欖色，可刪除或重新吸附）" if dangling else ""), 8000 if dangling else 3000)
 
     # -- files ---------------------------------------------------------------------------------------------------------------
 

@@ -15,7 +15,7 @@ from shincad.core.session import Session  # noqa: E402
 from shincad.sketch.model import Sketch  # noqa: E402
 from shincad.sketch.plane import SketchPlane  # noqa: E402
 
-__all__ = ["make_assembly_file", "make_dimensioned_plate", "make_harness_assembly", "make_part_file"]
+__all__ = ["make_assembly_file", "make_dimensioned_plate", "make_featured_plate", "make_harness_assembly", "make_part_file"]
 
 
 def make_dimensioned_plate(path: Path, *, width: float = 100.0, depth: float = 60.0, thickness: float = 10.0) -> Path:
@@ -35,6 +35,66 @@ def make_dimensioned_plate(path: Path, *, width: float = 100.0, depth: float = 6
         holes.add_constraint("diameter", [circle], 10.0)
     hid = _add(session, part_id, "sketch", {"sketch": holes.to_dict()})
     _add(session, part_id, "extrude", {"sketch": hid, "depth": thickness, "mode": "cut"})
+    save_document(document, path)
+    return path
+
+
+def make_featured_plate(
+    path: Path,
+    *,
+    width: float = 100.0,
+    depth: float = 60.0,
+    thickness: float = 10.0,
+    hole_diameter: float = 6.0,
+    hole_type: str = "simple",
+    fillet: float | None = 5.0,
+    chamfer: float | None = 2.0,
+) -> Path:
+    """A plate with a 2 x 2 pattern of one hole (4X), R fillets on its corners and a chamfer on the front top edge."""
+    from shincad.kernel import references as refs
+    from shincad.kernel.topology import list_edges, list_faces
+
+    document = Document(name="featured")
+    session = Session(document)
+    part_id = session.execute("part_create", {"name": "featured"}).data["part_id"]
+    part = document.parts[0]
+    sketch = Sketch(SketchPlane.named("top"))
+    sketch.add_rectangle(0, 0, width, depth)
+    sid = _add(session, part_id, "sketch", {"sketch": sketch.to_dict()})
+    _add(session, part_id, "extrude", {"sketch": sid, "depth": thickness, "mode": "add"})
+    top = max((f for f in list_faces(part.shape) if f.surface_type == "plane"), key=lambda f: f.center[2])
+    hole_params = {
+        "face": {"kind": "face", "selector": refs.face_reference(part.shape, top.index)},
+        "points": [[width * 0.2, depth * 0.25]],
+        "diameter": hole_diameter,
+        "end": "through_all",
+        "hole_type": hole_type,
+    }
+    if hole_type == "counterbore":
+        hole_params.update({"end": "blind", "depth": thickness - 2, "cbore_diameter": hole_diameter * 2, "cbore_depth": 3})
+    hole_id = _add(session, part_id, "hole", hole_params)
+    _add(
+        session, part_id, "linear_pattern",
+        {
+            "features": [hole_id], "direction": {"kind": "datum_axis", "name": "x"}, "spacing": width * 0.6, "count": 2,
+            "direction2": {"kind": "datum_axis", "name": "y"}, "spacing2": depth * 0.5, "count2": 2,
+        },
+    )
+    if fillet:
+        corners = [
+            e for e in list_edges(part.shape)
+            if e.curve_type == "line" and e.direction and abs(abs(e.direction[2]) - 1) < 1e-6
+            and min(abs(e.center[0]), abs(e.center[0] - width)) < 1e-6 and min(abs(e.center[1]), abs(e.center[1] - depth)) < 1e-6
+        ]
+        assert len(corners) == 4
+        _add(session, part_id, "fillet", {"edges": [{"kind": "edge", "selector": refs.edge_reference(part.shape, e.index)} for e in corners], "radius": fillet})
+    if chamfer:
+        front = [
+            e for e in list_edges(part.shape)
+            if e.curve_type == "line" and e.direction and abs(abs(e.direction[0]) - 1) < 1e-6 and abs(e.center[1]) < 1e-6 and abs(e.center[2] - thickness) < 1e-6
+        ]
+        assert len(front) == 1
+        _add(session, part_id, "chamfer", {"edges": [{"kind": "edge", "selector": refs.edge_reference(part.shape, front[0].index)}], "distance": chamfer})
     save_document(document, path)
     return path
 

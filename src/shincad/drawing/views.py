@@ -11,11 +11,11 @@ import cadquery
 
 from shincad.drawing import geom2d
 from shincad.drawing.model import item_by_id, resolve_frame, section_arrow
-from shincad.drawing.source import ModelSource
+from shincad.drawing.source import ModelSource, exploded_source
 from shincad.kernel.errors import KernelError
 from shincad.kernel.hlr import Curve, Frame, hlr_project
 
-__all__ = ["ViewGeometry", "clear_cache", "compute_view", "view_extent"]
+__all__ = ["ViewGeometry", "clear_cache", "compute_view", "is_exploded", "view_extent", "view_source"]
 
 Vec2 = tuple[float, float]
 Vec3 = tuple[float, float, float]
@@ -65,10 +65,27 @@ def _r(values) -> tuple:  # type: ignore[no-untyped-def]
     return tuple(round(float(v), 6) for v in values)
 
 
+def is_exploded(drawing: dict[str, Any], view: dict[str, Any]) -> bool:
+    """Whether the view shows the assembly in its exploded state (a derived view follows its parent)."""
+    seen = 0
+    while view is not None and seen < 20:
+        if view.get("exploded"):
+            return True
+        parent = view.get("parent")
+        view = next((v for v in drawing.get("views", []) if v["id"] == parent), None) if parent else None  # type: ignore[assignment]
+        seen += 1
+    return False
+
+
+def view_source(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> ModelSource:
+    """The model as ``view`` shows it: assembled, or exploded when the view asks for it."""
+    return exploded_source(source) if source.assembly is not None and is_exploded(drawing, view) else source
+
+
 def view_key(drawing: dict[str, Any], view: dict[str, Any]) -> tuple:
     kind = view.get("kind", "model")
     frame = resolve_frame(drawing, view)
-    base = (kind, _r(frame.eye), _r(frame.right), _r(frame.up))
+    base = (kind, _r(frame.eye), _r(frame.right), _r(frame.up), is_exploded(drawing, view))
     if kind == "section":
         s = view["section"]
         return base + (_r(s["p1"]), _r(s["p2"]), bool(s.get("flip")), view["parent"], view_key(drawing, item_by_id(drawing, "views", view["parent"])))
@@ -139,12 +156,14 @@ def _face_chains(cut: cadquery.Shape, point: Vec3, normal: Vec3, frame: Frame, o
 def compute_view(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> ViewGeometry:
     """The (cached) geometry of ``view``; a failure comes back as an empty geometry with ``error`` set."""
     frame = resolve_frame(drawing, view)
+    key_source = source
+    source = view_source(drawing, view, source)
     origin = source.center
     if view.get("kind") == "harness":
         return _harness_geometry(source, frame, origin)
     if source.shape is None:
         return ViewGeometry(frame, origin, error=source.error or "沒有模型")
-    key = (source.key, view_key(drawing, view))
+    key = (key_source.key, view_key(drawing, view))
     hit = _cache.get(key)
     if hit is not None:
         _cache.move_to_end(key)

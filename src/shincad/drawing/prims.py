@@ -22,6 +22,7 @@ LAYERS = {
     "HATCH": ("剖面線", 5),
     "TEXT": ("文字", 2),
     "TABLE": ("表格", 7),
+    "DANGLING": ("懸置尺寸", 52),  # 懸置: the geometry a dimension was attached to is gone (olive)
 }
 
 
@@ -94,6 +95,8 @@ class SheetRender:
     view_boxes: dict[str, tuple[float, float, float, float]] = field(default_factory=dict)
     #: Zh-TW problems met while rendering (a view that failed, a missing model ...).
     problems: list[str] = field(default_factory=list)
+    #: owner ("dim:dim3") -> zh-TW reason, for dimensions / marks whose model geometry can no longer be found.
+    dangling: dict[str, str] = field(default_factory=dict)
 
     def by_layer(self) -> dict[str, list[Prim]]:
         out: dict[str, list[Prim]] = {}
