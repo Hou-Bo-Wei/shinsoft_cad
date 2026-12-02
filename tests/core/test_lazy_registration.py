@@ -143,7 +143,7 @@ def test_list_feature_types_in_fresh_interpreter():
     assert rc == 0, err
     assert _line(out, "NAMES") == (
         "['box', 'cylinder', 'ref_plane', 'ref_axis', 'fillet', 'chamfer', 'hole', 'shell', 'draft', "
-        "'linear_pattern', 'circular_pattern', 'mirror', 'cpoint', 'rpoint', 'sketch', 'extrude', 'revolve', 'sweep', 'loft']"
+        "'linear_pattern', 'circular_pattern', 'mirror', 'cpoint', 'rpoint', 'sketch', 'extrude', 'revolve', 'sweep', 'loft', 'curve_pattern', 'sketch_pattern']"
     )
 
 
@@ -176,8 +176,8 @@ def test_app_path_registers_sketch_features_and_loads_a_document(sketch_asset):
     assert rc == 0, err
     assert _line(out, "EAGER") == "True"
     assert _line(out, "REGISTERED") == (
-        "['box', 'chamfer', 'circular_pattern', 'cpoint', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', "
-        "'linear_pattern', 'loft', 'mirror', 'ref_axis', 'ref_plane', 'revolve', 'rpoint', 'shell', 'sketch', 'sweep']"
+        "['box', 'chamfer', 'circular_pattern', 'cpoint', 'curve_pattern', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', "
+        "'linear_pattern', 'loft', 'mirror', 'ref_axis', 'ref_plane', 'revolve', 'rpoint', 'shell', 'sketch', 'sketch_pattern', 'sweep']"
     )
     assert _line(out, "STATES") == "['ok', 'ok']"
     assert _line(out, "VOLUME") == "500.0"
@@ -196,6 +196,7 @@ def test_ensure_loaded_is_idempotent():
     assert names == [
         "box", "cylinder", "ref_plane", "ref_axis", "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "cpoint", "rpoint", "sketch", "extrude", "revolve", "sweep", "loft",
+        "curve_pattern", "sketch_pattern",
     ]
     assert sys.modules["shincad.sketch"] is module
 
