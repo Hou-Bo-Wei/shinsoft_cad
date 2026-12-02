@@ -27,9 +27,9 @@ from PySide6.QtWidgets import (
 
 from shincad.gui.icons import icon
 from shincad.gui.sketch.tools import Option, Tool
-from shincad.sketch.model import CONSTRAINT_SPECS
+from shincad.gui.sketch.workspace import relation_label
 
-HINT_NO_SELECTION = "選取圖元後，可在下方加入限制條件。"
+HINT_NO_SELECTION = "選取圖元後，可在下方加入限制條件。按住 Ctrl 可連續選取多個（含模型邊線、頂點、其他草圖）。"
 
 #: Property fields by form mode: (key, label, unit).
 FORM_FIELDS = {
@@ -304,7 +304,7 @@ class SketchPanel(QWidget):
     def set_constraints(self, items: list[tuple[str, tuple[str, ...]]], selected: int) -> None:
         self.list.clear()
         for name, refs in items:
-            item = QListWidgetItem(icon(name), CONSTRAINT_SPECS[name].label)
+            item = QListWidgetItem(icon(name), relation_label(name))
             item.setData(Qt.ItemDataRole.UserRole, (name, refs))
             self.list.addItem(item)
         if items:

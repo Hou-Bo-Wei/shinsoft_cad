@@ -31,6 +31,8 @@ from shincad.sketch.model import Arc, Circle, Line
 
 #: Pixels of pointer travel before a press turns into a drag.
 DRAG_THRESHOLD_PX = 3.0
+#: A Ctrl+click that moves less than this is still a click.
+CTRL_CLICK_SLOP_PX = 7.0
 #: Pixel radius of a constraint label's hit area (labels sit further out than the pick tolerance).
 LABEL_HIT_PX = 7.0
 #: Angle step of Shift-snapping while drawing a line.
@@ -86,6 +88,8 @@ class Tool:
     label = ""
     #: Settings shown in the panel (see :class:`Option`).
     option_defs: tuple[Option, ...] = ()
+    #: A drawing tool: Ctrl+click while it is idle selects (SolidWorks multi-select) instead of drawing.
+    ctrl_selects = False
 
     def __init__(self, ws: SketchWorkspace) -> None:
         self.ws = ws
@@ -156,8 +160,9 @@ class Tool:
     def click(self, p: Pointer) -> None:
         pass
 
-    def double_click(self, p: Pointer) -> None:
-        pass
+    def double_click(self, p: Pointer) -> bool | None:
+        """React to a double click; ``False`` says it meant nothing here and counts as a plain click."""
+        return None
 
     def move(self, p: Pointer) -> None:
         pass
@@ -194,6 +199,8 @@ class Tool:
 
 class _TwoStepTool(Tool):
     """Shared part of the click-click drawing tools."""
+
+    ctrl_selects = True
 
     def __init__(self, ws: SketchWorkspace) -> None:
         super().__init__(ws)
@@ -433,6 +440,7 @@ class ArcTool(Tool):
 
     name = "arc"
     label = "圓弧"
+    ctrl_selects = True
 
     def __init__(self, ws: SketchWorkspace) -> None:
         super().__init__(ws)
@@ -554,10 +562,18 @@ class SelectTool(Tool):
     # -- picking ----------------------------------------------------------------------
 
     def _at(self, p: Pointer) -> str | None:
-        """Point, else constraint label/dimension, else entity under the pointer."""
+        """Point, else constraint label/dimension, else entity under the pointer.
+
+        With Ctrl (multi-select for relations) the geometry beats the small relation glyphs that
+        sit on the middle of lines: a glyph is only taken when nothing else is there.
+        """
         point = pick(self.ws.sketch, p.pos, p.tol, ("point",))
         if point is not None:
             return point
+        if p.ctrl:
+            entity = pick(self.ws.sketch, p.pos, p.tol)
+            if entity is not None:
+                return entity
         label = self.ws.label_hit(p.pos, LABEL_HIT_PX * p.mm_per_px, p.mm_per_px)
         if label is not None:
             return label
@@ -575,14 +591,14 @@ class SelectTool(Tool):
         if self._dragging or self._press is not None:
             return
         self.ws.hover = self._at(p)
-        # Shift offers the model's geometry (edges, vertices, origin, planes...) for constraints
+        # Ctrl/Shift offer the model's geometry (edges, vertices, origin, planes, other sketches...)
         self.ws.hover_external = (
-            self.ws.pick_external(p.pos, p.tol) if p.shift and self.ws.hover is None else None
+            self.ws.pick_external(p.pos, p.tol) if (p.shift or p.ctrl) and self.ws.hover is None else None
         )
 
     def click(self, p: Pointer) -> None:
         target = self._at(p)
-        if target is None and p.shift:
+        if target is None and (p.shift or p.ctrl):
             item = self.ws.pick_external(p.pos, p.tol)
             if item is not None:
                 try:
@@ -602,13 +618,20 @@ class SelectTool(Tool):
             self.ws.selection = [target]
         self.ws.prune_externals()
 
-    def double_click(self, p: Pointer) -> None:
+    def double_click(self, p: Pointer) -> bool:
+        """Edit the dimension under the pointer; anywhere else it is just another click.
+
+        Two quick Ctrl+clicks on neighbouring items arrive as a click and a double click: the
+        second one must still select.
+        """
         target = self._at(p)
-        if target is None or self.ask_value is None:
-            return
-        if any(c.id == target and c.type in dimensioning.VALUE_TYPES for c in self.ws.sketch.constraints):
-            if not edit_dimension(self.ws, target, self.ask_value):
-                self.message = self.ws.message
+        if target is not None and self.ask_value is not None and any(
+            c.id == target and c.type in dimensioning.VALUE_TYPES for c in self.ws.sketch.constraints
+        ):
+            edit_dimension(self.ws, target, self.ask_value)
+            self.message = self.ws.message
+            return True
+        return False
 
     # -- dragging ---------------------------------------------------------------------
 
@@ -641,6 +664,11 @@ class SelectTool(Tool):
         self._origins = {i: xy(sketch, i) for i in ids}
 
     def drag(self, p: Pointer) -> None:
+        if self._press is not None and self._press.ctrl and not self._moved:
+            # A Ctrl+click is a click even when the hand moves a little: it must not drag the
+            # geometry or turn into a tiny selection box.
+            if dist(p.pos, self._press.pos) <= CTRL_CLICK_SLOP_PX * p.mm_per_px:
+                return
         super().drag(p)
         if self._box_origin is not None:
             if self._moved:
@@ -698,6 +726,8 @@ class SelectTool(Tool):
         if self._box is not None:
             self._finish_box(p)
             return
+        if self._press is not None and self._press.ctrl and not self._moved and not self._dragging:
+            p = self._press  # a Ctrl+click acts where the button went down
         self._box_origin = None
         if self._dragging:
             if self._dim_target is not None:
@@ -879,6 +909,8 @@ class DimensionTool(Tool):
             created = self.ws.place_dimension(spec.type, spec.refs, value, pos, self.ask_reference)
             if created is None:
                 self.message = "已取消：此尺寸會使草圖過度定義"
+            elif self.ws.message:
+                self.message = self.ws.message  # e.g. 「角度 0° 已改為平行限制條件」
         except (dimensioning.DimensionError, SketchError) as exc:
             self._fail(exc)
         finally:

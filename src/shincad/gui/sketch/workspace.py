@@ -14,7 +14,8 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from shincad.gui.sketch import dimensioning
+from shincad.gui.sketch import dimensioning, relations
+from shincad.gui.sketch.relations import COMPOSITE_RELATIONS, relation_label  # noqa: F401  (re-exported)
 from collections.abc import Callable
 
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
@@ -394,6 +395,11 @@ class SketchWorkspace:
 
     def add_constraint(self, type_name: str, refs: tuple[str, ...], value: float | None = None) -> str:
         with self.transaction():
+            if type_name in COMPOSITE_RELATIONS:
+                added = relations.add_relation(self.sketch, type_name, tuple(refs))
+                if not added:
+                    raise SketchError(f"這些圖元已經{COMPOSITE_RELATIONS[type_name]}")
+                return added[0]
             constraint_id = self.sketch.add_constraint(type_name, list(refs), value)
         return constraint_id
 
@@ -413,9 +419,41 @@ class SketchWorkspace:
         *,
         reference: bool = False,
     ) -> str:
-        """Create the dimension, or change the existing one on the same entities."""
+        """Create the dimension, or change the existing one on the same entities.
+
+        A degenerate value (0 for a distance, 0 or 180 degrees for an angle) becomes the relation it
+        stands for instead (see :func:`relations.zero_relation`), as one undo step.
+        """
+        relations.check_dimension_value(dim_type, shown_value)
+        if not reference:
+            relation = relations.zero_relation(self.sketch, dim_type, refs, shown_value)
+            if relation is not None:
+                return self._dimension_to_relation(dim_type, refs, shown_value, *relation)
         with self.transaction(anchor=None if reference else self._anchor_of(refs), apply=not reference):
             return self._set_dimension_in_place(dim_type, refs, shown_value, placement, reference)
+
+    def _dimension_to_relation(
+        self, dim_type: str, refs: tuple[str, ...], shown_value: float, name: str, relation_refs: tuple[str, ...]
+    ) -> str:
+        noun = relations.RELATION_NOUNS.get(name) or relations.relation_label(name)
+        centres = {e.center for e in self.sketch.entities.values() if isinstance(e, (Circle, Arc))}
+        if name == "coincident" and set(relation_refs) <= centres:
+            noun = "同心"
+        solvable = self.solve_ok
+        with self.transaction(anchor=self._anchor_of(refs)):
+            existing = self.find_dimension(dim_type, refs)
+            if existing is not None:
+                self.sketch.remove_constraint(existing.id)
+            added = relations.add_relation(self.sketch, name, relation_refs)
+            if added and solvable and solve_sketch(self.sketch, apply=False).status in ("inconsistent", "over_constrained"):
+                raise SketchError(f"此{noun}限制條件會與現有的限制條件衝突，未加入")
+        label = dimensioning.TYPE_LABELS[dim_type]
+        shown = f"{shown_value:g}°" if dim_type == "angle" else f"{shown_value:g}"
+        if added:
+            self.message = f"{label} {shown} 已改為{noun}限制條件"
+            return added[0]
+        self.message = f"{label} {shown}：已經是{noun}，不需再加入限制條件"
+        return existing.id if existing is not None else ""
 
     def _set_dimension_in_place(
         self, dim_type: str, refs: tuple[str, ...], shown_value: float, placement: Vec2 | None, reference: bool
@@ -467,6 +505,9 @@ class SketchWorkspace:
         ``True`` adds it as a reference (driven) dimension, ``False`` (or no
         callback) adds nothing and returns ``None``.
         """
+        relations.check_dimension_value(dim_type, shown_value)
+        if relations.zero_relation(self.sketch, dim_type, refs, shown_value) is not None:
+            return self.set_dimension(dim_type, refs, shown_value, placement)
         if self.would_overdefine(dim_type, refs, shown_value, placement):
             if ask_reference is None or not ask_reference():
                 return None
@@ -496,6 +537,8 @@ class SketchWorkspace:
     def set_line_length(self, line_id: str, length: float, ask_reference: Callable[[], bool] | None = None) -> str | None:
         line = self.sketch.get(line_id)
         assert isinstance(line, Line)
+        if length <= 0.0:
+            raise SketchError("線段長度必須大於 0")
         return self.place_dimension("distance", (line.p1, line.p2), length, None, ask_reference)
 
     def set_line_angle(self, line_id: str, degrees: float) -> str:
@@ -506,6 +549,8 @@ class SketchWorkspace:
         stored = degrees if degrees <= 180.0 else 360.0 - degrees
         start, end = self._xy(line.p1), self._xy(line.p2)
         length = dist(start, end)
+        if stored in (0.0, 180.0):
+            return self._line_to_horizontal(line, degrees)
         with self.transaction(anchor=line.p1):
             # the angle dimension is unsigned: first swing the end to the requested side
             # (above or below the axis), then let the solver set the exact value
@@ -516,15 +561,39 @@ class SketchWorkspace:
             axis = self._x_axis_line()
             return self._set_dimension_in_place("angle", (line_id, axis), stored, None, False)
 
-    def _x_axis_line(self) -> str:
-        origin = self.ensure_origin()
+    def _line_to_horizontal(self, line: Line, degrees: float) -> str:
+        """An angle of 0 or 180 degrees from +X is not a dimension for the solver: it is 水平."""
+        start = self._xy(line.p1)
+        length = dist(start, self._xy(line.p2))
+        with self.transaction(anchor=line.p1):
+            end = (start[0] + (length if degrees < 90.0 else -length), start[1])
+            self.sketch.set_geometry(points={line.p2: end})
+            axis = self._find_x_axis_line()
+            if axis is not None:
+                for constraint in list(self.sketch.constraints):
+                    if constraint.type == "angle" and set(constraint.refs) == {line.id, axis}:
+                        self.sketch.remove_constraint(constraint.id)
+            added = relations.add_relation(self.sketch, "horizontal", (line.id,))
+        self.message = f"角度 {degrees:g}° 已改為水平限制條件"
+        return added[0] if added else ""
+
+    def _find_x_axis_line(self) -> str | None:
         sketch = self.sketch
+        origins = {p.id for p in sketch.points if abs(p.x) < 1e-9 and abs(p.y) < 1e-9}
         fixed = {c.refs[0] for c in sketch.constraints if c.type == "fixed"}
         for candidate in sketch.lines:
-            if candidate.construction and candidate.p1 == origin and candidate.p2 in fixed:
+            if candidate.construction and candidate.p1 in origins and candidate.p2 in fixed:
                 end = self._xy(candidate.p2)
                 if abs(end[0] - AXIS_REF_LENGTH) < 1e-9 and abs(end[1]) < 1e-9:
                     return candidate.id
+        return None
+
+    def _x_axis_line(self) -> str:
+        origin = self.ensure_origin()
+        sketch = self.sketch
+        found = self._find_x_axis_line()
+        if found is not None:
+            return found
         end_id = sketch.add_point(AXIS_REF_LENGTH, 0.0)
         sketch.add_constraint("fixed", [end_id])
         return sketch.add_line(origin, end_id, construction=True)
@@ -551,6 +620,9 @@ class SketchWorkspace:
         if not ids or any(i not in entities for i in ids):
             return []
         kinds = {i: entities[i].kind for i in ids}
+        fixed = self.sketch.external_members()
+        if all(i in fixed for i in ids):
+            return []  # model geometry is fixed: a relation between two of them could only conflict
         found: list[tuple[str, tuple[str, ...]]] = []
         for name, spec in CONSTRAINT_SPECS.items():
             if spec.value_required:
@@ -573,6 +645,12 @@ class SketchWorkspace:
             except SketchError:
                 continue
             found.append((name, tuple(match)))
+        if len(ids) == 2:
+            first, second = ids
+            if kinds[first] == kinds[second] == "line":
+                found.append(("collinear", (first, second)))
+            elif kinds[first] in ("circle", "arc") and kinds[second] in ("circle", "arc"):
+                found.append(("concentric", (first, second)))
         return found
 
     # -- editing --------------------------------------------------------------------------

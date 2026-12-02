@@ -55,6 +55,7 @@ class CenterlineTool(LineTool):
 class PointTool(Tool):
     name = "point"
     label = "點"
+    ctrl_selects = True
 
     @property
     def prompt(self) -> str:
@@ -79,6 +80,7 @@ class _MultiClickTool(Tool):
     """Drawing tool that collects a fixed number of positions, then builds something."""
 
     steps = 3
+    ctrl_selects = True
 
     def __init__(self, ws: SketchWorkspace) -> None:
         super().__init__(ws)
@@ -291,6 +293,7 @@ class TangentArcTool(Tool):
 
     name = "arc_tangent"
     label = "切線弧"
+    ctrl_selects = True
 
     def __init__(self, ws: SketchWorkspace) -> None:
         super().__init__(ws)
@@ -375,6 +378,7 @@ class PolygonTool(Tool):
 
     name = "polygon"
     label = "多邊形"
+    ctrl_selects = True
     option_defs = (
         Option("sides", "邊數", "int", 6, minimum=3),
         Option(

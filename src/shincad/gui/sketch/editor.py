@@ -33,13 +33,13 @@ from shincad.gui.sketch.render import SketchRenderer
 from shincad.gui.sketch.panel import FORM_TITLES, SketchPanel
 from shincad.gui.sketch.tools import LineTool, Pointer, SelectTool, Tool, edit_dimension, make_tool
 from shincad.gui.sketch.tools_edit import ConvertContext, ConvertItem
-from shincad.gui.sketch.workspace import SketchWorkspace
+from shincad.gui.sketch.workspace import SketchWorkspace, relation_label
 from shincad.kernel import projection
 from shincad.kernel import references as refs
 from shincad.sketch import external, ops
 from shincad.sketch.errors import SketchError
 from shincad.sketch.features import effective_sketch_data, external_env_for_part
-from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Line, Point, Sketch
+from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
 from shincad.sketch.plane import SketchPlane
 
 #: Pixels within which the pointer snaps to / hits an entity.
@@ -634,11 +634,16 @@ class SketchEditor(QObject):
             pointer = self._pointer(event)
             if pointer is None:
                 return True
-            if kind == QEvent.Type.MouseButtonDblClick:
-                self._ignore_release = True
-                self._left_down = False
-                self.tool.double_click(pointer)
-            else:
+            if pointer.ctrl and self.tool.ctrl_selects and not getattr(self.tool, "busy", False):
+                # Ctrl+click is multi-select, also while a drawing tool waits for its first click
+                self.set_tool("select")
+            as_click = kind != QEvent.Type.MouseButtonDblClick
+            if not as_click:
+                as_click = self.tool.double_click(pointer) is False
+                if not as_click:
+                    self._ignore_release = True
+                    self._left_down = False
+            if as_click:
                 self._left_down = True
                 self.tool.press(pointer)
             self._after_tool_event()
@@ -797,7 +802,7 @@ class SketchEditor(QObject):
             found = ws.applicable_constraints(entities)
             for name, refs in found:
                 constraints.addAction(
-                    icon(name), CONSTRAINT_SPECS[name].label, lambda n=name, r=refs: self._add_constraint(n, r)
+                    icon(name), relation_label(name), lambda n=name, r=refs: self._add_constraint(n, r)
                 )
             constraints.setEnabled(bool(found))
             menu.addAction(self.construction_action)
@@ -960,7 +965,7 @@ class SketchEditor(QObject):
         if self.ws is None:
             return False
         changed = edit_dimension(self.ws, constraint_id, self.ask_value)
-        if not changed and self.ws.message:
+        if self.ws.message:
             self._message(self.ws.message)
         self.refresh()
         return changed
@@ -1090,6 +1095,8 @@ class SketchEditor(QObject):
                         self._message("已取消：此尺寸會使草圖過度定義")
                 else:
                     ws.set_line_angle(target, values["angle"])
+                    if ws.message:
+                        self._message(ws.message)
             elif mode in ("circle", "arc"):
                 if ws.place_dimension("radius", (target,), values["radius"], None, lambda: self.ask_reference()) is None:
                     self._message("已取消：此尺寸會使草圖過度定義")
