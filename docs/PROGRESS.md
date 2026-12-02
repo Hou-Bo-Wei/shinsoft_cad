@@ -1,4 +1,4 @@
-# ShinCAD 目前進度與待辦（2026-12-02，Wave A～H 完成）
+# ShinCAD 目前進度與待辦（2026-12-02，Wave A～J、L 完成）
 
 完整規劃見 `docs/ROADMAP.md`，低優先問題見 `docs/TECH_DEBT.md`。本檔是接續開發用的現況快照。
 
@@ -68,6 +68,12 @@
 | 草圖：圓弧條件 | 智慧型尺寸點兩個圖元且其中有圓／圓弧時，屬性欄出現「圓弧條件（第 N 個圖元）：中心／最小／最大」按鈕（預設中心，● 為目前選擇）；或按住 Shift 點圓的邊線：點在朝向另一個圖元的一側＝最小（最近的邊），背向＝最大（最遠的邊）。最小／最大建立 `edge_distance`（距離）限制，點—圓、圓—圓、圓—線都支援，同一對圖元可以有不同條件的多個尺寸。**最小距離輸入 0 會轉成「相切」（圓—圓、圓—線）或「點在圓上」**（最大距離不可為 0）。注意：圓的半徑沒標尺寸時，求解器可能改半徑來滿足距離（和相切限制一樣），請先標半徑 |
 | Claude 金鑰 | 「工具 → AI 助手設定…」（金鑰須以 `sk-ant-` 開頭） |
 | AI 助手（對話建模） | 右側工作窗格「AI 助手」分頁（「檢視 → 任務窗格」）。沒設金鑰時顯示提示與「開啟『AI 助手設定』」鈕；有金鑰時：上方是模型名稱與「新對話」，中間是對話（使用者藍色泡泡、助理白色泡泡，支援 Markdown 簡易格式：段落、清單、**粗體**、`程式碼`、程式碼區塊），助理的字邊收邊顯示；每次工具呼叫是一行小字（「✓ 新增特徵 方塊1」「✗ 新增特徵 孔失敗：原因」），點左邊的箭頭展開看參數與結果；下方是每回合與整段對話的 token 用量、目前選取了幾個項目、輸入框（Enter 送出、Shift+Enter 換行）與「送出」「停止」。助理用和介面完全相同的指令建模，樹與 3D 視窗邊做邊更新；**一個請求＝一個復原步驟「AI：…」**（Ctrl+Z 一次還原）。請求進行中，文件被鎖住（復原／重做／新增／開啟／草圖／特徵表單／特徵樹都停用，可以轉動視角），按「停止」或請求結束後解除；停止時已套用的變更保留（仍是一個復原步驟）。草圖或特徵表單開著時不能送出（會提示先結束）。3D 或特徵樹目前選取的面／邊／頂點／特徵會附在每個請求裡（含可直接用於特徵參數的 reference），所以可以說「把這個面打孔」「這幾條邊倒角」。網路／驗證／限流／過載等錯誤顯示紅色中文訊息與「重試」鈕（金鑰不會出現在畫面或記錄）。對話超過約 12 萬字元時，下一次送出前自動把較舊的工具結果與模型狀態縮成一行（保留你的訊息、助理的回覆與最近 2 輪）並在對話裡說明。開新檔案或開啟檔案、改設定都會讓對話重新開始（對話綁定文件） |
+| 工程圖：建立 | 「檔案 → 新建」第三顆「工程圖」鈕（先選零件／組合件檔，再選 A0～A4／橫直／第一角或第三角，自動放標準三視圖＋等角視）；零件視窗「檔案 → 從零件建立工程圖…」、組合件視窗「從組合件建立工程圖…」（未存檔會先存）。`.shdrw` 檔存模型的相對路徑與全部圖頁資料，開檔時模型改過會重算視圖。圖框＋標題欄（公司、名稱、圖號、材質、比例、日期、繪圖者，皆可在屬性欄編輯）＋ISO 5456-2 投影符號 |
+| 工程圖：視圖 | 「工程圖」分頁：模型視角（前後左右上下、等角，OCC HLR）、標準三視圖、投影視圖（點選父視圖，依第一／第三角往被點的那一側投影，與父視圖對齊拖曳）、剖面視圖（在父視圖點三下：線的兩端＋箭頭側，3 mm 間距 45° 剖面線）、細部放大圖（圓＋放置點，預設 2 倍）。每個視圖可改比例、顯示樣式（移除隱藏線／虛線顯示／線架構）、相切邊；模型改變後按「重建」重算 |
+| 工程圖：標註 | 模型項目（匯入零件草圖尺寸＋拉伸深度，落在各視圖上，可重複匯入、保留使用者移過的位置）；智慧型尺寸（水平／垂直／對齊／直徑／半徑／角度，依點選的圖元與放置位置推斷）；中心符號線（整圓）、中心線（兩圓心或兩平行線）；註解（多行文字）；零件號球（點組合件視圖的零組件）＋材料明細表（項次／名稱／數量／檔案）；尺寸、註解、號球可拖曳，雙擊改文字 |
+| 工程圖：輸出 | 「輸出」分頁：PDF（向量，`QPdfWriter`，每頁依圖頁紙張大小，文字為輪廓）、DXF（R2000，圖層 BORDER／VISIBLE／HIDDEN／CENTER／DIMENSIONS／HATCH／TEXT／TABLE；尺寸拆成線、箭頭實心填色與文字） |
+| 工程圖：攤平佈線 | 組合件工程圖的「攤平佈線」鈕（`harness_view_add`）：新增一張圖頁，放平面展開的線束＋電線清單表（編號、規格、顏色、從、至、長度） |
+| 工程圖 AI 指令 | `drawing_info`、`drawing_properties`、`sheet_add/edit/delete`、`view_add/view_standard_add/view_projected_add/view_section_add/view_detail_add/view_edit/view_delete`、`dimension_import_model/dimension_add/edit/delete`、`center_mark_add`、`centerline_add`、`mark_delete`、`note_add/edit/delete`、`balloon_add/balloon_auto_add/balloon_edit/balloon_delete`、`bom_add`、`table_edit/delete`、`harness_view_add`、`drawing_export_dxf`（都標 `drawing_only`，零件／組合件的 AI 工具集看不到；工程圖視窗還沒有 AI 面板） |
 
 **還不能用：** 曲線導出的複製排列、「連動」的轉換圖元（轉換進來的幾何仍是固定的複本；尺寸用的外部參考才是連動的，兩者是不同機制，沒有合併）、樣條曲線與橢圓、交錯曲線、掃出引導線、放樣引導曲線與相切、組合件、工程圖。
 
@@ -111,9 +117,18 @@
 | M5-5 | 建模評測 | 腳本已寫、未執行（會花 API 費用） |
 | M6 | 組合件（結合、自由度、拖曳）、干涉檢查、動作研究 | 完成（Wave I；爆炸視圖未做；組合件 AI 面板見 Wave L） |
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
-| M7／M8 | 工程圖、打包 | 未做 |
+| M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；見 Wave J 備忘的限制） |
+| M8 | 打包 | 未做 |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave J 實作備忘（工程圖）
+- 資料：`Document.drawing_data`（純 dict：`model`、`sheets`、`views`、`dimensions`、`marks`、`notes`、`balloons`、`tables`、`title`、`projection`），所以快照式復原／存檔沿用；`.shdrw` 由 `drawing/fileio.py` 讀寫（模型路徑存相對路徑）。`CommandSpec.drawing_only` 標記工程圖指令，`build_toolset` 不會給零件／組合件助手。
+- 引擎（`src/shincad/drawing/`，不 import Qt）：`model.py`（常數、視圖座標框 `resolve_frame`、剖面／投影方向）、`source.py`（載入零件／組合件成形狀，戳記快取）、`views.py`（`compute_view`，48 筆 LRU）、`geom2d.py`（曲線工具、重疊扣除、圓裁切、剖面線）、`prims.py`（Qt 場景與 DXF 共用的圖元模型）、`render.py`（圖框、標題欄、表格、視圖、標註圖元）、`annotate.py`、`model_items.py`、`bom.py`、`harness.py`、`picking.py`、`dxf.py`、`commands.py`。核心 HLR 在 `kernel/hlr.py`（`HLRBRep_Algo`，隱藏線落在可見線上的部分在 2D 扣除）。
+- 視圖座標＝模型 mm（x 向右、y 向上，原點＝模型包圍盒中心）；紙面座標 `pos + (p - offset) * scale`。第一角／第三角只差在投影視圖的方位對調。剖面保留箭頭側、切面用半空間盒裁切；細部放大圖是父視圖曲線裁切到圓內（不重新 HLR）。
+- GUI（`gui/drawing/`）：`controller.py`（文件、Session、復原）、`scene.py`（`SheetScene`／`DrawingView`，文字用 `QPainterPath` 輪廓）、`tools.py`（選取、各放置／標註工具）、`panels.py`（圖頁特徵樹、屬性欄、工具面板）、`window.py`、`pdf.py`、`setup_dialog.py`。`gui/windows.py` 的 `open_drawing_window`／`new_drawing_flow` 串接新建與「從零件建立工程圖」。
+- 測試：`tests/kernel/test_hlr.py`（4）、`tests/drawing/test_drawing_engine.py`（37）、`tests/drawing/test_picking.py`（6）、`tests/gui/test_drawing_window.py`（23，真實 Qt 平台，放副螢幕）；探測腳本 `build/probe_wave_j.py`（截圖 `build/waveJ_*.png`，PDF 轉 PNG `build/waveJ_plate_pdf.png`）。
+- 已知缺口：模型項目只匯入零件草圖尺寸（距離／水平／垂直／直徑／半徑／角度，沒有 `edge_distance`）與拉伸深度，沒有孔／圓角特徵尺寸，組合件尺寸只能手動標；手動尺寸存的是視圖座標，模型改變後不會重新吸附；剖面不支援偏移／轉折／對齊剖面；細部放大圖由父視圖曲線衍生；剖面線只有單一角度；PDF 文字是輪廓；DXF 尺寸拆成基本圖元（沒有 DIMENSION 實體）；攤平佈線表格欄位固定；工程圖視窗沒有 AI 面板；剖面視圖第一下點擊必須落在父視圖框（外加 2 mm）內。
 
 ### Wave L 實作備忘（電氣佈線、組合件 AI 面板、圓弧條件）
 - 資料：佈線存在 `Document.assembly_data` 的 `routes`／`wires`／`extra_pct`（只在非空時寫出，舊檔相容）；型別化檢視 `assembly/routing_model.py`（`Route`、`RouteNode`、`WireAssignment`、`WireEnd`、`Routing`）。零件節點存「零組件 id＋零件裡連接點／佈線點的特徵 id」，所以隨零組件位姿移動；經過點存世界座標。求解結果放 `Document.runtime["routing"]`（`routing_solve.solve_routing`，掛在結合求解之後的 rebuild hook）。
@@ -124,7 +139,7 @@
 - GUI：`gui/assembly/routing_display.py`（管狀路徑、藍／綠／黃標記、螢幕空間點選）、`route_panel.py`（佈線表單）、`wire_dialogs.py`（電線指派、電線庫）、`tree.py`（電氣佈線資料夾）、`picker.py`（新增 `handle_begin/move/end` 掛鉤，經過點拖曳走這條路）、`window.py`（佈線分頁、選單、點選／拖曳接線）。零件視窗：`property_panel.py`（`cpoint`／`rpoint` 選取框與腳位欄）、`main_window.py`（插入 → 電氣佈線）。
 - 草圖圓弧條件：限制類型 `edge_distance`（`Constraint.conditions`，每個圖元 `center/min/max/""`）；求解器用隱藏的 `PT_ON_CIRCLE`＋共線／垂徑建構點，點到線的有號距離由初始所在側決定正負；值 0 改成相切／點在圓上（相碰的最近點會讓系統奇異）。GUI：`DimensionTool.arc_choice/edge_clicks`（面板按鈕與 Shift 點擊）。
 - 測試：`tests/assembly/test_routing.py`（28）、`tests/gui/test_assembly_routing_ui.py`、`tests/gui/test_routing_part_ui.py`、`tests/gui/test_assembly_chat.py`、`tests/gui/test_sketch_arc_conditions.py`；探測腳本 `build/probe_wave_l.py`（截圖 `build/waveL_*.png`）。
-- 已知缺口：攤平佈線只輸出 DXF（工程圖模組尚未存在）；零組件拖曳時路徑不即時跟隨（放開後重算）；經過點拖曳只更新標記，路徑放開才重算；佈線表單沒有「從清單選連接點」的下拉（只能在 3D 點選標記）；電纜以單一束徑走同一路徑，不模擬芯線扭絞；沒有線夾自動吸附或剝線／端子標示；自動佈線只做正交（與「正交」模式相同），不會自己找路避開零件；樣條模式沒有逐段彎折半徑下限的自動放寬；部分未用真實 CAD 零件驗證（只用內建零件）。
+- 已知缺口：攤平佈線除了 DXF，也可在工程圖放成圖頁（Wave J，靜態表格欄位）；零組件拖曳時路徑不即時跟隨（放開後重算）；經過點拖曳只更新標記，路徑放開才重算；佈線表單沒有「從清單選連接點」的下拉（只能在 3D 點選標記）；電纜以單一束徑走同一路徑，不模擬芯線扭絞；沒有線夾自動吸附或剝線／端子標示；自動佈線只做正交（與「正交」模式相同），不會自己找路避開零件；樣條模式沒有逐段彎折半徑下限的自動放寬；部分未用真實 CAD 零件驗證（只用內建零件）。
 
 ### Wave I 實作備忘（組合件）
 - 資料：組合件存在 `Document.assembly_data`（純 dict），所以既有的快照式復原／存檔不用改；型別化檢視在 `assembly/model.py`（`Assembly`、`Component`、`Mate`、`Motor`、`MateRef`）。`Document.runtime`（不存檔）放求解狀態與警告；`Document.rebuild_hooks`（類別層級）在 `rebuild_all` 尾端呼叫，`assembly/problem.py` 註冊求解器。`core/commands.default_registry()` 用字串延遲載入 `shincad.assembly.commands`，所以 `core` 沒有靜態 import `assembly`。
@@ -221,7 +236,7 @@
 1. 使用者試用（基本建模、面上草圖、各特徵、草圖工具、智慧尺寸），回報問題。
 2. 第一次真 API 測試（照下方「AI 助手手動測試清單」，約花幾美分）；再執行 M5-5 建模評測。
 3. 組合件補強：爆炸視圖、結合可點選零件基準面／原點、角度結合在 0°/180° 的奇異點。
-4. M7 工程圖、DXF／PDF。
+4. 工程圖補強（見 Wave J 備忘的缺口）。
 5. M8 打包：exe 瘦身、確認打包版載得到 Claude 套件與圖示、乾淨電腦驗證、使用說明。
 6. 之後補強：掃出／疊層拉伸的引導線與相切、曲線導出複製排列、雲形線／橢圓、連結式轉換圖元。
 

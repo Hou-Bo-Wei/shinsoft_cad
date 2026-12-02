@@ -1,4 +1,4 @@
-"""檔案 → 新建: choose between a part and an assembly (SolidWorks' 「新建 SOLIDWORKS 文件」)."""
+"""檔案 → 新建: choose between a part, an assembly and a drawing (SolidWorks' 「新建 SOLIDWORKS 文件」)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from shincad.gui.icons import icon
 
 PART = "part"
 ASSEMBLY = "assembly"
+DRAWING = "drawing"
 
 
 class NewDocumentDialog(QDialog):
-    """Two big icon buttons, 零件 and 組合件; ``choice`` holds the pick after ``accept``."""
+    """Three big icon buttons, 零件, 組合件 and 工程圖; ``choice`` holds the pick after ``accept``."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -25,6 +26,7 @@ class NewDocumentDialog(QDialog):
         for kind, text, icon_name, tip in (
             (PART, "零件", "part", "單一零件：由草圖與特徵建立 3D 實體"),
             (ASSEMBLY, "組合件", "assembly", "把多個零件組在一起，加入結合與動作"),
+            (DRAWING, "工程圖", "drawing", "由零件或組合件產生視圖、尺寸與圖框，輸出 PDF／DXF"),
         ):
             button = QToolButton()
             button.setText(text)

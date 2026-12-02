@@ -69,6 +69,8 @@ class CommandSpec:
     ``assembly_only``: the command works on assembly documents; the part window's assistant does
     not get it as a tool (``build_toolset(include_assembly=True)`` does).
 
+    ``drawing_only``: the command works on drawing documents (never offered to the part or assembly assistant).
+
     ``feature_type_variants``: the schema has a ``type`` property naming a
     feature type and a ``params`` object holding that type's parameters. Tool
     generators may then publish one variant per feature type, with ``type``
@@ -84,6 +86,7 @@ class CommandSpec:
     feature_type_variants: bool = False
     view_only: bool = False
     assembly_only: bool = False
+    drawing_only: bool = False
 
     def get_schema(self) -> dict:
         """Resolve the schema; callables are invoked lazily."""
@@ -160,7 +163,7 @@ def default_registry() -> CommandRegistry:
 
 
 #: Packages above ``core`` in the dependency direction that add commands (imported by name, not statically).
-_COMMAND_PROVIDERS = ("shincad.assembly.commands",)
+_COMMAND_PROVIDERS = ("shincad.assembly.commands", "shincad.drawing.commands")
 
 
 def _register_optional_commands(target: CommandRegistry) -> None:

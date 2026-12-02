@@ -232,7 +232,7 @@ def build_toolset(registry: CommandRegistry | None = None, *, include_assembly: 
         registry = default_registry()
     entries: list[tuple[dict[str, Any], ToolBinding]] = []
     for spec in registry.specs():
-        if spec.touches_files or (spec.assembly_only and not include_assembly):
+        if spec.touches_files or spec.drawing_only or (spec.assembly_only and not include_assembly):
             continue
         if spec.feature_type_variants:
             entries.extend(_variant_tools(spec))

@@ -84,6 +84,7 @@ class MainWindow(QMainWindow):
         self.file_ui = FileUi(self, self.controller)
         self.file_ui.notify = lambda text: self.statusBar().showMessage(text, 5000)
         self.file_ui.open_assembly = lambda path: windows.open_assembly_window(self._settings, path, self) is not None
+        self.file_ui.open_drawing = lambda path: windows.open_drawing_window(self._settings, path, self) is not None
         self._rebuild_error_shown = False
         self.selection = SelectionModel(self)
         step("建立圖形視窗與面板…")
@@ -243,6 +244,9 @@ class MainWindow(QMainWindow):
         )
         file_menu.addSeparator()
         self.export_action = self._add_enabled(file_menu, "匯出…", self.file_ui.export, "export", "匯出 STL、STEP 或 OBJ")
+        self.drawing_action = self._add_enabled(
+            file_menu, "從零件建立工程圖…", self.make_drawing, "drawing", "以這個零件建立工程圖（標準三視圖、尺寸、PDF／DXF 輸出）"
+        )
         file_menu.addSeparator()
         self._add_enabled(file_menu, "離開", self.close, "exit", "關閉 ShinCAD")
 
@@ -570,6 +574,16 @@ class MainWindow(QMainWindow):
             windows.open_assembly_window(self._settings, None, self)
         elif kind == "part":
             self.file_ui.new()
+        elif kind == "drawing":
+            windows.new_drawing_flow(self._settings, self)
+
+    def make_drawing(self) -> None:
+        """檔案 → 從零件建立工程圖: the drawing refers to the saved part file, so an unsaved part is saved first."""
+        if self.controller.path is None or self.controller.is_dirty:
+            if not self.file_ui.save():
+                return
+        if self.controller.path is not None:
+            windows.new_drawing_from_model(self._settings, str(self.controller.path), self)
 
     def rebuild(self) -> None:
         """重新計算 (Ctrl+B)."""

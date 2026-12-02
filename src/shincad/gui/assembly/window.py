@@ -179,6 +179,7 @@ class AssemblyWindow(QMainWindow):
         self.wire_library_action = action("電線庫", "point", "編輯電線與電纜的規格（外徑、顏色、最小彎折半徑）", self.edit_wire_library)
         self.wire_list_action = action("匯出電線清單", "save_as", "把電線（含 3D 長度）匯出成 CSV", lambda: self.wire_dialog_for().export_wire_list())
         self.flatten_action = action("匯出攤平佈線", "save_as", "把線束攤平成 2D 並匯出 DXF", lambda: self.wire_dialog_for().export_flatten())
+        self.drawing_action = action("從組合件建立工程圖…", "drawing", "以這個組合件建立工程圖（標準三視圖、材料明細表、零件號球）", self.make_drawing)
         self.task_pane_action = action("任務窗格", "task_pane", "顯示或收合右側的任務窗格（AI 助手）", self.toggle_task_pane)
 
     def _build_menus(self) -> None:
@@ -186,6 +187,8 @@ class AssemblyWindow(QMainWindow):
         file_menu = menus.addMenu("檔案")
         for item in (self.new_action, self.open_action, self.save_action, self.save_as_action):
             file_menu.addAction(item)
+        file_menu.addSeparator()
+        file_menu.addAction(self.drawing_action)
         file_menu.addSeparator()
         file_menu.addAction(self.exit_action)
         edit_menu = menus.addMenu("編輯")
@@ -398,21 +401,23 @@ class AssemblyWindow(QMainWindow):
     def new_document(self) -> None:
         from shincad.gui import windows
 
-        kind = windows.ask_new_kind(self)
-        if kind == "assembly":
-            windows.open_assembly_window(self._settings, None, self)
-        elif kind == "part":
-            windows.open_part_window(self._settings, None, self)
+        windows.new_document_flow(self._settings, self)
+
+    def make_drawing(self) -> None:
+        """檔案 → 從組合件建立工程圖 (an unsaved assembly is saved first: the drawing refers to the file)."""
+        from shincad.gui import windows
+
+        if self.controller.path is None or self.controller.is_dirty:
+            if not self.save():
+                return
+        if self.controller.path is not None:
+            windows.new_drawing_from_model(self._settings, str(self.controller.path), self)
 
     def open_any(self) -> bool:
         from shincad.gui import windows
 
         path = _pick_assembly_open(self)
-        if not path:
-            return False
-        if path.lower().endswith(FILE_EXTENSION):
-            return windows.open_assembly_window(self._settings, path, self) is not None
-        return windows.open_part_window(self._settings, path, self) is not None
+        return bool(path) and windows.open_any_path(self._settings, path, self) is not None
 
     def confirm_discard(self) -> bool:
         if not self.controller.is_dirty:

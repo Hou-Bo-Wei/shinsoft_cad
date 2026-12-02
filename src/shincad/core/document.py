@@ -371,6 +371,8 @@ class Document:
         #: Assembly content (components, mates, motors) as plain JSON, or None for a part document.
         #: Typed access lives in ``shincad.assembly.model``; keeping it a dict makes undo snapshots free.
         self.assembly_data: dict[str, Any] | None = None
+        #: Drawing content (sheets, views, annotations) as plain JSON, or None; see ``shincad.drawing.model``.
+        self.drawing_data: dict[str, Any] | None = None
         #: Derived, never serialized (assembly solve status, warnings ...), refreshed by the rebuild hooks.
         self.runtime: dict[str, Any] = {}
 
@@ -383,6 +385,11 @@ class Document:
         if self.assembly_data is not None:
             for key in ("components", "mates", "motors", "routes", "wires"):
                 for item in self.assembly_data.get(key, []):
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        ids.add(item["id"])
+        if self.drawing_data is not None:
+            for key in ("sheets", "views", "dimensions", "marks", "notes", "balloons", "tables"):
+                for item in self.drawing_data.get(key, []):
                     if isinstance(item, dict) and isinstance(item.get("id"), str):
                         ids.add(item["id"])
         return ids
@@ -467,6 +474,8 @@ class Document:
         }
         if self.assembly_data is not None:
             data["assembly"] = copy.deepcopy(self.assembly_data)
+        if self.drawing_data is not None:
+            data["drawing"] = copy.deepcopy(self.drawing_data)
         if with_view and self.view["hidden"]:
             data["view"] = copy.deepcopy(self.view)
         return data
@@ -541,6 +550,11 @@ class Document:
             if not isinstance(assembly, dict):
                 raise ValueError("document record: assembly must be an object")
             document.assembly_data = copy.deepcopy(assembly)
+        drawing = d.get("drawing")
+        if drawing is not None:
+            if not isinstance(drawing, dict):
+                raise ValueError("document record: drawing must be an object")
+            document.drawing_data = copy.deepcopy(drawing)
         return document
 
     def load_state(self, d: dict[str, Any]) -> None:
@@ -550,6 +564,7 @@ class Document:
         self.parts = replacement.parts
         self._counters = replacement._counters
         self.assembly_data = replacement.assembly_data
+        self.drawing_data = replacement.drawing_data
         # the display state is not part of snapshots; ``self.view`` stays
 
     def add_listener(self, cb: Callable[[Document], None]) -> None:

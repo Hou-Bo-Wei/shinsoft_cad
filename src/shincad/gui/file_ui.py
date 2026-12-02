@@ -17,7 +17,11 @@ from shincad.gui.document_controller import DocumentController
 
 NATIVE_FILTER = f"ShinCAD 專案 (*{FILE_EXTENSION})"
 ASSEMBLY_EXTENSION = ".shasm"
-OPEN_FILTER = f"ShinCAD 檔案 (*{FILE_EXTENSION} *{ASSEMBLY_EXTENSION});;零件 (*{FILE_EXTENSION});;組合件 (*{ASSEMBLY_EXTENSION})"
+DRAWING_EXTENSION = ".shdrw"
+OPEN_FILTER = (
+    f"ShinCAD 檔案 (*{FILE_EXTENSION} *{ASSEMBLY_EXTENSION} *{DRAWING_EXTENSION});;零件 (*{FILE_EXTENSION});;"
+    f"組合件 (*{ASSEMBLY_EXTENSION});;工程圖 (*{DRAWING_EXTENSION})"
+)
 
 SAVE = "save"
 DISCARD = "discard"
@@ -81,6 +85,8 @@ class FileUi:
         self.notify = lambda text: None
         #: Set by the owner: opens a ``.shasm`` file in an assembly window (returns True when it did).
         self.open_assembly = lambda path: False
+        #: Set by the owner: opens a ``.shdrw`` file in a drawing window.
+        self.open_drawing = lambda path: False
 
     def confirm_discard(self) -> bool:
         """True when it is fine to drop the current document (saved, or user said so)."""
@@ -112,6 +118,8 @@ class FileUi:
             return False
         if path.lower().endswith(ASSEMBLY_EXTENSION):
             return bool(self.open_assembly(path))
+        if path.lower().endswith(DRAWING_EXTENSION):
+            return bool(self.open_drawing(path))
         if not self.confirm_discard():
             return False
         return self.open_path(path)
@@ -119,6 +127,8 @@ class FileUi:
     def open_path(self, path: str) -> bool:
         if str(path).lower().endswith(ASSEMBLY_EXTENSION):
             return bool(self.open_assembly(path))
+        if str(path).lower().endswith(DRAWING_EXTENSION):
+            return bool(self.open_drawing(path))
         try:
             self.controller.open(path)
         except FileFormatError as exc:
