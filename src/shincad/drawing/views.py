@@ -10,7 +10,7 @@ from typing import Any
 import cadquery
 
 from shincad.drawing import geom2d
-from shincad.drawing.model import item_by_id, resolve_frame, section_arrow
+from shincad.drawing.model import item_by_id, resolve_frame, section_arrow, section_path, section_steps
 from shincad.drawing.source import ModelSource, exploded_source
 from shincad.kernel.errors import KernelError
 from shincad.kernel.hlr import Curve, Frame, hlr_project
@@ -88,7 +88,7 @@ def view_key(drawing: dict[str, Any], view: dict[str, Any]) -> tuple:
     base = (kind, _r(frame.eye), _r(frame.right), _r(frame.up), is_exploded(drawing, view))
     if kind == "section":
         s = view["section"]
-        return base + (_r(s["p1"]), _r(s["p2"]), bool(s.get("flip")), view["parent"], view_key(drawing, item_by_id(drawing, "views", view["parent"])))
+        return base + (tuple(_r(p) for p in section_path(s)), bool(s.get("flip")), view["parent"], view_key(drawing, item_by_id(drawing, "views", view["parent"])))
     if kind == "detail":
         d = view["detail"]
         return base + (_r(d["center"]), round(float(d["radius"]), 6), view_key(drawing, item_by_id(drawing, "views", view["parent"])))
@@ -118,39 +118,100 @@ def _deflection(source: ModelSource) -> float:
 
 def _section_shape(
     source: ModelSource, parent: Frame, section: dict[str, Any], origin: Vec3
-) -> tuple[cadquery.Shape, Vec3, Vec3]:
-    """The model cut by the section plane, keeping the side the arrows point to; plus plane point and normal."""
-    point = parent.to_world(tuple(section["p1"]), origin)  # type: ignore[arg-type]
-    normal = parent.direction_to_world(section_arrow(section))
+) -> tuple[cadquery.Shape, list[tuple[Vec3, Vec3]], list[tuple[Vec3, Vec3]]]:
+    """The model cut by the section, keeping the side the arrows point to.
+
+    Returns the cut shape, the cutting planes ``(point, normal)`` (one for a plain section, one per cutting segment of
+    an 偏移剖面) and the jog walls ``(point, direction along the wall's free edges)`` an offset section leaves.
+    """
+    path = section_path(section)
+    arrow = section_arrow(section)
+    normal = parent.direction_to_world(arrow)
     lo, hi = source.bbox
     size = math.dist(lo, hi) * 2.0 + 10.0
-    plane = cadquery.Plane(origin=cadquery.Vector(*point), xDir=cadquery.Vector(*parent.eye), normal=cadquery.Vector(*normal))
-    half_space = cadquery.Workplane(plane).rect(size * 2, size * 2).extrude(size).val()
-    cut = source.shape.intersect(half_space)  # type: ignore[union-attr]
+    if len(path) == 2:
+        point = parent.to_world(path[0], origin)
+        plane = cadquery.Plane(origin=cadquery.Vector(*point), xDir=cadquery.Vector(*parent.eye), normal=cadquery.Vector(*normal))
+        half_space = cadquery.Workplane(plane).rect(size * 2, size * 2).extrude(size).val()
+        planes = [(point, normal)]
+        jogs: list[tuple[Vec3, Vec3]] = []
+        region = half_space
+    else:
+        try:
+            steps = section_steps(path, bool(section.get("flip")))
+        except ValueError as exc:
+            raise KernelError(str(exc)) from None
+        x0, y0 = path[0]
+        x1, y1 = path[1]
+        length = math.hypot(x1 - x0, y1 - y0)
+        d_view = ((x1 - x0) / length, (y1 - y0) / length)
+        e_d = parent.direction_to_world(d_view)
+        origin_w = parent.to_world(path[0], origin)
+        depth = parent.eye if not section.get("flip") else (-parent.eye[0], -parent.eye[1], -parent.eye[2])
+        reach = size * 4.0 + sum(math.dist(p, q) for p, q in zip(path, path[1:]))
+        region = None
+        planes = []
+        for s0, s1, offset in steps:
+            a0, a1 = max(s0, -reach), min(s1, reach)
+            corner = tuple(origin_w[k] + e_d[k] * a0 + normal[k] * offset - depth[k] * size for k in range(3))
+            plane = cadquery.Plane(origin=cadquery.Vector(*corner), xDir=cadquery.Vector(*e_d), normal=cadquery.Vector(*depth))
+            box = cadquery.Workplane(plane).rect(a1 - a0, size, centered=False).extrude(size * 2).val()
+            region = box if region is None else region.fuse(box)
+            planes.append((tuple(origin_w[k] + normal[k] * offset for k in range(3)), normal))
+        region = region.clean()  # type: ignore[union-attr]
+        jogs = [(tuple(origin_w[k] + e_d[k] * steps[i][1] for k in range(3)), parent.eye) for i in range(len(steps) - 1)]
+    cut = source.shape.intersect(region)  # type: ignore[union-attr]
     if cut is None or cut.isNull() or not cut.Solids():
         raise KernelError("剖面線沒有穿過模型，請把剖面線拉到模型上")
-    return cut, point, normal
+    return cut, planes, jogs  # type: ignore[return-value]
 
 
-def _face_chains(cut: cadquery.Shape, point: Vec3, normal: Vec3, frame: Frame, origin: Vec3) -> list[list[Vec2]]:
+def _face_chains(cut: cadquery.Shape, planes: list[tuple[Vec3, Vec3]], frame: Frame, origin: Vec3) -> list[list[Vec2]]:
     chains: list[list[Vec2]] = []
     for face in cut.Faces():
         if face.geomType() != "PLANE":
             continue
         n = face.normalAt()
-        if abs(n.x * normal[0] + n.y * normal[1] + n.z * normal[2]) < 0.9999:
-            continue
         c = face.Center()
-        if abs((c.x - point[0]) * normal[0] + (c.y - point[1]) * normal[1] + (c.z - point[2]) * normal[2]) > 1e-3:
-            continue
-        for edge in face.Edges():
-            count = 1 if edge.geomType() == "LINE" else 48
-            chain = []
-            for k in range(count + 1):
-                p = edge.positionAt(k / count)
-                chain.append(frame.to_view((p.x, p.y, p.z), origin))
-            chains.append(chain)
+        for point, normal in planes:
+            if abs(n.x * normal[0] + n.y * normal[1] + n.z * normal[2]) < 0.9999:
+                continue
+            if abs((c.x - point[0]) * normal[0] + (c.y - point[1]) * normal[1] + (c.z - point[2]) * normal[2]) > 1e-3:
+                continue
+            for edge in face.Edges():
+                count = 1 if edge.geomType() == "LINE" else 48
+                chain = []
+                for k in range(count + 1):
+                    p = edge.positionAt(k / count)
+                    chain.append(frame.to_view((p.x, p.y, p.z), origin))
+                chains.append(chain)
+            break
     return chains
+
+
+def _drop_jog_lines(result, jogs: list[tuple[Vec3, Vec3]], frame: Frame, origin: Vec3, tol: float) -> None:  # type: ignore[no-untyped-def]
+    """An offset section shows no line where the cutting plane jogs: drop the wall's edges seen end-on."""
+    lines = []
+    for point, direction in jogs:
+        a = frame.to_view(point, origin)
+        b = frame.to_view((point[0] + direction[0], point[1] + direction[1], point[2] + direction[2]), origin)
+        if math.dist(a, b) > 1e-9:
+            lines.append((a, b))
+    if not lines:
+        return
+
+    def on_line(p: Vec2, a: Vec2, b: Vec2) -> bool:
+        d = (b[0] - a[0], b[1] - a[1])
+        n = math.hypot(*d)
+        return abs(d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0])) / n <= tol
+
+    for name in ("visible", "hidden", "tangent_visible", "tangent_hidden"):
+        kept = []
+        for curve in getattr(result, name):
+            if curve[0] == "line" and any(on_line(curve[1], a, b) and on_line(curve[2], a, b) for a, b in lines):
+                continue
+            kept.append(curve)
+        setattr(result, name, kept)
 
 
 def compute_view(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> ViewGeometry:
@@ -174,9 +235,10 @@ def compute_view(drawing: dict[str, Any], view: dict[str, Any], source: ModelSou
             geometry = _detail_geometry(drawing, view, source, frame, origin)
         elif kind == "section":
             parent_frame = resolve_frame(drawing, item_by_id(drawing, "views", view["parent"]))
-            cut, point, normal = _section_shape(source, parent_frame, view["section"], origin)
+            cut, planes, jogs = _section_shape(source, parent_frame, view["section"], origin)
             result = hlr_project(cut, frame, origin, _deflection(source))
-            geometry = ViewGeometry(frame, origin, hatch_chains=_face_chains(cut, point, normal, frame, origin))
+            _drop_jog_lines(result, jogs, frame, origin, max(1e-3, _deflection(source)))
+            geometry = ViewGeometry(frame, origin, hatch_chains=_face_chains(cut, planes, frame, origin))
             _fill(geometry, result)
         else:
             geometry = ViewGeometry(frame, origin)

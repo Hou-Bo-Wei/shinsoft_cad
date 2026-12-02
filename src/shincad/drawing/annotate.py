@@ -7,9 +7,9 @@ from collections.abc import Callable
 from typing import Any
 
 from shincad.drawing import prims as P
-from shincad.drawing.prims import Prim, Vec2
+from shincad.drawing.prims import DimEntity, Prim, Vec2
 
-__all__ = ["balloon_prims", "dim_text", "dim_prims", "measure", "mark_prims"]
+__all__ = ["balloon_prims", "dim_entity", "dim_text", "dim_prims", "measure", "mark_prims"]
 
 TEXT_H = 3.5
 ARROW = 3.0
@@ -215,6 +215,45 @@ def dim_prims(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: floa
         v, a, b = (to_paper(tuple(p)) for p in dim["pts"][:3])  # type: ignore[arg-type]
         _angular(v, a, b, place, label, owner, out)
     return out
+
+
+def dim_entity(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: float) -> DimEntity | None:
+    """The definition of one dimension in paper millimetres (what a CAD tool's DIMENSION entity needs), or None."""
+    owner = f"dim:{dim['id']}"
+    kind = dim["type"]
+    place = to_paper(tuple(dim["placement"]))  # type: ignore[arg-type]
+    override = dim.get("text")
+    text = override.replace("<DIM>", "<>") if isinstance(override, str) and override else ""
+    if kind in ("horizontal", "vertical", "aligned"):
+        a, b = to_paper(tuple(dim["pts"][0])), to_paper(tuple(dim["pts"][1]))  # type: ignore[arg-type]
+        if math.dist(a, b) < 1e-6:
+            return None
+        if kind == "aligned":
+            u = _unit(_sub(b, a))
+            offset = (place[0] - a[0]) * -u[1] + (place[1] - a[1]) * u[0]
+            return DimEntity("aligned", owner, pts=(a, b), offset=offset, text=text, scale=scale)
+        return DimEntity("linear", owner, pts=(a, b), base=place, angle=0.0 if kind == "horizontal" else 90.0, text=text, scale=scale)
+    if kind in ("diameter", "radius"):
+        centre = to_paper(tuple(dim["pts"][0]))  # type: ignore[arg-type]
+        d = _sub(place, centre)
+        angle = math.degrees(math.atan2(d[1], d[0])) if math.hypot(*d) > 1e-9 else 45.0
+        return DimEntity(kind, owner, pts=(centre,), radius=float(dim["radius"]) * scale, angle=angle, text=text, scale=scale)
+    if kind == "callout":
+        target = to_paper(tuple(dim["pts"][0]))  # type: ignore[arg-type]
+        radius = float(dim.get("radius") or 0.0) * scale
+        d = _sub(place, target)
+        u = _unit(d)
+        tip = (target[0] + u[0] * radius, target[1] + u[1] * radius) if radius > 0 and math.hypot(*d) > radius else target
+        lines = dim_text(dim).split(chr(10))
+        width = max((P.text_width(line, TEXT_H) for line in lines), default=0.0) + 2.0
+        end = (place[0] + (1.0 if u[0] >= 0 else -1.0) * width, place[1])
+        return DimEntity("callout", owner, pts=(tip, place, end), lines=tuple(lines), scale=scale)
+    v, a, b = (to_paper(tuple(p)) for p in dim["pts"][:3])  # type: ignore[arg-type]
+    a1 = math.atan2(a[1] - v[1], a[0] - v[0])
+    a2 = math.atan2(b[1] - v[1], b[0] - v[0])
+    diff = (a2 - a1 + math.pi) % (2 * math.pi) - math.pi
+    first, second = (a, b) if diff >= 0 else (b, a)
+    return DimEntity("angular", owner, pts=(v, first, second), base=place, text=text, scale=scale)
 
 
 def mark_prims(mark: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: float) -> list[Prim]:

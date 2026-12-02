@@ -34,7 +34,7 @@ from shincad.drawing.model import (
     sheet_dimensions,
     view_scale,
 )
-from shincad.drawing.anchors import attach_circle, attach_points
+from shincad.drawing.anchors import Dangling, attach_circle, attach_edges, attach_length, attach_points, resolve_attach
 from shincad.drawing.model_items import auto_placement, model_dimensions, ref_key
 from shincad.drawing.resolve import _shifted as shifted_placement
 from shincad.drawing.render import MARGIN_LEFT, MARGIN_OTHER, TITLE_HEIGHT, border_rect
@@ -366,21 +366,59 @@ def _cmd_view_projected_add(document: "Document", params: dict) -> dict:
     return {"view_id": view["id"]}
 
 
+def _section_from(params: dict, flip: bool, key: str = "path") -> dict[str, Any]:
+    """The ``section`` record of ``p1``/``p2`` or of a polyline ``path`` (偏移剖面: cutting segments joined by perpendicular jogs)."""
+    from shincad.drawing.model import section_steps
+
+    raw = params.get(key)
+    if raw is not None:
+        path = [_point(p, f"{key} 的每個點") for p in raw]
+        if len(path) < 2:
+            raise CommandError("剖面線至少要有兩個點")
+    else:
+        if params.get("p1") is None or params.get("p2") is None:
+            raise CommandError("請給剖面線的 p1 與 p2，或偏移剖面的 path")
+        path = [_point(params["p1"], "p1"), _point(params["p2"], "p2")]
+    if len(path) == 2 and math.dist(path[0], path[1]) < 1e-6:
+        raise CommandError("剖面線的兩個端點不可相同")
+    if len(path) > 2:
+        try:
+            section_steps([(p[0], p[1]) for p in path], flip)
+        except ValueError as exc:
+            raise CommandError(str(exc)) from None
+    section: dict[str, Any] = {"p1": path[0], "p2": path[-1], "flip": flip}
+    if len(path) > 2:
+        section["path"] = path
+    return section
+
+
+def _hatch_from(params: dict) -> dict[str, float]:
+    hatch: dict[str, float] = {}
+    if params.get("hatch_angle") is not None:
+        hatch["angle"] = float(params["hatch_angle"])
+    if params.get("hatch_spacing") is not None:
+        if float(params["hatch_spacing"]) < 0.5:
+            raise CommandError("剖面線間距不可小於 0.5 mm")
+        hatch["spacing"] = float(params["hatch_spacing"])
+    return hatch
+
+
 def _cmd_view_section_add(document: "Document", params: dict) -> dict:
     drawing = _drawing(document)
     parent = _lookup(drawing, "views", params["parent_id"])
     if parent["kind"] in ("detail", "section"):
         raise CommandError("只能在模型視角或投影視圖上做剖面")
     source = _source(drawing)
-    p1, p2 = _point(params["p1"], "p1"), _point(params["p2"], "p2")
-    if math.dist(p1, p2) < 1e-6:
-        raise CommandError("剖面線的兩個端點不可相同")
+    section = _section_from(params, bool(params.get("flip", False)))
     sheet = _lookup(drawing, "sheets", parent["sheet"])
     letter = next_letter(drawing)
-    section = {"p1": p1, "p2": p2, "flip": bool(params.get("flip", False))}
+    fields: dict[str, Any] = {}
+    hatch = _hatch_from(params)
+    if hatch:
+        fields["hatch"] = hatch
     view = _new_view(
         document, drawing, sheet, "section", parent=parent["id"], section=section, label=letter,
-        name=params.get("name") or f"剖面 {letter}-{letter}", display="hidden_removed",
+        name=params.get("name") or f"剖面 {letter}-{letter}", display="hidden_removed", **fields,
     )
     geometry = compute_view(drawing, view, source)
     if geometry.error:
@@ -441,11 +479,19 @@ def _cmd_view_edit(document: "Document", params: dict) -> dict:
         if view["kind"] != "section":
             raise CommandError("只有剖面視圖可以反向")
         view["section"]["flip"] = bool(params["flip"])
-    if params.get("section_line") is not None:
+    if params.get("section_line") is not None or params.get("section_path") is not None:
         if view["kind"] != "section":
             raise CommandError("只有剖面視圖有剖面線")
-        view["section"]["p1"] = _point(params["section_line"][0], "section_line[0]")
-        view["section"]["p2"] = _point(params["section_line"][1], "section_line[1]")
+        if params.get("section_path") is not None:
+            view["section"] = _section_from({"path": params["section_path"]}, bool(view["section"].get("flip")))
+        else:
+            view["section"] = _section_from(
+                {"p1": params["section_line"][0], "p2": params["section_line"][1]}, bool(view["section"].get("flip"))
+            )
+    if params.get("hatch_angle") is not None or params.get("hatch_spacing") is not None:
+        if view["kind"] != "section":
+            raise CommandError("只有剖面視圖有剖面線（影線）")
+        view["hatch"] = {**view.get("hatch", {}), **_hatch_from(params)}
     if params.get("detail_circle") is not None:
         if view["kind"] != "detail":
             raise CommandError("只有細部放大圖有放大圓")
@@ -461,7 +507,7 @@ def _cmd_view_edit(document: "Document", params: dict) -> dict:
     if params.get("position") is not None:
         view["position"] = _point(params["position"], "position")
     _enforce_alignment(drawing, view)
-    if view["kind"] == "section" and params.get("section_line") is None and params.get("position") is None and params.get("flip") is not None:
+    if view["kind"] == "section" and params.get("section_line") is None and params.get("section_path") is None and params.get("position") is None and params.get("flip") is not None:
         parent = _lookup(drawing, "views", view["parent"])
         source = source_for(drawing)
         if source.shape is not None:
@@ -528,13 +574,41 @@ def _cmd_dimension_import_model(document: "Document", params: dict) -> dict:
                         old[field_name] = dim[field_name]
                 updated += 1
             else:
-                dimensions.append({"id": document.new_id("dim"), "view": view["id"], "source": "model", "text": "", **dim})
+                dimensions.append({"id": document.new_id("dim"), "view": view["id"], "source": "model", "text": "", "auto": True, **dim})
                 added += 1
         for key, old in existing.items():
             if key not in seen:
                 dimensions.remove(old)
                 removed += 1
+    _declutter(drawing, {v["sheet"] for v in views}, params.get("view_id"))
     return {"added": added, "updated": updated, "removed": removed}
+
+
+def _declutter(drawing: dict[str, Any], sheet_ids: set[str], view_id: str | None = None) -> int:
+    """Greedy collision-free placement of the automatically placed dimensions (``layout.declutter_sheet``); returns how many moved."""
+    from shincad.drawing.layout import declutter_sheet
+
+    source = source_for(drawing)
+    if source.shape is None:
+        return 0
+    moved = 0
+    for sheet_id in sorted(sheet_ids):
+        for dim_id, placement in declutter_sheet(drawing, sheet_id, source, view_id).items():
+            dim = _lookup(drawing, "dimensions", dim_id)
+            if math.dist(dim["placement"], placement) > 1e-6:
+                dim["placement"] = [placement[0], placement[1]]
+                moved += 1
+    return moved
+
+
+def _cmd_dimension_declutter(document: "Document", params: dict) -> dict:
+    drawing = _drawing(document)
+    if params.get("view_id"):
+        view = _lookup(drawing, "views", params["view_id"])
+        sheets = {view["sheet"]}
+    else:
+        sheets = {_sheet(drawing, params.get("sheet_id"))["id"]} if params.get("sheet_id") else {s["id"] for s in drawing["sheets"]}
+    return {"moved": _declutter(drawing, sheets, params.get("view_id"))}
 
 
 def _cmd_dimension_add(document: "Document", params: dict) -> dict:
@@ -556,6 +630,7 @@ def _cmd_dimension_add(document: "Document", params: dict) -> dict:
     if params.get("placement") is not None:
         dim["placement"] = _point(params["placement"], "placement")
     else:
+        dim["auto"] = True
         source = _source(drawing, need_shape=False)
         box = _view_box(drawing, view, source) if source.shape is not None else (-50.0, -50.0, 50.0, 50.0)
         stacks: dict[str, int] = {}
@@ -563,26 +638,56 @@ def _cmd_dimension_add(document: "Document", params: dict) -> dict:
         stacks["top"] = stacks["bottom"] = stacks["right"] = stacks["left"] = stacks["aligned"] = existing
         stacks["circ"] = existing
         dim["placement"] = auto_placement(dim, box, view_scale(drawing, view), stacks)
-    _attach(drawing, view, dim)
+    _attach(drawing, view, dim, params.get("edge", ""))
     drawing["dimensions"].append(dim)
     return {"dimension_id": dim["id"], "value": round(measure(dim), 6), "attached": "attach" in dim}
 
 
-def _attach(drawing: dict[str, Any], view: dict[str, Any], dim: dict[str, Any]) -> bool:
-    """Tie the points of a manual dimension to the model vertices / circle centres they lie on (all or nothing)."""
-    dim.pop("attach", None)
+def _model_for(drawing: dict[str, Any], view: dict[str, Any]) -> ModelSource | None:
+    """The model as ``view`` shows it, when it has geometry a dimension can be tied to (a part or an assembly)."""
     source = source_for(drawing)
-    if source.part is None or source.shape is None or view.get("kind") in ("harness",):
+    if source.shape is None or (source.part is None and source.assembly is None) or view.get("kind") == "harness":
+        return None
+    return view_source(drawing, view, source)
+
+
+def _attach(drawing: dict[str, Any], view: dict[str, Any], dim: dict[str, Any], on_edges: str = "") -> bool:
+    """Tie a manual dimension to the model: its points to the vertices / circle centres / edges they lie on (all or nothing).
+
+    ``on_edges``: the dimension was picked on edges (SolidWorks 選邊) so it stays tied to those edges rather than to
+    the vertices at their ends: ``length`` = the points are the two ends of one edge, ``between`` = a distance or an
+    angle between edges.
+    """
+    dim.pop("attach", None)
+    source = _model_for(drawing, view)
+    if source is None:
         return False
     frame = resolve_frame(drawing, view)
+    points = [tuple(p) for p in dim["pts"]]
+    attach: dict[str, Any] | None = None
     if dim["type"] in ("diameter", "radius"):
-        anchor = attach_circle(source, frame, tuple(dim["pts"][0]), float(dim["radius"]))  # type: ignore[arg-type]
-        anchors = [anchor] if anchor is not None else None
-    else:
-        anchors = attach_points(source, frame, [tuple(p) for p in dim["pts"]])  # type: ignore[misc]
-    if anchors is None:
+        anchor = attach_circle(source, frame, points[0], float(dim["radius"]))  # type: ignore[arg-type]
+        attach = {"anchors": [anchor]} if anchor is not None else None
+    elif dim["type"] != "callout":
+        attach = None
+        if on_edges == "length" and len(points) == 2:
+            anchors = attach_length(source, frame, points[0], points[1])  # type: ignore[arg-type]
+            attach = {"anchors": anchors} if anchors is not None else None
+        elif on_edges == "between":
+            attach = attach_edges(source, frame, dim["type"], points)  # type: ignore[arg-type]
+        if attach is None:
+            anchors = attach_points(source, frame, points)  # type: ignore[arg-type]
+            attach = {"anchors": anchors} if anchors is not None else attach_edges(source, frame, dim["type"], points)  # type: ignore[arg-type]
+    if attach is None:
         return False
-    dim["attach"] = {"anchors": anchors}
+    dim["attach"] = attach
+    if attach.get("mode"):
+        # the points an edge dimension measures are derived from its edges: make them the baseline right away
+        try:
+            dim["pts"] = [list(p) for p in resolve_attach(source, frame, attach)[0]]
+        except Dangling:
+            dim.pop("attach")
+            return False
     return True
 
 
@@ -591,6 +696,7 @@ def _cmd_dimension_edit(document: "Document", params: dict) -> dict:
     dim = _lookup(drawing, "dimensions", params["dimension_id"])
     if params.get("placement") is not None:
         dim["placement"] = _point(params["placement"], "placement")
+        dim.pop("auto", None)  # placed by hand now: the automatic layout leaves it alone
     if params.get("text") is not None:
         dim["text"] = params["text"]
     if params.get("pts") is not None:
@@ -646,8 +752,8 @@ def _cmd_center_mark_add(document: "Document", params: dict) -> dict:
     def add(centre: list[float], radius: float) -> None:
         if not exists(centre):
             mark = {"id": document.new_id("mark"), "view": view["id"], "kind": "center_mark", "center": centre, "radius": radius}
-            model = source_for(drawing)
-            if model.part is not None and model.shape is not None:
+            model = _model_for(drawing, view)
+            if model is not None:
                 anchor = attach_circle(model, resolve_frame(drawing, view), (centre[0], centre[1]), radius)
                 if anchor is not None:
                     mark["attach"] = {"anchors": [anchor]}
@@ -953,11 +1059,17 @@ def _specs() -> list[CommandSpec]:
         spec(
             "view_section_add",
             "剖面視圖：在父視圖上用剖面線（p1、p2，父視圖的模型座標 mm）切開模型，箭頭指向保留的那一側（flip 反向），剖面處畫剖面線。"
+            "偏移剖面：改給 path（折線點，父視圖模型座標）——第一段與最後一段是切割線段，中間用與它們垂直的轉折線段接起來，"
+            "例如 [[-40,0],[-10,0],[-10,15],[40,15]]（先在 y=0 切到 x=-10，轉折到 y=15 再切到 x=40）；每一段都必須與第一段平行或垂直，並沿第一段方向依序前進。"
+            "hatch_angle（剖面線角度，預設 45 度）與 hatch_spacing（間距 mm，預設 3）可調整剖面線。"
             "會在父視圖上標出剖面線與字母（A-A）。回傳 data.view_id 與 label。",
             "剖面視圖",
             _schema(
-                "parent_id", "p1", "p2", parent_id=_VIEW_ID, p1={**_VEC2, "description": "剖面線起點（父視圖模型座標 mm）"},
-                p2={**_VEC2, "description": "剖面線終點"}, flip={"type": "boolean", "description": "反向（保留另一側）"}, position=_POSITION, name={"type": "string"},
+                "parent_id", parent_id=_VIEW_ID, p1={**_VEC2, "description": "剖面線起點（父視圖模型座標 mm）；偏移剖面請改用 path"},
+                p2={**_VEC2, "description": "剖面線終點"}, path={"type": "array", "items": _VEC2, "minItems": 2, "description": "偏移剖面的折線（父視圖模型座標 mm），取代 p1、p2"},
+                flip={"type": "boolean", "description": "反向（保留另一側）"}, position=_POSITION, name={"type": "string"},
+                hatch_angle={"type": "number", "description": "剖面線角度（度，預設 45）"},
+                hatch_spacing={"type": "number", "minimum": 0.5, "description": "剖面線間距（圖紙 mm，預設 3）"},
             ),
             _cmd_view_section_add,
         ),
@@ -974,12 +1086,15 @@ def _specs() -> list[CommandSpec]:
         spec(
             "view_edit",
             "修改視圖：position（移動；投影／剖面視圖會維持與父視圖對齊）、scale、display、tangent、name；"
-            "模型視角可改 orientation；剖面視圖可改 flip 或 section_line=[[x,y],[x,y]]；細部放大圖可改 detail_circle={center, radius}。",
+            "模型視角可改 orientation；剖面視圖可改 flip、section_line=[[x,y],[x,y]]、section_path（偏移剖面折線）、hatch_angle、hatch_spacing；細部放大圖可改 detail_circle={center, radius}。",
             "編輯視圖",
             _schema(
                 "view_id", view_id=_VIEW_ID, position=_POSITION, scale=_SCALE, display=_DISPLAY, tangent={"type": "boolean"},
                 name={"type": "string"}, orientation={"type": "string", "enum": list(ORIENTATIONS)}, flip={"type": "boolean"},
 section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
+                section_path={"type": "array", "items": _VEC2, "minItems": 2, "description": "偏移剖面的折線（父視圖模型座標 mm）"},
+                hatch_angle={"type": "number", "description": "剖面線角度（度）"},
+                hatch_spacing={"type": "number", "minimum": 0.5, "description": "剖面線間距（圖紙 mm）"},
                 detail_circle={"type": "object", "properties": {"center": _VEC2, "radius": {"type": "number", "exclusiveMinimum": 0}}, "required": ["center", "radius"]},
                 exploded={"type": "boolean", "description": "以爆炸狀態顯示（只用於組合件工程圖；採用組合件的爆炸視圖步驟；投影、剖面、細部視圖跟隨來源視圖）"},
             ),
@@ -999,13 +1114,19 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
         spec(
             "dimension_add",
             "智慧型尺寸：在視圖上加尺寸（從動尺寸，只量測不驅動模型）。座標都是該視圖的模型座標 mm。type：horizontal／vertical／aligned 要 2 個點；"
-            "diameter／radius 要 1 個點（圓心）與 radius；angle 要 3 個點（頂點、第一邊上一點、第二邊上一點）。placement：尺寸線／文字的位置（省略則自動排在視圖外）。回傳 data.dimension_id 與量測值。",
+            "diameter／radius 要 1 個點（圓心）與 radius；angle 要 3 個點（頂點、第一邊上一點、第二邊上一點）。"
+            "點落在模型的頂點、圓心或邊線上時，尺寸會記住模型的邊（兩條平行邊的距離、邊長、兩邊夾角、圓弧半徑／直徑），模型改變時自動跟著走；組合件工程圖則記住零組件加零件上的邊。placement：尺寸線／文字的位置（省略則自動排在視圖外）。回傳 data.dimension_id 與量測值。",
             "智慧型尺寸",
             _schema(
                 "view_id", "type", view_id=_VIEW_ID, type={"type": "string", "enum": list(DIM_TYPES)},
                 pts={"type": "array", "items": _VEC2, "description": "量測點（視圖模型座標 mm）"},
                 radius={"type": "number", "exclusiveMinimum": 0, "description": "圓／弧半徑（直徑、半徑尺寸用）"},
                 placement={**_VEC2, "description": "尺寸線或文字的位置（視圖模型座標 mm）"}, text={"type": "string", "description": "取代文字，<DIM> 代表量測值"},
+                edge={
+                    "type": "string", "enum": ["length", "between"],
+                    "description": "像 SolidWorks 直接點邊線：length＝兩個量測點是同一條邊的兩端（邊長），尺寸綁在那條邊上；"
+                    "between＝兩條邊之間的距離（第二點是第一點在另一條邊上的垂足）或夾角，尺寸綁在那兩條邊上。邊線還在，尺寸就不會懸置（省略＝綁在頂點上）",
+                },
             ),
             _cmd_dimension_add,
         ),
@@ -1021,6 +1142,14 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
             "重新吸附尺寸",
             _schema("dimension_id", dimension_id={"type": "string"}, pts={"type": "array", "items": _VEC2}, radius={"type": "number", "exclusiveMinimum": 0}),
             _cmd_dimension_reattach,
+        ),
+        spec(
+            "dimension_declutter",
+            "自動排開：把自動放置的尺寸與孔／圓角／倒角標註（匯入的模型項目、沒指定 placement 的尺寸）重新排位，"
+            "避開視圖線條與彼此重疊；手動拖曳或指定 placement 的尺寸不會被移動。view_id 或 sheet_id 限定範圍（省略＝全部圖頁）。回傳 data.moved 移動的數量。",
+            "自動排開標註",
+            _schema(view_id=_VIEW_ID, sheet_id=_SHEET_ID),
+            _cmd_dimension_declutter,
         ),
         spec("dimension_delete", "刪除尺寸。", "刪除尺寸", _schema("dimension_id", dimension_id={"type": "string"}), _cmd_dimension_delete),
         spec(
@@ -1079,7 +1208,8 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
         ),
         spec(
             "drawing_export_dxf",
-            "把圖頁匯出成 DXF（R2000，單位 mm，1:1 紙張尺寸）：圖層 VISIBLE 可見線、HIDDEN 隱藏線、CENTER 中心線、DIMENSIONS 尺寸、HATCH 剖面線、TEXT 文字、BORDER 圖框、TABLE 表格。",
+            "把圖頁匯出成 DXF（R2000，單位 mm，1:1 紙張尺寸）：圖層 VISIBLE 可見線、HIDDEN 隱藏線、CENTER 中心線、DIMENSIONS 尺寸、HATCH 剖面線、TEXT 文字、BORDER 圖框、TABLE 表格。"
+            "尺寸輸出成真正的 DIMENSION 實體（線性／對齊／半徑／直徑／角度，尺寸樣式 SHINCAD，AutoCAD 類軟體可直接編輯數值），孔／圓角／倒角標註輸出成 LEADER 加 MTEXT。",
             "匯出 DXF",
             _schema("path", path={"type": "string", "minLength": 1, "description": "輸出的 .dxf 檔完整路徑"}, sheet_id=_SHEET_ID),
             _cmd_drawing_export_dxf, touches_files=True,

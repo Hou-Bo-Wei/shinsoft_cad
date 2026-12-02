@@ -9,6 +9,7 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QLabel,
     QLineEdit,
@@ -307,6 +308,18 @@ class PropertiesPanel(QWidget):
             flip.clicked.connect(lambda checked: self._run("view_edit", {"view_id": view_id, "flip": bool(checked)}))
             self.fields["flip"] = flip
             form.addRow(flip)
+            hatch = view.get("hatch") or {}
+            for key, label, low, high, default, unit in (
+                ("hatch_angle", "剖面線角度", -180.0, 180.0, 45.0, "°"), ("hatch_spacing", "剖面線間距", 0.5, 20.0, 3.0, " mm"),
+            ):
+                spin = QDoubleSpinBox()
+                spin.setRange(low, high)
+                spin.setDecimals(1)
+                spin.setSuffix(unit)
+                spin.setValue(float(hatch.get(key.split("_")[1], default)))
+                spin.editingFinished.connect(lambda s=spin, k=key: self._run("view_edit", {"view_id": view_id, k: s.value()}))
+                self.fields[key] = spin
+                form.addRow(label, spin)
         button = QPushButton("刪除視圖")
         button.clicked.connect(lambda: self._run("view_delete", {"view_id": view_id}))
         self.fields["delete"] = button

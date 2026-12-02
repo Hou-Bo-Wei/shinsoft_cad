@@ -220,7 +220,9 @@ def _model_state_tool() -> dict[str, Any]:
     )
 
 
-def build_toolset(registry: CommandRegistry | None = None, *, include_assembly: bool = False) -> ToolSet:
+def build_toolset(
+    registry: CommandRegistry | None = None, *, include_assembly: bool = False, include_drawing: bool = False
+) -> ToolSet:
     """Generate the assistant's tools from ``registry`` (default: the built-in registry).
 
     Loads the feature type plugins (sketch/extrude) on first use. Raises
@@ -232,7 +234,12 @@ def build_toolset(registry: CommandRegistry | None = None, *, include_assembly: 
         registry = default_registry()
     entries: list[tuple[dict[str, Any], ToolBinding]] = []
     for spec in registry.specs():
-        if spec.touches_files or spec.drawing_only or (spec.assembly_only and not include_assembly):
+        if spec.touches_files:
+            continue
+        if include_drawing:  # a drawing document only has the drawing commands
+            if not spec.drawing_only:
+                continue
+        elif spec.drawing_only or (spec.assembly_only and not include_assembly):
             continue
         if spec.feature_type_variants:
             entries.extend(_variant_tools(spec))
@@ -367,11 +374,43 @@ def summarize_assembly(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def summarize_drawing(data: dict[str, Any]) -> dict[str, Any]:
+    """Compact state of a drawing document's plain-dict content (sheets, views, dimensions and other annotations)."""
+    from shincad.drawing.annotate import dim_text
+
+    def rows(key: str, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+        return [{f: item[f] for f in fields if f in item} for item in data.get(key, []) if isinstance(item, dict)]
+
+    dims: list[dict[str, Any]] = []
+    for dim in data.get("dimensions", []):
+        if not isinstance(dim, dict):
+            continue
+        try:
+            text = dim_text(dim)
+        except Exception:  # noqa: BLE001 - a damaged dimension must not break the state
+            text = ""
+        dims.append({"id": dim.get("id"), "view": dim.get("view"), "type": dim.get("type"), "text": text, "attached": bool(dim.get("attach") or dim.get("ref"))})
+    return {
+        "model": data.get("model"),
+        "projection": data.get("projection"),
+        "sheets": rows("sheets", ("id", "name", "size", "orientation", "scale")),
+        "views": rows("views", ("id", "name", "kind", "sheet", "orientation", "parent", "position", "scale", "label", "display")),
+        "dimensions": dims,
+        "marks": rows("marks", ("id", "view", "kind")),
+        "notes": rows("notes", ("id", "sheet", "text")),
+        "balloons": rows("balloons", ("id", "view", "item")),
+        "tables": rows("tables", ("id", "sheet", "kind")),
+        "title": {k: v for k, v in (data.get("title") or {}).items() if v},
+    }
+
+
 def summarize_document(document: "Document") -> dict[str, Any]:
     """Compact model state: parts, feature tree with rebuild state, geometry (assemblies: components, mates, routing)."""
     out: dict[str, Any] = {"document": document.name, "parts": [summarize_part(part) for part in document.parts]}
     if getattr(document, "assembly_data", None) is not None:
         out["assembly"] = summarize_assembly(document.assembly_data)
+    if getattr(document, "drawing_data", None) is not None:
+        out["drawing"] = summarize_drawing(document.drawing_data)
     return out
 
 

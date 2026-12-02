@@ -38,6 +38,7 @@ COMPACT_CHARS = 120_000
 KEEP_TURNS = 2
 STOP_WAIT_MS = 5000
 EMPTY_HINT = "用中文描述想建的零件，例如：\n「畫一個 100×60×20 的板子，四角各一個 M6 柱孔」"
+DRAWING_HINT = "用中文描述想做的工程圖，例如：\n「放標準三視圖，匯入模型尺寸，再加一個通過中心的 A-A 剖面」"
 ASSEMBLY_HINT = "用中文描述想做的組合件，例如：\n「插入底板和兩個接頭，從 J1 的腳位 1 拉一條紅線到 J2 的腳位 2」"
 _STATUS = {"thinking": "思考中…", "writing": "回覆中…"}
 
@@ -107,6 +108,7 @@ class ChatPanel(QWidget):
         parent: QWidget | None = None,
         *,
         assembly: bool = False,
+        drawing: bool = False,
         context_provider: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(parent)
@@ -114,6 +116,8 @@ class ChatPanel(QWidget):
         self.selection = selection
         #: True in an assembly window: the assistant gets the assembly tools and prompt.
         self.assembly = assembly
+        #: True in a drawing window: the assistant gets the drawing toolset and prompt.
+        self.drawing = drawing
         self._context_provider = context_provider
         # Replaceable (tests use fakes): how to get a client, whether a key exists, the model name.
         self.client_factory: Callable[[], Any] = _default_client_factory
@@ -201,7 +205,7 @@ class ChatPanel(QWidget):
         root.addWidget(self.selection_label)
 
         self.input = InputEdit(self)
-        self.input.setPlaceholderText("描述想建的零件…（Enter 送出，Shift+Enter 換行）")
+        self.input.setPlaceholderText(f"描述想{'做的工程圖' if self.drawing else '做的組合件' if self.assembly else '建的零件'}…（Enter 送出，Shift+Enter 換行）")
         self.input.setFixedHeight(64)
         self.input.submitted.connect(self.submit)
         root.addWidget(self.input)
@@ -349,7 +353,7 @@ class ChatPanel(QWidget):
         if self._assistant is None:
             try:
                 from shincad.llm import ModelingAssistant
-                from shincad.llm.assistant import ASSEMBLY_SYSTEM_PROMPT, SYSTEM_PROMPT
+                from shincad.llm.assistant import ASSEMBLY_SYSTEM_PROMPT, DRAWING_SYSTEM_PROMPT, SYSTEM_PROMPT
                 from shincad.llm.assistant_tools import build_toolset
 
                 client = self.client_factory()
@@ -358,8 +362,8 @@ class ChatPanel(QWidget):
                     client,
                     executor=self.runner.executor,
                     context_provider=self._selection_context,
-                    toolset=build_toolset(self.controller.session.registry, include_assembly=self.assembly),
-                    system_prompt=ASSEMBLY_SYSTEM_PROMPT if self.assembly else SYSTEM_PROMPT,
+                    toolset=build_toolset(self.controller.session.registry, include_assembly=self.assembly, include_drawing=self.drawing),
+                    system_prompt=DRAWING_SYSTEM_PROMPT if self.drawing else ASSEMBLY_SYSTEM_PROMPT if self.assembly else SYSTEM_PROMPT,
                 )
                 self._assistant_session = self.controller.session
             except Exception as exc:  # noqa: BLE001 - shown to the user, never raised into the GUI
@@ -567,7 +571,7 @@ class ChatPanel(QWidget):
         self._add_widget(kind, Notice(kind, text, button))
 
     def _show_hint(self) -> None:
-        self._hint = QLabel(ASSEMBLY_HINT if self.assembly else EMPTY_HINT)
+        self._hint = QLabel(DRAWING_HINT if self.drawing else ASSEMBLY_HINT if self.assembly else EMPTY_HINT)
         self._hint.setWordWrap(True)
         self._hint.setStyleSheet("color:#777; padding:12px;")
         self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)

@@ -34,6 +34,7 @@ class DrawingController(QObject):
         self.session: Session
         self._saved_state: dict = {}
         self.busy = BusyIndicator()
+        self._lock_reason: str | None = None
         self._install(new_drawing_document("", UNTITLED), None)
 
     def _install(self, document: Document, path: Path | None) -> None:
@@ -43,14 +44,39 @@ class DrawingController(QObject):
         document.add_listener(self._on_notify)
         self._saved_state = document.to_dict(with_view=True)
 
+    # -- lock (the AI assistant is editing) --------------------------------------------------------
+
+    #: The assistant's chat panel reads this (a part document has a part, a drawing does not).
+    part = None
+
+    @property
+    def locked(self) -> bool:
+        return self._lock_reason is not None
+
+    def set_locked(self, reason: str | None) -> None:
+        """Refuse user edits, undo/redo, new and open while ``reason`` is set (the assistant uses ``Session``)."""
+        if reason != self._lock_reason:
+            self._lock_reason = reason
+            self.state_changed.emit()
+
+    def _refuse(self, report: bool = True) -> CommandResult:
+        message = f"{self._lock_reason}，請等它完成或按「停止」"
+        if report:
+            self.error.emit(message)
+        return CommandResult(ok=False, message=message)
+
     # -- lifecycle --------------------------------------------------------------------------------
 
     def new(self, model_path: str = "", **options) -> None:  # type: ignore[no-untyped-def]
+        if self.locked:
+            raise RuntimeError(self._lock_reason)
         self._install(new_drawing_document(model_path, UNTITLED, **options), None)
         self._announce()
 
     def open(self, path: str | os.PathLike) -> None:
         """Load a ``.shdrw`` file; ``FileFormatError`` leaves the current document alone."""
+        if self.locked:
+            raise RuntimeError(self._lock_reason)
         with self.busy.guard():
             document = load_drawing(path)
             self._install(document, Path(path))
@@ -111,6 +137,8 @@ class DrawingController(QObject):
     # -- commands ------------------------------------------------------------------------------------
 
     def execute(self, name: str, params: dict | None = None, *, report: bool = True) -> CommandResult:
+        if self.locked:
+            return self._refuse(report)
         with self.busy.guard():
             result = self.session.execute(name, params)
         self.state_changed.emit()
@@ -119,12 +147,18 @@ class DrawingController(QObject):
         return result
 
     def undo(self) -> bool:
+        if self.locked:
+            self._refuse()
+            return False
         with self.busy.guard():
             done = self.session.undo()
         self.state_changed.emit()
         return done
 
     def redo(self) -> bool:
+        if self.locked:
+            self._refuse()
+            return False
         with self.busy.guard():
             done = self.session.redo()
         self.state_changed.emit()

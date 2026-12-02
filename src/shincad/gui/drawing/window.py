@@ -33,11 +33,13 @@ from shincad.drawing.render import view_transform
 from shincad.drawing.views import ViewGeometry, compute_view
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
+from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.command_manager import CommandManager
-from shincad.gui.drawing import tools as tools_module
+from shincad.gui.drawing import ai_context, tools as tools_module
 from shincad.gui.drawing.controller import DrawingController
 from shincad.gui.drawing.panels import DrawingTree, PropertiesPanel, ToolPanel
 from shincad.gui.drawing.scene import DrawingView, SheetScene
+from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 
 _logger = logging.getLogger("shincad.gui")
 
@@ -107,6 +109,13 @@ class DrawingWindow(QMainWindow):
         self.sheet_tabs = QTabBar()
         self.sheet_tabs.setShape(QTabBar.Shape.RoundedSouth)
         self.sheet_tabs.setExpanding(False)
+        self.chat_panel = ChatPanel(
+            self.controller, None, drawing=True,
+            context_provider=lambda: ai_context.selection_text(self.controller, self.sheet_id, self.selected, self.tool.title),
+        )
+        self.chat_panel.can_start = self._ai_blocker
+        self.task_pane = TaskPane()
+        self.task_pane.add_tab("AI 助手", self.chat_panel)
         self.tools = {cls.key: cls(self) for cls in tools_module.TOOLS}
         self.tool = self.tools["select"]
         #: Replaceable by tests: (title, label, text, multiline) -> text or None.
@@ -141,9 +150,11 @@ class DrawingWindow(QMainWindow):
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.left_stack)
         self.splitter.addWidget(center)
+        self.splitter.addWidget(self.task_pane)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([LEFT_WIDTH, 1280 - LEFT_WIDTH])
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setSizes([LEFT_WIDTH, 1280 - LEFT_WIDTH - self.task_pane.collapsed_width(), self.task_pane.collapsed_width()])
         holder = QWidget()
         outer = QVBoxLayout(holder)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -189,6 +200,7 @@ class DrawingWindow(QMainWindow):
         self.harness_action = action("攤平佈線", "harness", "把組合件的線束攤平成 2D 線束圖並附電線清單", self.add_harness)
         self.add_sheet_action = action("新增圖頁", "sheet", "在工程圖加一張圖頁", self.add_sheet)
         self.delete_sheet_action = action("刪除圖頁", "delete", "刪除目前的圖頁", self.delete_sheet)
+        self.task_pane_action = action("任務窗格", "task_pane", "顯示或收合右側的任務窗格（AI 助手）", self.toggle_task_pane)
 
     def _build_menus(self) -> None:
         menus = self.menuBar()
@@ -205,6 +217,7 @@ class DrawingWindow(QMainWindow):
             edit_menu.addAction(item)
         view_menu = menus.addMenu("檢視")
         view_menu.addAction(self.fit_action)
+        view_menu.addAction(self.task_pane_action)
         insert_menu = menus.addMenu("插入")
         for item in (
             self.model_view_action, self.standard_action, self.projected_action, self.section_action, self.detail_action,
@@ -260,6 +273,41 @@ class DrawingWindow(QMainWindow):
         self.view.key_pressed.connect(self._key)
         self.sheet_tabs.currentChanged.connect(self._tab_changed)
         self.tool_panel.cancelled.connect(lambda: self.set_tool("select"))
+        self.task_pane.expanded_changed.connect(self._on_task_pane_toggled)
+        self.chat_panel.settings_requested.connect(self.open_ai_settings)
+
+    # -- AI assistant -------------------------------------------------------------------------------------------------------
+
+    def _ai_blocker(self) -> str | None:
+        """The assistant edits the drawing through commands: drop whatever the active tool has half collected first."""
+        if self.tool.key != "select":  # the select tool's cancel would drop the selection the assistant is told about
+            self.tool.cancel()
+        return None
+
+    def _on_task_pane_toggled(self, expanded: bool) -> None:
+        sizes = self.splitter.sizes()
+        collapsed = self.task_pane.collapsed_width()
+        target = TASK_PANE_WIDTH + collapsed if expanded else collapsed
+        sizes[1] = max(200, sizes[1] + sizes[2] - target)
+        sizes[2] = target
+        self.splitter.setSizes(sizes)
+
+    def toggle_task_pane(self) -> None:
+        if self.task_pane.expanded:
+            self.task_pane.collapse()
+        else:
+            self.task_pane.expand()
+
+    def open_ai_settings(self) -> None:
+        from shincad.gui.ai_settings_dialog import AiSettingsDialog
+
+        dialog = AiSettingsDialog(self)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self.statusBar().showMessage("AI 助手設定已儲存", 5000)
+            self.chat_panel.settings_changed()
+        else:
+            self.chat_panel.refresh_state()
+        dialog.deleteLater()
 
     # -- accessors for the tools -----------------------------------------------------------------------------------
 
@@ -490,8 +538,8 @@ class DrawingWindow(QMainWindow):
         self.setWindowTitle(controller.window_title())
         self.undo_action.setText(controller.undo_text())
         self.redo_action.setText(controller.redo_text())
-        self.undo_action.setEnabled(controller.session.can_undo)
-        self.redo_action.setEnabled(controller.session.can_redo)
+        self.undo_action.setEnabled(controller.session.can_undo and not controller.locked)
+        self.redo_action.setEnabled(controller.session.can_redo and not controller.locked)
         source = controller.source
         has_model = source.shape is not None
         self.model_label.setText(f"模型：{Path(source.path).name}" if source.path else "（沒有模型）")
@@ -565,6 +613,7 @@ class DrawingWindow(QMainWindow):
         return answer == file_ui.DISCARD
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
         if self.confirm_discard():
             event.accept()
         else:

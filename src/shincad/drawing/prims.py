@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 Vec2 = tuple[float, float]
 
-__all__ = ["LAYERS", "Prim", "SheetRender", "arrow_head", "arc", "circle", "line", "poly", "solid", "text", "text_width"]
+__all__ = ["DimEntity", "LAYERS", "Prim", "SheetRender", "arrow_head", "arc", "circle", "line", "poly", "solid", "text", "text_width"]
 
 #: Layer name -> (zh-TW label, AutoCAD colour index). The DXF writer and the Qt scene both use these.
 LAYERS = {
@@ -44,6 +44,31 @@ class Prim:
     closed: bool = False
     #: The view this primitive belongs to (it moves with it), "" for sheet-level items.
     group: str = ""
+
+
+@dataclass(frozen=True)
+class DimEntity:
+    """A dimension as its definition (paper mm), for the DXF writer: ``DIMENSION`` entities instead of loose lines.
+
+    ``kind``: ``linear`` (``angle`` 0 or 90 degrees, ``pts`` the two measured points, ``base`` a point of the dimension
+    line), ``aligned`` (``offset`` of the dimension line, left of the pts direction), ``radius`` / ``diameter``
+    (``pts[0]`` centre, ``radius``, ``angle`` towards the text), ``angular`` (``pts`` vertex and the two arm points in
+    counter-clockwise order, ``base`` a point on the arc) or ``callout`` (``pts`` tip, shoulder start and shoulder end,
+    ``lines`` the text). ``text`` replaces the measured text (``<>`` = the measurement); ``scale`` is the view scale
+    (paper = model x scale), so the CAD tool shows the model value.
+    """
+
+    kind: str
+    owner: str
+    layer: str = "DIMENSIONS"
+    pts: tuple[Vec2, ...] = ()
+    base: Vec2 = (0.0, 0.0)
+    angle: float = 0.0
+    offset: float = 0.0
+    radius: float = 0.0
+    text: str = ""
+    lines: tuple[str, ...] = ()
+    scale: float = 1.0
 
 
 def line(layer: str, a: Vec2, b: Vec2, *, style: str = "continuous", width: float = 0.25, owner: str = "") -> Prim:
@@ -97,6 +122,8 @@ class SheetRender:
     problems: list[str] = field(default_factory=list)
     #: owner ("dim:dim3") -> zh-TW reason, for dimensions / marks whose model geometry can no longer be found.
     dangling: dict[str, str] = field(default_factory=dict)
+    #: The dimensions of the sheet as definitions (the DXF export writes them as DIMENSION entities).
+    dim_entities: list[DimEntity] = field(default_factory=list)
 
     def by_layer(self) -> dict[str, list[Prim]]:
         out: dict[str, list[Prim]] = {}

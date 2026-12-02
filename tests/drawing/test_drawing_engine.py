@@ -464,8 +464,10 @@ def test_dxf_export_layers_and_entities(tmp_path, drawing):
     assert per_layer["HIDDEN"] == 0  # hidden lines are removed by default
     circles = [e for e in doc.modelspace() if e.dxftype() == "CIRCLE" and e.dxf.layer == "VISIBLE"]
     assert sorted(round(c.dxf.radius, 6) for c in circles) == [5.0, 5.0]
-    texts = {e.dxf.text for e in doc.modelspace() if e.dxftype() == "TEXT" and e.dxf.layer == "DIMENSIONS"}
-    assert {"100", "60", "Ø10", "10"} <= texts
+    # dimensions are real DIMENSION entities now (editable in a CAD tool); the shown text sits in the entity's block
+    dims = [e for e in doc.modelspace() if e.dxftype() == "DIMENSION" and e.dxf.layer == "DIMENSIONS"]
+    texts = {t.text for e in dims for t in doc.blocks.get(e.dxf.geometry) if t.dxftype() == "MTEXT"}
+    assert {"100", "60", "%%c10", "10"} <= texts
     # paper size: the frame fills the sheet minus its margins
     frame = [e for e in doc.modelspace() if e.dxftype() == "LWPOLYLINE" and e.dxf.layer == "BORDER"]
     xs = [p[0] for e in frame for p in e.get_points()]

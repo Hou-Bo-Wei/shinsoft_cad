@@ -14,6 +14,7 @@ from shincad.drawing.anchors import Dangling, resolve_attach
 from shincad.drawing.model import resolve_frame
 from shincad.drawing.model_items import fresh_items, ref_key
 from shincad.drawing.source import ModelSource
+from shincad.drawing.views import view_source
 
 __all__ = ["DANGLING_MODEL", "resolve_dimension", "resolve_mark"]
 
@@ -52,7 +53,7 @@ def resolve_dimension(
     if not attach:
         return dim, ""
     try:
-        pts, radius = resolve_attach(source, resolve_frame(drawing, view), attach)
+        pts, radius = resolve_attach(view_source(drawing, view, source), resolve_frame(drawing, view), attach)
     except Dangling as exc:
         return dim, str(exc)
     eff = {**dim, "pts": [list(p) for p in pts]}
@@ -67,7 +68,7 @@ def resolve_mark(drawing: dict[str, Any], mark: dict[str, Any], view: dict[str, 
     if not attach or mark.get("kind") != "center_mark":
         return mark, ""
     try:
-        pts, radius = resolve_attach(source, resolve_frame(drawing, view), attach)
+        pts, radius = resolve_attach(view_source(drawing, view, source), resolve_frame(drawing, view), attach)
     except Dangling as exc:
         return mark, str(exc)
     eff = {**mark, "center": list(pts[0])}

@@ -8,7 +8,7 @@ from typing import Any
 
 from shincad.drawing import geom2d
 from shincad.drawing import prims as P
-from shincad.drawing.annotate import balloon_prims, dim_prims, mark_prims
+from shincad.drawing.annotate import balloon_prims, dim_entity, dim_prims, mark_prims
 from shincad.drawing.bom import BOM_COLUMNS, bom_table
 from shincad.drawing.model import (
     TITLE_FIELDS,
@@ -17,6 +17,7 @@ from shincad.drawing.model import (
     get_drawing,
     item_by_id,
     section_arrow,
+    section_path,
     sheet_dimensions,
     view_scale,
 )
@@ -25,7 +26,7 @@ from shincad.drawing.resolve import resolve_dimension, resolve_mark
 from shincad.drawing.source import ModelSource, source_for
 from shincad.drawing.views import ViewGeometry, compute_view
 
-__all__ = ["MARGIN_LEFT", "MARGIN_OTHER", "TITLE_HEIGHT", "TITLE_WIDTH", "border_rect", "render_sheet", "table_box", "title_block_box", "view_transform"]
+__all__ = ["MARGIN_LEFT", "hatch_style", "MARGIN_OTHER", "TITLE_HEIGHT", "TITLE_WIDTH", "border_rect", "render_sheet", "table_box", "title_block_box", "view_transform"]
 
 MARGIN_LEFT = 20.0
 MARGIN_OTHER = 10.0
@@ -72,12 +73,21 @@ def _curve_prims(curves, to_paper, scale: float, layer: str, style: str, width: 
     return out
 
 
-def _hatch_prims(geometry: ViewGeometry, to_paper, scale: float, owner: str) -> list[Prim]:  # type: ignore[no-untyped-def]
+def hatch_style(view: dict[str, Any]) -> tuple[float, float]:
+    """``(angle in degrees, spacing in paper mm)`` of the section lines of a view (default 45 degrees, 3 mm)."""
+    hatch = view.get("hatch") or {}
+    angle = hatch.get("angle", 45.0)
+    spacing = hatch.get("spacing", HATCH_SPACING)
+    return (float(angle) if isinstance(angle, (int, float)) else 45.0, float(spacing) if isinstance(spacing, (int, float)) and spacing > 0 else HATCH_SPACING)
+
+
+def _hatch_prims(geometry: ViewGeometry, to_paper, scale: float, owner: str, view: dict[str, Any]) -> list[Prim]:  # type: ignore[no-untyped-def]
     if not geometry.hatch_chains:
         return []
     chains = [[to_paper(p) for p in chain] for chain in geometry.hatch_chains]
     out: list[Prim] = []
-    for a, b in geom2d.hatch_lines(chains, HATCH_SPACING, 45.0):
+    angle, spacing = hatch_style(view)
+    for a, b in geom2d.hatch_lines(chains, spacing, angle):
         if geometry.clip is not None:
             centre = to_paper(geometry.clip[0])
             piece = geom2d._clip_segment_to_circle(a, b, centre, geometry.clip[1] * scale)
@@ -102,7 +112,7 @@ def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeo
             out += _curve_prims(geometry.tangent_hidden, to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
     elif display == "wireframe":
         out += _curve_prims(geometry.hidden, to_paper, scale, "VISIBLE", "continuous", 0.35, owner)
-    out += _hatch_prims(geometry, to_paper, scale, owner)
+    out += _hatch_prims(geometry, to_paper, scale, owner, view)
     for (lx, ly), label, angle in geometry.labels:
         a = math.radians(angle)
         px, py = to_paper((lx, ly))
@@ -143,16 +153,18 @@ def _parent_marks(drawing: dict[str, Any], child: dict[str, Any], parent: dict[s
     out: list[Prim] = []
     if child["kind"] == "section":
         section = child["section"]
-        p1, p2 = to_paper(tuple(section["p1"])), to_paper(tuple(section["p2"]))  # type: ignore[arg-type]
-        d = (p2[0] - p1[0], p2[1] - p1[1])
-        length = math.hypot(*d) or 1.0
-        u = (d[0] / length, d[1] / length)
+        path = [to_paper(p) for p in section_path(section)]
         a = section_arrow(section)
-        seg = min(6.0, length / 3)
-        out.append(P.line("CENTER", (p1[0] + u[0] * seg, p1[1] + u[1] * seg), (p2[0] - u[0] * seg, p2[1] - u[1] * seg), style="center", owner=owner))
-        for end, direction in ((p1, 1.0), (p2, -1.0)):
-            inner = (end[0] + u[0] * seg * direction, end[1] + u[1] * seg * direction)
-            out.append(P.line("CENTER", end, inner, width=0.7, owner=owner))
+        for k, (p, q) in enumerate(zip(path, path[1:])):
+            d = (q[0] - p[0], q[1] - p[1])
+            length = math.hypot(*d) or 1.0
+            u = (d[0] / length, d[1] / length)
+            seg = min(6.0, length / 3)
+            out.append(P.line("CENTER", (p[0] + u[0] * seg, p[1] + u[1] * seg), (q[0] - u[0] * seg, q[1] - u[1] * seg), style="center", owner=owner))
+            # thick ends where the line starts, ends or changes direction
+            out.append(P.line("CENTER", p, (p[0] + u[0] * seg, p[1] + u[1] * seg), width=0.7, owner=owner))
+            out.append(P.line("CENTER", q, (q[0] - u[0] * seg, q[1] - u[1] * seg), width=0.7, owner=owner))
+        for end in (path[0], path[-1]):
             tip = (end[0] + a[0] * 8.0, end[1] + a[1] * 8.0)
             out.append(P.line("CENTER", end, tip, width=0.5, owner=owner))
             out.append(P.arrow_head(tip, a, 3.0, 0.9, layer="CENTER", owner=owner))
@@ -317,6 +329,9 @@ def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: 
         result.prims.extend(
             replace(p, group=view["id"], **({"layer": layer} if layer else {})) for p in dim_prims(effective, to_paper, scale)
         )
+        entity = dim_entity(effective, to_paper, scale)
+        if entity is not None:
+            result.dim_entities.append(replace(entity, layer=layer or entity.layer))
     for mark in drawing.get("marks", []):
         view = on_sheet.get(mark.get("view"))
         if view is None or view["id"] not in geometries or geometries[view["id"]].error:

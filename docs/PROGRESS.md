@@ -123,7 +123,7 @@
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
 | Wave O | 草圖：雲形線、橢圓／部分橢圓、連動的轉換圖元（在邊線上、中斷連結）、AI 草圖 schema 加入 spline／ellipse | 完成（見 Wave O 備忘） |
 | Wave P | 佈線即時跟隨（拖曳零組件／經過點）、自動佈線避開零組件、從清單選連接點 | 完成（見 Wave P 備忘） |
-| M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；見備忘的限制） |
+| M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；Wave R 加上邊線錨點、DXF DIMENSION 實體、AI 面板、偏移剖面、自動排開標註；見備忘的限制） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
@@ -134,6 +134,16 @@
 - **爆炸狀態視圖**（Wave M 加的 `assembly.explode`）：模型視角的 `exploded: true`（`view_add`／`view_standard_add`／`view_edit`，屬性欄「以爆炸狀態顯示」），投影／剖面／細部視圖跟隨來源視圖（`views.is_exploded`／`view_source`）；`source.exploded_source` 用 `explode_offsets`＋`exploded_poses` 重新擺零件，座標原點仍用組合狀態的包圍盒中心（切換時視圖不跳位置），零件號球的目標點也用爆炸後的位置。組合件沒有爆炸步驟時等於沒作用。
 - 測試：`tests/drawing/test_wave_n.py`（16）、`tests/gui/test_wave_n_ui.py`（4，真實 Qt 平台）；探測 `build/probe_wave_n.py`（板＋4X 孔＋圓角＋倒角→模型項目→改寬度與孔徑→跟著更新→刪倒角→懸置），截圖 `build/waveN_1_model_items.png`／`waveN_2_followed.png`／`waveN_3_dangling.png`。
 - **沒做／限制**：DXF 仍把尺寸拆成基本圖元（沒寫 `DIMENSION` 實體）；錨點只認頂點與圓心（邊中點、邊上任意點、曲線交點不認，所以標在這些位置的尺寸維持舊的座標型）；頂點的身分是「它所在的邊」，上游特徵改動該邊（例如刪掉倒角、圓角吃掉頂點）就會懸置；剖面／細部視圖上的手動尺寸幾乎不會吸附；組合件圖的尺寸不吸附；拔模只標註文字（`拔模 3°`，不是角度尺寸）、薄殼壁厚用水平尺寸量開口環的右側壁、只處理平面倒角與直線邊的圓角（圓邊圓角是環面，不處理）；孔標註的引線預設指向最外圈圓、不迴避其他尺寸（可拖曳）；沒用真實 CAD 零件驗證（只用測試用零件）。
+
+### Wave R 實作備忘（工程圖補強）
+- **邊線錨點**（`drawing/anchors.py` 重寫）：錨點多了 `at: "line"`（整條直邊，`dir` 指出哪一端是 head）。`attach.mode`：省略＝一個錨點對一個點；`distance`＝[點或平行邊, 第二條邊]，點取第一條邊的中點、第二點是它在第二條邊上的垂足（兩條平行邊之間的距離、點到線距離）；`angle`＝兩條邊，頂點＝兩邊在視圖上的交點（可以是虛擬頂點，平行了就懸置）、兩個遠端取 `dir` 指向的那一端。邊長＝同一條邊的兩個 `end` 錨點（`attach_length`）。`dimension_add` 新參數 `edge`：`length`（兩點是同一條邊的兩端）／`between`（邊與邊的距離、夾角）時優先綁邊；省略時先試頂點、失敗再試邊（AI 與舊流程不變）。智慧型尺寸工具點到直線時自動帶 `edge`。建立時 `pts` 會立刻換成由邊算出的值（基準＝解出來的點）。圓弧半徑／直徑＝既有的 `center` 錨點。剖面／細部視圖用同一套（座標框相同）；原模型沒有的邊（剖切產生的輪廓）不會吸附。
+- **組合件**：錨點帶 `component`（零組件 id），參照做在零件自己的形狀上、再乘零組件目前的姿態（`SourceComponent.pose`；`dir` 存零件座標），所以零組件被拖動、結合改變時尺寸跟著走；零組件被刪除就懸置（訊息「所參照的零組件已不存在…」）。爆炸視圖用爆炸後的姿態（`resolve` 用 `view_source`）。中心符號線一樣支援組合件。
+- **DXF**：`prims.DimEntity`＋`annotate.dim_entity` 把每個尺寸輸出成定義（`SheetRender.dim_entities`），`dxf.py` 寫成 `DIMENSION`（線性、對齊＝旋轉線性、半徑、直徑、3 點角度；`.render()` 產生顯示區塊）；尺寸樣式 `SHINCAD`（字高 3.5、箭頭 3、尺寸界線偏移 1／超出 2、文字在線上）；視圖比例用 `dimlfac = 1/比例` 讓 CAD 顯示模型值（量測值是紙面值）；使用者取代文字的 `<DIM>` 轉成 `<>`；懸置尺寸在 `DANGLING` 圖層。孔／圓角／倒角標註寫成 `LEADER`＋`MTEXT`。R2000 的 MTEXT 把非 Latin 字寫成 U+XXXX 跳脫序列（AutoCAD 認得；ezdxf 讀回不會自動解，測試自己解）。檔案仍是 R2000（`AC1015`）。
+- **AI 面板**：`ChatPanel(drawing=True)`；`build_toolset(include_drawing=True)` 只給 `drawing_only` 且不碰檔案的指令（沒有零件／組合件工具）；`DRAWING_SYSTEM_PROMPT`；`summarize_document` 加 `drawing`（圖頁、視圖、尺寸清單）；`gui/drawing/ai_context.py` 給目前圖頁、使用中的工具與選取項目；`DrawingController` 有 `locked`／`set_locked`（助手執行時拒絕編輯與復原，同組合件視窗）。視窗右側任務窗格＋檢視選單「任務窗格」。
+- **剖面**：`section = {p1, p2, flip, path?}`；`path`＝偏移剖面折線（切割段與垂直轉折段交替，第一段與最後一段必須是切割段、沿第一段方向前進；`model.section_steps` 驗證）。切割＝各段半空間盒聯集∩模型（`views._section_shape`），影線取每個切割平面上的面，轉折處的牆邊（在剖面視圖上是一條垂直線）會被濾掉不畫。父視圖標記在每個轉折處與兩端畫粗線、兩端畫箭頭。`view["hatch"] = {angle, spacing}`（剖面線角度、圖紙 mm 間距，預設 45°／3）：`view_section_add`／`view_edit` 的 `hatch_angle`／`hatch_spacing`、`section_path`；屬性欄有兩個數字欄；剖面視圖工具按住 Shift 再按＝加入轉折點。沒做對齊剖面（旋轉到同一平面）。
+- **自動排開**（`drawing/layout.py`）：尺寸多了 `auto: true`（匯入的模型項目、沒給 `placement` 的 `dimension_add`；`dimension_edit placement`／拖曳會清掉）。`dimension_import_model` 結束時與新指令 `dimension_declutter`（`view_id`／`sheet_id`）對 auto 尺寸做貪婪排位：候選位置（圓形標註繞圓心每 15° 取四種半徑；線性尺寸沿法向每 7 mm 疊）依與目前位置的距離排序，取第一個沒碰撞的，否則取碰撞最少的；障礙＝本頁所有視圖曲線（格子索引）、手動尺寸、已排好的尺寸；引線在尖端 2 mm 內與圓周上不算碰撞。
+- 測試：`tests/drawing/test_wave_r.py`（14）、`tests/gui/test_wave_r_ui.py`（9，真實 Qt 平台）；改了 `test_drawing_engine.py` 的 DXF 測試（尺寸文字現在在 DIMENSION 區塊的 MTEXT 裡）；探測 `build/probe_wave_r.py`（截圖 `build/waveR_*.png`）。
+- **沒做／限制**：對齊剖面；偏移剖面的轉折只能是垂直轉折；邊錨點遇到圓角後變成曲線的邊（橢圓弧）不吸附；半徑／直徑只認面對視圖的圓；`between` 的距離與角度要兩條邊都是直線；自動排開是貪婪法，不保證全域最佳，也不處理零件號球、表格與不同視圖尺寸的互相穿越；DXF 的引線用 LEADER 不用 MULTILEADER（R2000 沒有）；真 AI 沒有實測（只用假客戶端）；`tests/llm/test_assistant_tools.py::test_selectors_are_only_offered_by_the_reference_consuming_tools` 在 `feature_add__loft` 失敗（Wave T 的區域，與本 Wave 無關）。
 
 ### Wave K 實作備忘（打包）
 - **建置**：`packaging/shincad.spec` + `packaging/build.ps1`（只清 `build\pyinstaller` 與 `dist\ShinCAD`，`build\` 其他檔案保留；PyInstaller 訊息 `-WARN`）。入口是 `__main__` → `launcher.main`，所以凍結版也有啟動畫面（用 `build\probe_wave_k.py`（不進版控）在副螢幕啟動凍結版、不搶焦點，截圖 `build\waveK_frozen_splash.png`／`waveK_frozen.png` 驗證）。`collect_submodules("shincad")` 涵蓋以字串動態載入的外掛（`_plugins`、`core.commands._COMMAND_PROVIDERS`、`llm.claude_client` 的 `.claude_transport`）——這些載入失敗會被吞掉，所以自我測試的 `providers` 項目專門檢查指令與特徵型別真的註冊了。`anthropic`（`collect_submodules`，略過 bedrock／vertex／foundry）、`httpx2`、`httpcore2` 等隱含匯入都在 spec 裡；舊版「打包版載不到 Claude 套件」的問題已解。
@@ -153,7 +163,7 @@
 - 視圖座標＝模型 mm（x 向右、y 向上，原點＝模型包圍盒中心）；紙面座標 `pos + (p - offset) * scale`。第一角／第三角只差在投影視圖的方位對調。剖面保留箭頭側、切面用半空間盒裁切；細部放大圖是父視圖曲線裁切到圓內（不重新 HLR）。
 - GUI（`gui/drawing/`）：`controller.py`（文件、Session、復原）、`scene.py`（`SheetScene`／`DrawingView`，文字用 `QPainterPath` 輪廓）、`tools.py`（選取、各放置／標註工具）、`panels.py`（圖頁特徵樹、屬性欄、工具面板）、`window.py`、`pdf.py`、`setup_dialog.py`。`gui/windows.py` 的 `open_drawing_window`／`new_drawing_flow` 串接新建與「從零件建立工程圖」。
 - 測試：`tests/kernel/test_hlr.py`（4）、`tests/drawing/test_drawing_engine.py`（37）、`tests/drawing/test_picking.py`（6）、`tests/gui/test_drawing_window.py`（23，真實 Qt 平台，放副螢幕）；探測腳本 `build/probe_wave_j.py`（截圖 `build/waveJ_*.png`，PDF 轉 PNG `build/waveJ_plate_pdf.png`）。
-- 已知缺口（Wave N 已補：`edge_distance`、孔／圓角／倒角等模型項目、尺寸重新吸附）：組合件尺寸只能手動標（也不會重新吸附）；剖面不支援偏移／轉折／對齊剖面；細部放大圖由父視圖曲線衍生；剖面線只有單一角度；PDF 文字是輪廓；DXF 尺寸拆成基本圖元（沒有 DIMENSION 實體）；攤平佈線表格欄位固定；工程圖視窗沒有 AI 面板；剖面視圖第一下點擊必須落在父視圖框（外加 2 mm）內。
+- 已知缺口（Wave N 已補：`edge_distance`、孔／圓角／倒角等模型項目、尺寸重新吸附；Wave R 已補：組合件尺寸吸附、偏移剖面與剖面線角度／間距、DXF DIMENSION 實體、工程圖視窗 AI 面板）：組合件尺寸只能手動標（也不會重新吸附）；剖面不支援偏移／轉折／對齊剖面；細部放大圖由父視圖曲線衍生；剖面線只有單一角度；PDF 文字是輪廓；DXF 尺寸拆成基本圖元（沒有 DIMENSION 實體）；攤平佈線表格欄位固定；工程圖視窗沒有 AI 面板；剖面視圖第一下點擊必須落在父視圖框（外加 2 mm）內。
 
 ### Wave M 實作備忘（爆炸視圖、基準面結合、角度結合）
 - 角度結合（`assembly/solver.py` `_angle_residual`）：殘差改成幾何角 `atan2(|d1×d2|, d1·d2) − θ`（平面—直線則是線對面的角，`atan2(d1·d2, |d1×d2|)`），梯度到處長度 1，不再像 cos／sin 在 0°／180°（平面—直線是 90°）梯度為 0；目標剛好在錐頂（0°、180°）時改用平行／反向平行的向量方程式，自由度回報也正確（移除 2 個而不是 0 個）。值先化到 [0°, 180°]（`value` 超出範圍時等同其圓錐，和以前的 cos 一樣），參數名稱不變，舊檔照常載入。從錐頂起算的第一步方向由有限差分決定（任意但固定）；沒有「對角度取正負號」的表示，所以從 +30° 掃到 −30° 是鏡射回來而不是轉到另一側。`measure_angle` 供結合表單取初值。

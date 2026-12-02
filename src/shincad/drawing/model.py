@@ -196,13 +196,74 @@ def projected_frame(parent: Frame, direction: str, projection: str) -> Frame:
     raise ValueError(f"未知的投影方向 {direction!r}（可用：up、down、left、right）")
 
 
+def section_path(section: dict[str, Any]) -> list[tuple[float, float]]:
+    """The section line as a polyline in the parent view: ``path`` (an 偏移剖面 with jogs) or just ``p1`` - ``p2``."""
+    path = section.get("path")
+    if isinstance(path, list) and len(path) >= 2:
+        return [(float(p[0]), float(p[1])) for p in path]
+    return [(float(section["p1"][0]), float(section["p1"][1])), (float(section["p2"][0]), float(section["p2"][1]))]
+
+
 def section_arrow(section: dict[str, Any]) -> tuple[float, float]:
     """Unit vector (in the parent view) the section arrows point to: the side that stays."""
-    (x1, y1), (x2, y2) = section["p1"], section["p2"]
+    path = section_path(section)
+    (x1, y1), (x2, y2) = path[0], path[1]
     length = math.hypot(x2 - x1, y2 - y1) or 1.0
     dx, dy = (x2 - x1) / length, (y2 - y1) / length
     ax, ay = -dy, dx
     return (-ax, -ay) if section.get("flip") else (ax, ay)
+
+
+def section_steps(path: list[tuple[float, float]], flip: bool = False) -> list[tuple[float, float, float]]:
+    """The cutting planes of an offset section as ``(s_from, s_to, offset)`` along / across the section line.
+
+    ``s`` runs along the first segment (the first and last ``s_from`` / ``s_to`` are unbounded: +-inf); ``offset`` is the
+    distance of the cutting plane from the first segment in the arrow direction. Every segment of ``path`` must be
+    parallel (a cutting segment) or perpendicular (a jog) to the first, the first and the last one must cut, and the
+    cutting segments must follow each other along the line. ValueError (zh-TW) otherwise.
+    """
+    if len(path) < 2:
+        raise ValueError("剖面線至少要有兩個點")
+    (x0, y0), (x1, y1) = path[0], path[1]
+    length = math.hypot(x1 - x0, y1 - y0)
+    if length < 1e-9:
+        raise ValueError("剖面線的第一段長度不可為 0")
+    d = ((x1 - x0) / length, (y1 - y0) / length)
+    a = (-d[1], d[0])
+    if flip:
+        a = (-a[0], -a[1])
+    cuts: list[tuple[float, float, float]] = []
+    jogs = 0
+    for (px, py), (qx, qy) in zip(path, path[1:]):
+        vx, vy = qx - px, qy - py
+        seg = math.hypot(vx, vy)
+        if seg < 1e-9:
+            raise ValueError("剖面線有長度為 0 的線段")
+        along = abs(vx * d[0] + vy * d[1]) / seg
+        across = abs(vx * a[0] + vy * a[1]) / seg
+        if along > 1 - 1e-3:
+            s0, s1 = (px - x0) * d[0] + (py - y0) * d[1], (qx - x0) * d[0] + (qy - y0) * d[1]
+            offset = ((px + qx) / 2 - x0) * a[0] + ((py + qy) / 2 - y0) * a[1]
+            cuts.append((s0, s1, offset))
+            jogs = 0
+        elif across > 1 - 1e-3:
+            jogs += 1
+            if jogs > 1:
+                raise ValueError("剖面線的轉折不可連續兩段")
+        else:
+            raise ValueError("偏移剖面線的每一段都必須與第一段平行（切割）或垂直（轉折）")
+    if jogs:
+        raise ValueError("剖面線的最後一段必須是切割線段，不能是轉折")
+    for before, after in zip(cuts, cuts[1:]):
+        if after[0] < before[1] - 1e-6 or after[1] < after[0] or before[1] < before[0]:
+            raise ValueError("偏移剖面線必須沿著第一段的方向依序前進，不可回頭")
+    if cuts and cuts[0][1] < cuts[0][0]:
+        raise ValueError("偏移剖面線必須沿著第一段的方向依序前進，不可回頭")
+    big = float("inf")
+    steps: list[tuple[float, float, float]] = []
+    for i, (s0, s1, offset) in enumerate(cuts):
+        steps.append((-big if i == 0 else s0, big if i == len(cuts) - 1 else s1, offset))
+    return steps
 
 
 def section_frame(parent: Frame, section: dict[str, Any]) -> Frame:

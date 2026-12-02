@@ -23,6 +23,8 @@ class SourceComponent:
     path: str
     shape: cadquery.Shape  # in assembly coordinates
     center: Vec3
+    #: 4x4 pose that moved the part's own shape into assembly coordinates (for part-level references).
+    pose: Any = None
 
 
 @dataclass
@@ -130,12 +132,13 @@ def _load_assembly(path: str) -> ModelSource:
         shape = shapes.get(component.id)
         if shape is None:
             continue
-        world = world_shape(shape, np.array(P.from_list(component.transform)))
+        pose = np.array(P.from_list(component.transform))
+        world = world_shape(shape, pose)
         box = world.BoundingBox()
         source.components.append(
             SourceComponent(
                 component.id, component.name, component.part_path, world,
-                ((box.xmin + box.xmax) / 2, (box.ymin + box.ymax) / 2, (box.zmin + box.zmax) / 2),
+                ((box.xmin + box.xmax) / 2, (box.ymin + box.ymax) / 2, (box.zmin + box.zmax) / 2), pose,
             )
         )
         solids.append(world)
@@ -165,6 +168,8 @@ def exploded_source(source: ModelSource) -> ModelSource:
     moved = exploded_poses(solved, explode_offsets(assembly, solved))
     local = source.cache.get("local_shapes", {})
     result = ModelSource("assembly", source.path, assembly=assembly, deps=source.deps, origin=source.center, exploded=True)
+    result.cache["local_shapes"] = local
+    result.cache["local_edges"] = source.cache.setdefault("local_edges", {})
     solids: list[cadquery.Shape] = []
     for original in source.components:
         shape = local.get(original.id)
@@ -173,7 +178,10 @@ def exploded_source(source: ModelSource) -> ModelSource:
         world = world_shape(shape, moved[original.id])
         box = world.BoundingBox()
         result.components.append(
-            SourceComponent(original.id, original.name, original.path, world, ((box.xmin + box.xmax) / 2, (box.ymin + box.ymax) / 2, (box.zmin + box.zmax) / 2))
+            SourceComponent(
+                original.id, original.name, original.path, world,
+                ((box.xmin + box.xmax) / 2, (box.ymin + box.ymax) / 2, (box.zmin + box.zmax) / 2), moved[original.id],
+            )
         )
         solids.append(world)
     result.shape = cadquery.Compound.makeCompound(solids)

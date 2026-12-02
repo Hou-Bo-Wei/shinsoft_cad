@@ -276,7 +276,10 @@ class ProjectedViewTool(Tool):
 class SectionViewTool(Tool):
     key = "section"
     title = "剖面視圖"
-    hint = "在要剖切的視圖上按兩點畫剖面線（接近水平／垂直會自動吸附），再往箭頭要指的那一側按一下放置。"
+    hint = (
+        "在要剖切的視圖上按兩點畫剖面線（接近水平／垂直會自動吸附），再往箭頭要指的那一側按一下放置。"
+        "偏移剖面：畫完第二點後，按住 Shift 再按，依序加入轉折與下一段切割線（共奇數個切割段），最後不按 Shift 按一下放置。"
+    )
 
     def __init__(self, window: "DrawingWindow") -> None:
         super().__init__(window)
@@ -297,6 +300,17 @@ class SectionViewTool(Tool):
             return (x, y0) if abs(dx) > abs(dy) else (x0, y)
         return x, y
 
+    def _next_vertex(self, x: float, y: float) -> tuple[float, float]:
+        """The next vertex of an offset section: the segments alternate cut (along the first one) and jog (across it)."""
+        (ax, ay), (bx, by) = self.points[0], self.points[1]
+        length = math.hypot(bx - ax, by - ay) or 1.0
+        d = ((bx - ax) / length, (by - ay) / length)
+        last = self.points[-1]
+        jog = len(self.points) % 2 == 0  # points 1->2 is a cut, 2->3 a jog, 3->4 a cut ...
+        axis = (-d[1], d[0]) if jog else d
+        t = (x - last[0]) * axis[0] + (y - last[1]) * axis[1]
+        return (last[0] + axis[0] * t, last[1] + axis[1] * t)
+
     def press(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         if not self.points:
             view = self.view_here(x, y)
@@ -311,35 +325,50 @@ class SectionViewTool(Tool):
             if math.dist((sx, sy), self.points[0]) < 1.0:
                 return
             self.points.append((sx, sy))
-            self.win.status("往箭頭要指的那一側按一下，放置剖面視圖")
+            self.win.status("往箭頭要指的那一側按一下放置剖面視圖；偏移剖面請按住 Shift 再按，加入轉折")
+            return
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            nx, ny = self._next_vertex(x, y)
+            if math.dist((nx, ny), self.points[-1]) < 1.0:
+                return
+            self.points.append((nx, ny))
             return
         assert self.view is not None
-        (ax, ay), (bx, by) = self.points
-        lx = self.local(self.view, ax, ay)
-        ly = self.local(self.view, bx, by)
-        flip = False
-        # the arrows point to the side of the line the placing click is on
+        if len(self.points) % 2 == 1 and len(self.points) > 2:
+            self.win.status("偏移剖面線必須以切割線段結尾：請再按住 Shift 加入最後一段")
+            return
+        local = [list(self.local(self.view, px, py)) for px, py in self.points]
+        (ax, ay), (bx, by) = self.points[0], self.points[1]
+        # the arrows point to the side of the first segment the placing click is on
         side = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
         flip = side < 0  # arrow = left of the line direction; right side -> flipped
-        params = {"parent_id": self.view["id"], "p1": list(lx), "p2": list(ly), "flip": flip}
+        params: dict[str, Any] = {"parent_id": self.view["id"], "flip": flip}
+        if len(local) > 2:
+            params["path"] = local
+        else:
+            params.update({"p1": local[0], "p2": local[1]})
         if self.win.run("view_section_add", params).ok:
             self.win.set_tool("select")
 
     def move(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         scene = self.win.scene
         scene.clear_preview()
+        for p, q in zip(self.points, self.points[1:]):
+            scene.add_preview_line(p, q)
         if len(self.points) == 1:
             sx, sy = self._snap(x, y)
             scene.add_preview_line(self.points[0], (sx, sy))
-        elif len(self.points) == 2:
-            scene.add_preview_line(self.points[0], self.points[1])
-            (ax, ay), (bx, by) = self.points
+        elif len(self.points) >= 2:
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                scene.add_preview_line(self.points[-1], self._next_vertex(x, y))
+                return
+            (ax, ay), (bx, by) = self.points[0], self.points[1]
             side = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
             length = math.hypot(bx - ax, by - ay) or 1.0
             nx, ny = (-(by - ay) / length, (bx - ax) / length)
             if side < 0:
                 nx, ny = -nx, -ny
-            for px, py in self.points:
+            for px, py in (self.points[0], self.points[-1]):
                 scene.add_preview_line((px, py), (px + nx * 10, py + ny * 10))
 
     def cancel(self) -> bool:
@@ -450,6 +479,13 @@ class SmartDimensionTool(Tool):
             self.cancel()
             return
         params = {"view_id": self.view["id"], "placement": list(self.local(self.view, x, y)), **dim}  # type: ignore[index]
+        lines = [pick for pick in self.picks if pick.kind == "line"]
+        if len(lines) == 1 and len(self.picks) == 1:
+            params["edge"] = "length"  # picked one model line: keep the length tied to that edge
+        elif len(lines) == 2 and dim["type"] in ("angle", "horizontal", "vertical", "aligned"):
+            params["edge"] = "between"  # two model lines: tied to both edges
+        elif lines and len(self.picks) == 2:
+            params["edge"] = "between"  # a point and a line
         self.win.run("dimension_add", params)
         self.picks = []
         self.win.scene.clear_preview()
