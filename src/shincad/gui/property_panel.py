@@ -123,6 +123,15 @@ KEY_LABELS = {
     "end_length": "結束相切長度",
     "reference": "參考點",
     "reference_point": "參考點座標 (x, y, z)",
+    "bend_radius": "彎折半徑 (mm)",
+    "k_factor": "K 係數",
+    "relief_type": "釋放槽",
+    "relief_ratio": "釋放槽比例（對板厚）",
+    "length": "凸緣長度 (mm)",
+    "length_from": "長度基準",
+    "position": "凸緣位置",
+    "mid_plane": "中間平面（對稱）",
+    "fixed_side": "固定側",
 }
 #: Labels that differ from ``KEY_LABELS`` for one feature type.
 LABEL_OVERRIDES = {
@@ -148,7 +157,30 @@ LABEL_OVERRIDES = {
     ("curve_pattern", "equal_spacing"): "等距（平均分佈）",
     ("sketch_pattern", "sketch"): "含點的草圖",
     ("fillet", "reverse"): "反轉頂點順序",
+    ("rib", "sketch"): "肋的草圖",
+    ("rib", "side"): "厚度側",
+    ("rib", "direction"): "拉伸方向",
+    ("rib", "flip"): "反向",
+    ("rib", "draft_angle"): "拔模角度 (°)",
+    ("dome", "face"): "圓頂所在的面",
+    ("dome", "height"): "圓頂高度 (mm)",
+    ("dome", "elliptical"): "橢圓圓頂",
+    ("dome", "reverse"): "凹陷（往內）",
     ("fillet", "faces"): "面（依種類）",
+    ("sheet_metal", "thickness"): "板厚 (mm)",
+    ("base_flange", "sketch"): "輪廓草圖",
+    ("base_flange", "depth"): "寬度 (mm，開放輪廓)",
+    ("base_flange", "reverse"): "寬度往反方向",
+    ("base_flange", "flip"): "反轉板厚方向",
+    ("edge_flange", "edge"): "鈑金邊線",
+    ("edge_flange", "angle"): "凸緣角度 (°)",
+    ("edge_flange", "flip"): "反向",
+    ("edge_flange", "bend_radius"): "彎折半徑 (mm，選填)",
+    ("sketched_bend", "sketch"): "折彎線草圖",
+    ("sketched_bend", "angle"): "折彎角度 (°)",
+    ("sketched_bend", "position"): "折彎位置",
+    ("sketched_bend", "flip"): "反向",
+    ("sketched_bend", "bend_radius"): "彎折半徑 (mm，選填)",
 }
 VALUE_LABELS = {
     "mode": {
@@ -169,7 +201,11 @@ VALUE_LABELS = {
         "through_all_both": "完全貫穿（兩側）",
         "up_to": "成形至某一面",
     },
-    "direction": {"one_way": "單向", "mid_plane": "中間平面（對稱）", "two_way": "兩個方向"},
+    "direction": {
+        "one_way": "單向", "mid_plane": "中間平面（對稱）", "two_way": "兩個方向",
+        "parallel": "平行於草圖", "normal": "垂直於草圖",
+    },
+    "side": {"both": "兩側", "one": "單側", "other": "另一側"},
     "hole_type": {"simple": "直孔", "counterbore": "柱孔", "countersink": "錐孔"},
     "thin_side": {"inside": "向內", "outside": "向外", "mid": "中間"},
     "target": {"features": "特徵", "bodies": "實體"},
@@ -183,6 +219,13 @@ VALUE_LABELS = {
     "fillet_type": {"constant": "固定半徑", "variable": "可變半徑", "face": "面圓角", "full": "完全圓角"},
     "reference": {"centroid": "來源的重心", "origin": "世界原點", "point": "指定座標"},
     "transition": {"right": "尖角", "round": "圓角"},
+    "relief_type": {"rectangular": "矩形", "none": "無"},
+    "length_from": {"outer_virtual": "外部虛擬交點", "inner_virtual": "內部虛擬交點", "tangent": "彎折相切處"},
+    "position": {
+        "material_inside": "材料在內", "material_outside": "材料在外", "bend_outside": "彎折在外",
+        "bend_centerline": "折彎中心線",
+    },
+    "fixed_side": {"left": "左側", "right": "右側"},
     "start_tangency": {"none": "無", "normal": "垂直於輪廓", "direction": "方向向量", "face": "與面相切"},
     "end_tangency": {"none": "無", "normal": "垂直於輪廓", "direction": "方向向量", "face": "與面相切"},
 }
@@ -254,7 +297,7 @@ MODE_FIELDS = {
 AUTO_ACTIVATE_TYPES = (
     "fillet", "chamfer", "hole", "shell", "draft", "revolve",
     "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",
-    "curve_pattern", "sketch_pattern",
+    "curve_pattern", "sketch_pattern", "dome", "edge_flange",
 )
 
 
@@ -342,6 +385,9 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("rpoint", "direction"): RefSpec(
         ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：電線穿過的方向參照（省略＝面／圓形邊的法向）"
     ),
+    ("rib", "sketch"): RefSpec(("sketch",), id_kind="sketch", hint="選取肋的草圖（開放的線，通常一條直線）"),
+    ("dome", "face"): RefSpec(("face",), hint="點選要做圓頂的平面"),
+    ("edge_flange", "edge"): RefSpec(("edge",), hint="點選鈑金端面的長直線邊（板厚那一側的窄面）"),
     ("extrude", "up_to"): RefSpec(_PLANE_KINDS, hint="選取終止面（面或基準面）"),
     ("extrude", "direction_ref"): RefSpec(
         ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：直線邊、基準軸或平面（沿其法向）"

@@ -8,7 +8,7 @@ from typing import Any
 from shincad.drawing.annotate import dim_text
 from shincad.drawing.model import item_by_id
 
-_KINDS = {"view": "views", "dim": "dimensions", "mark": "marks", "note": "notes", "balloon": "balloons", "table": "tables"}
+_KINDS = {"view": "views", "dim": "dimensions", "mark": "marks", "note": "notes", "balloon": "balloons", "table": "tables", "anno": "annotations"}
 
 
 def selection_text(controller: Any, sheet_id: str, selected: set[str], tool_title: str = "") -> str | None:
@@ -27,8 +27,10 @@ def selection_text(controller: Any, sheet_id: str, selected: set[str], tool_titl
             entry.update({"name": item.get("name"), "view_kind": item.get("kind"), "orientation": item.get("orientation"), "position": item.get("position"), "scale": item.get("scale")})
         elif kind == "dim":
             entry.update({"dim_type": item.get("type"), "view": item.get("view"), "text": dim_text(item) if item.get("pts") is not None else ""})
-        elif kind in ("mark", "balloon"):
+        elif kind in ("mark", "balloon", "anno"):
             entry["view"] = item.get("view")
+            if kind == "anno":
+                entry["anno_kind"] = item.get("kind")
         entries.append(entry)
     if not entries:
         return None

@@ -33,6 +33,8 @@ from shincad.sketch.model import Sketch
 from shincad.sketch.plane import SketchPlane
 
 ASSET_NAME = "lazy_sample.shcad"
+#: Sheet-metal types (Wave U): lazily loaded providers; checked on their own so the lists below stay about the rest.
+WAVE_U_TYPES = ["sheet_metal", "edge_flange", "base_flange", "sketched_bend"]
 SRC = Path(__file__).resolve().parents[2] / "src"
 
 
@@ -141,7 +143,9 @@ def test_list_feature_types_in_fresh_interpreter():
         """
     rc, out, err = _run_fresh(code)
     assert rc == 0, err
-    assert _line(out, "NAMES") == (
+    names = ast.literal_eval(_line(out, "NAMES"))
+    assert [n for n in names if n in WAVE_U_TYPES] == WAVE_U_TYPES
+    assert str([n for n in names if n not in WAVE_U_TYPES]) == (
         "['box', 'cylinder', 'ref_plane', 'ref_axis', 'fillet', 'chamfer', 'hole', 'shell', 'draft', "
         "'linear_pattern', 'circular_pattern', 'mirror', 'cpoint', 'rpoint', 'sketch', 'extrude', 'revolve', 'sweep', 'loft', 'curve_pattern', 'sketch_pattern']"
     )
@@ -175,7 +179,9 @@ def test_app_path_registers_sketch_features_and_loads_a_document(sketch_asset):
     rc, out, err = _run_fresh(textwrap.dedent(code) + _load_and_report(sketch_asset))
     assert rc == 0, err
     assert _line(out, "EAGER") == "True"
-    assert _line(out, "REGISTERED") == (
+    registered = ast.literal_eval(_line(out, "REGISTERED"))
+    # the sheet-metal providers load with the first feature lookup, so they may not be there yet
+    assert str([n for n in registered if n not in WAVE_U_TYPES]) == (
         "['box', 'chamfer', 'circular_pattern', 'cpoint', 'curve_pattern', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', "
         "'linear_pattern', 'loft', 'mirror', 'ref_axis', 'ref_plane', 'revolve', 'rpoint', 'shell', 'sketch', 'sketch_pattern', 'sweep']"
     )
@@ -193,7 +199,8 @@ def test_ensure_loaded_is_idempotent():
     module = sys.modules["shincad.sketch"]
     _plugins.ensure_loaded()
     names = [ft.name for ft in list_feature_types()]
-    assert names == [
+    assert [n for n in names if n in WAVE_U_TYPES] == WAVE_U_TYPES
+    assert [n for n in names if n not in WAVE_U_TYPES] == [
         "box", "cylinder", "ref_plane", "ref_axis", "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "cpoint", "rpoint", "sketch", "extrude", "revolve", "sweep", "loft",
         "curve_pattern", "sketch_pattern",

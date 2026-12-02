@@ -18,7 +18,13 @@ from shincad.core.features import Feature
 from shincad.core.exporting import ExportResult, export_part
 from shincad.core.fileio import FILE_EXTENSION, load_document, save_document
 from shincad.core.session import Session
+from shincad.core.sheetmetal_commands import cached_flat_pattern, is_flat
+from shincad.core.sheetmetal_features import SheetMetalError, part_settings
 from shincad.gui.busy import BusyIndicator
+
+#: Feature types that only hold parameters of the whole part (the sheet thickness ...): while one is edited the
+#: model stays as it is (and is previewed whole) instead of being rolled back to before the feature.
+WHOLE_PART_TYPES = ("sheet_metal",)
 
 DEFAULT_PART_NAME = "零件1"
 UNTITLED = "未命名"
@@ -33,6 +39,8 @@ class DocumentController(QObject):
     view_changed = Signal()
     #: The shape shown (and picked) changed without a document change: a feature form opened or closed.
     display_changed = Signal()
+    #: The flat pattern (平板型式) of a sheet-metal part was switched on or off.
+    flat_changed = Signal()
     #: A different Document object is now active (new/open).
     replaced = Signal()
     #: Title, dirty flag, path or undo/redo availability changed.
@@ -49,6 +57,7 @@ class DocumentController(QObject):
         self._edit_context: str | None = None
         self._context_shape = None
         self._lock_reason: str | None = None
+        self._was_flat = False
         #: wait cursor + busy bar around anything that rebuilds; the main window attaches the status-bar display
         self.busy = BusyIndicator()
         self._install(self._blank_document(), None)
@@ -67,6 +76,7 @@ class DocumentController(QObject):
     def _install(self, document: Document, path: Path | None) -> None:
         self._edit_context = None
         self._context_shape = None
+        self._was_flat = False
         self.document = document
         self.session = Session(document)
         self.path = path
@@ -154,7 +164,20 @@ class DocumentController(QObject):
         part = self.part
         if part is None:
             return None
-        return self._context_shape if self._edit_context is not None else part.shape
+        if self._edit_context is not None:
+            return self._context_shape
+        if self.flat_mode:
+            try:
+                return cached_flat_pattern(part).solid
+            except SheetMetalError:
+                pass  # the part cannot be unfolded right now: show it folded
+        return part.shape
+
+    @property
+    def flat_mode(self) -> bool:
+        """True while the viewport shows the flat pattern of a sheet-metal part (``flat_pattern_set``)."""
+        part = self.part
+        return part is not None and is_flat(self.document) and part_settings(part) is not None
 
     @property
     def edit_context(self) -> str | None:
@@ -173,7 +196,8 @@ class DocumentController(QObject):
         part = self.part
         feature_id = self._edit_context
         if feature_id is not None and part is not None and any(f.id == feature_id for f in part.features):
-            self._context_shape = part.shape_before(feature_id)
+            whole = part.find(feature_id).type in WHOLE_PART_TYPES
+            self._context_shape = part.shape if whole else part.shape_before(feature_id)
         else:
             self._edit_context = None
             self._context_shape = None
@@ -213,7 +237,7 @@ class DocumentController(QObject):
             trial.find(feature_id).params = dict(params)
             target = feature_id
             position = trial.index_of(feature_id) + 1
-            if position < len(trial.features):
+            if position < len(trial.features) and trial.find(feature_id).type not in WHOLE_PART_TYPES:
                 # like the form: show the model up to the edited feature, later ones do not matter here
                 trial.rollback = position
         with self.busy.guard():
@@ -309,6 +333,10 @@ class DocumentController(QObject):
         return f"重做 {label}" if label else "重做"
 
     def _on_document_view(self, _document: Document) -> None:
+        flat = is_flat(self.document)
+        if flat != self._was_flat:
+            self._was_flat = flat
+            self.flat_changed.emit()
         self.view_changed.emit()
         self.state_changed.emit()
 

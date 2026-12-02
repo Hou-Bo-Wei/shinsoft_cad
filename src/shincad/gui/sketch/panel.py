@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -51,6 +52,10 @@ FORM_FIELDS = {
         ("angle", "長軸角度", "度"),
     ),
 }
+#: Where the anchor point sits on a text.
+TEXT_ALIGNS = (("left", "靠左（起點在左端）"), ("center", "置中"), ("right", "靠右（起點在右端）"))
+#: Milliseconds after the last keystroke before the text content is applied.
+TEXT_DELAY_MS = 400
 FORM_TITLES = {
     "line": "直線",
     "drawing_line": "直線（繪製中，輸入後按 Enter 完成這一段）",
@@ -80,6 +85,8 @@ class SketchPanel(QWidget):
     spline_edited = Signal(str, int, str, float)
     #: The 封閉 box of the spline form was toggled: (spline id, closed).
     spline_closed_toggled = Signal(str, bool)
+    #: A field of the text form was changed: (text id, key, new value).
+    text_edited = Signal(str, str, object)
     #: The ✓ / ✗ at the top of the property manager.
     confirm_requested = Signal()
     cancel_requested = Signal()
@@ -152,6 +159,8 @@ class SketchPanel(QWidget):
         #: The sketch whose entities the constraint list is about (lets 點在圖元上 be named after its target).
         self.sketch_provider: Callable[[], Sketch | None] = lambda: None
 
+        self._build_text_form(layout)
+
         self.title_label = QLabel("加入限制條件")
         layout.addWidget(self.title_label)
         self.hint_label = QLabel(HINT_NO_SELECTION)
@@ -161,6 +170,137 @@ class SketchPanel(QWidget):
         self.list.setIconSize(QSize(24, 24))
         self.list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list, 1)
+
+    # -- text form -----------------------------------------------------------------------------
+
+    def _build_text_form(self, layout: QVBoxLayout) -> None:
+        """The form of a 文字 entity: content, font, size, angle, style, alignment and the curve it follows."""
+        from shincad.sketch import text as text_engine
+
+        self.text_box = QGroupBox("文字")
+        form = QFormLayout(self.text_box)
+        self.text_content = QPlainTextEdit()
+        self.text_content.setFixedHeight(64)
+        self.text_content.setToolTip("文字內容（可多行）")
+        self.text_font = QComboBox()
+        self.text_font.setEditable(True)
+        self.text_font.addItems(text_engine.available_fonts())
+        self.text_font.setToolTip(f"字型（預設 {text_engine.DEFAULT_FONT}；缺字會自動換用其他字型，中文不會變成方框）")
+        self.text_height = self._text_spin(QDoubleSpinBox(), 0.1, 5000.0, 2, " mm")
+        self.text_angle = self._text_spin(QDoubleSpinBox(), -360.0, 360.0, 2, " °")
+        self.text_bold = QCheckBox("粗體")
+        self.text_italic = QCheckBox("斜體")
+        style_row = QHBoxLayout()
+        style_row.addWidget(self.text_bold)
+        style_row.addWidget(self.text_italic)
+        self.text_width = self._text_spin(QSpinBox(), 10, 500, 0, " %")
+        self.text_spacing = self._text_spin(QSpinBox(), 10, 500, 0, " %")
+        self.text_align = QComboBox()
+        for value, label in TEXT_ALIGNS:
+            self.text_align.addItem(label, value)
+        self.text_curve = QComboBox()
+        self.text_curve.setToolTip("選一條草圖曲線，文字會沿它排列；拖曳文字的起點可沿曲線滑動")
+        self.text_flip = QCheckBox("反向（改走另一個方向與另一側）")
+        form.addRow("內容", self.text_content)
+        form.addRow("字型", self.text_font)
+        form.addRow("字高", self.text_height)
+        form.addRow("角度", self.text_angle)
+        form.addRow("樣式", style_row)
+        form.addRow("字寬", self.text_width)
+        form.addRow("字距", self.text_spacing)
+        form.addRow("對齊", self.text_align)
+        form.addRow("沿曲線", self.text_curve)
+        form.addRow("", self.text_flip)
+        self.text_box.setVisible(False)
+        layout.addWidget(self.text_box)
+        self._text_id: str | None = None
+        self._text_values: dict = {}
+        self._filling_text = False
+        self._text_timer = QTimer(self)
+        self._text_timer.setSingleShot(True)
+        self._text_timer.setInterval(TEXT_DELAY_MS)
+        self._text_timer.timeout.connect(lambda: self._emit_text("text", self.text_content.toPlainText()))
+        self.text_content.textChanged.connect(self._on_text_typed)
+        self.text_font.lineEdit().editingFinished.connect(lambda: self._emit_text("font", self.text_font.currentText().strip()))
+        self.text_font.activated.connect(lambda _i: self._emit_text("font", self.text_font.currentText().strip()))
+        self.text_height.editingFinished.connect(lambda: self._emit_text("height", self.text_height.value()))
+        self.text_angle.editingFinished.connect(lambda: self._emit_text("angle", self.text_angle.value()))
+        self.text_width.editingFinished.connect(lambda: self._emit_text("width_factor", float(self.text_width.value())))
+        self.text_spacing.editingFinished.connect(lambda: self._emit_text("spacing", float(self.text_spacing.value())))
+        self.text_bold.toggled.connect(lambda v: self._emit_text("bold", bool(v)))
+        self.text_italic.toggled.connect(lambda v: self._emit_text("italic", bool(v)))
+        self.text_flip.toggled.connect(lambda v: self._emit_text("flip", bool(v)))
+        self.text_align.activated.connect(lambda _i: self._emit_text("halign", self.text_align.currentData()))
+        self.text_curve.activated.connect(lambda _i: self._emit_text("curve", self.text_curve.currentData() or ""))
+
+    @staticmethod
+    def _text_spin(spin, low, high, decimals, suffix):  # type: ignore[no-untyped-def]
+        spin.setRange(low, high)
+        if decimals:
+            spin.setDecimals(decimals)
+        spin.setSuffix(suffix)
+        spin.setKeyboardTracking(False)
+        return spin
+
+    def _on_text_typed(self) -> None:
+        if not self._filling_text and self._text_id is not None:
+            self._text_timer.start()
+
+    def _emit_text(self, key: str, value: object) -> None:
+        if self._filling_text or self._text_id is None:
+            return
+        if self._text_values.get(key) == value:  # nothing changed (editingFinished fires on focus loss too)
+            return
+        if key == "text":
+            self._text_timer.stop()
+        self._text_values[key] = value
+        self.text_edited.emit(self._text_id, key, value)
+
+    def flush_text(self) -> None:
+        """Apply a content edit that is still waiting for its delay (before the sketch is closed or saved)."""
+        if self._text_timer.isActive():
+            self._text_timer.stop()
+            self._emit_text("text", self.text_content.toPlainText())
+
+    def set_text(self, text_id: str | None, values: dict | None = None) -> None:
+        """Show the form for text ``text_id`` with ``values`` (``Workspace.text_values``); None hides it."""
+        if text_id is None:
+            if self._text_id is not None:
+                self.flush_text()
+                self._text_id = None
+                self._text_values = {}
+            self.text_box.setVisible(False)
+            return
+        values = values or {}
+        if text_id == self._text_id and values == self._text_values and self.text_box.isVisible():
+            return
+        if text_id != self._text_id:
+            self.flush_text()
+        self._filling_text = True
+        try:
+            self._text_id = text_id
+            self._text_values = dict(values)
+            if self.text_content.toPlainText() != values["text"]:
+                self.text_content.setPlainText(values["text"])
+            from shincad.sketch import text as text_engine
+
+            self.text_font.setCurrentText(values["font"] or text_engine.DEFAULT_FONT)
+            self.text_height.setValue(values["height"])
+            self.text_angle.setValue(values["angle"])
+            self.text_width.setValue(int(round(values["width_factor"])))
+            self.text_spacing.setValue(int(round(values["spacing"])))
+            self.text_bold.setChecked(values["bold"])
+            self.text_italic.setChecked(values["italic"])
+            self.text_flip.setChecked(values["flip"])
+            self.text_align.setCurrentIndex(max(0, self.text_align.findData(values["halign"])))
+            self.text_curve.clear()
+            self.text_curve.addItem("（無，沿水平方向）", "")
+            for curve_id, label in values.get("curves", []):
+                self.text_curve.addItem(label, curve_id)
+            self.text_curve.setCurrentIndex(max(0, self.text_curve.findData(values["curve"])))
+            self.text_box.setVisible(True)
+        finally:
+            self._filling_text = False
 
     def _header_button(self, icon_name: str, tip: str, signal: Signal) -> QToolButton:
         button = QToolButton(self)

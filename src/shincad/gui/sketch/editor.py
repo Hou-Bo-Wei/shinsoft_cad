@@ -40,7 +40,7 @@ from shincad.kernel import references as refs
 from shincad.sketch import external, ops
 from shincad.sketch.errors import SketchError
 from shincad.sketch.features import effective_sketch_data, external_env_for_part
-from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline, Text
 from shincad.sketch.plane import SketchPlane
 
 #: Pixels within which the pointer snaps to / hits an entity.
@@ -69,6 +69,7 @@ TOOL_INFO = {
     "slot": ("直槽口", "點選槽口兩端的圓心，再移動滑鼠決定寬度"),
     "polygon": ("多邊形", "點選中心，再決定大小與方向；邊數與圓的種類在左側「工具」設定"),
     "point": ("點", "在要放置點的位置點一下"),
+    "text": ("文字", "點選文字的起點，再在左側欄位輸入內容、字型與大小；可沿曲線排列，也能直接伸長或除料成浮凸／雕刻"),
     "ellipse": ("橢圓", "依序點選中心、長軸端點、短軸端點；長短軸以建構線保留，可標註半徑與角度"),
     "ellipse_partial": ("部分橢圓", "依序點選中心、長軸端點、短軸端點，再點圓弧的起點與終點（逆時針）"),
     "spline": ("雲形線", "依序點選曲線經過的點，雙擊或 Esc 完成；再點第一個點可封閉；在點上按右鍵可加切線控制"),
@@ -94,7 +95,7 @@ TOOL_LAYOUT = (
     ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"), ("slot",),
     ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("ellipse", "ellipse_partial"), ("polygon",),
     ("spline",), ("fillet_sketch", "chamfer_sketch"),
-    ("point",), None,
+    ("point",), ("text",), None,
     ("trim", "extend"), ("convert_entities",), ("offset",), ("mirror_sketch",),
     ("pattern_linear_sketch", "pattern_circular_sketch"),
     ("move_entities", "copy_entities", "rotate_entities", "scale_entities"), None,
@@ -223,6 +224,7 @@ class SketchEditor(QObject):
         self.panel.constraint_chosen.connect(self._add_constraint)
         self.panel.property_entered.connect(self._on_property_entered)
         self.panel.spline_edited.connect(self._on_spline_edited)
+        self.panel.text_edited.connect(self._on_text_edited)
         self.panel.spline_closed_toggled.connect(self._on_spline_closed)
         self.panel.sketch_provider = lambda: self.ws.sketch if self.ws is not None else None
         self.panel.set_evaluator(self._evaluate_number)
@@ -1103,20 +1105,28 @@ class SketchEditor(QObject):
             live = tool.live()
             if live is not None:
                 self.panel.set_spline(None, [])
+                self.panel.set_text(None)
                 self.panel.set_properties("drawing_line", "drawing", {"length": live[0], "angle": live[1]})
                 return
         selected_constraints = [i for i in ws.selection if i not in ws.sketch.entities]
         if len(entities) != 1 or selected_constraints:
             self.panel.set_spline(None, [])
+            self.panel.set_text(None)
             self.panel.set_properties(None, None, {})
             return
         entity = ws.sketch.get(entities[0])
         sketch = ws.sketch
         if isinstance(entity, Spline):
             self.panel.set_properties(None, None, {})
+            self.panel.set_text(None)
             self.panel.set_spline(entity.id, ws.spline_rows(entity.id), entity.closed)
             return
         self.panel.set_spline(None, [])
+        if isinstance(entity, Text):
+            self.panel.set_properties(None, None, {})
+            self.panel.set_text(entity.id, ws.text_values(entity.id))
+            return
+        self.panel.set_text(None)
         if isinstance(entity, Ellipse):
             try:
                 self.panel.set_properties("ellipse", entity.id, ws.ellipse_values(entity.id))
@@ -1152,6 +1162,8 @@ class SketchEditor(QObject):
             )
         elif self.panel.spline_box.isVisible():
             self.panel.set_title("雲形線", "spline")
+        elif self.panel.text_box.isVisible():
+            self.panel.set_title("文字", "text")
         elif len(entities) >= 2:
             self.panel.set_title("加入限制條件", "add_constraint")
         else:
@@ -1203,6 +1215,17 @@ class SketchEditor(QObject):
         self._panel_key = None
         self.refresh()
 
+    def _on_text_edited(self, text_id: str, key: str, value: object) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            ws.set_text_value(text_id, key, value)
+        except SketchError as exc:
+            self._message(str(exc))
+        self._panel_key = None
+        self.refresh()
+
     def _on_spline_edited(self, spline_id: str, index: int, key: str, value: float) -> None:
         ws = self.ws
         if ws is None:
@@ -1241,6 +1264,7 @@ class SketchEditor(QObject):
         part_id = self.controller.part_id
         if ws is None or part_id is None:
             return False
+        self.panel.flush_text()
         ws.prune_externals()
         data = ws.sketch.to_dict()
         if self.feature_id is None:

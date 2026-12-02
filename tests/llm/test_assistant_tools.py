@@ -51,6 +51,8 @@ def test_every_command_except_feature_add_is_one_tool_and_feature_add_has_one_pe
     for spec in default_registry().specs():
         if spec.feature_type_variants or spec.assembly_only or spec.drawing_only:
             assert spec.name not in names  # assembly and drawing commands are only offered to their own assistants
+        elif spec.touches_files:
+            assert spec.name not in names  # file commands (e.g. the flat pattern DXF export) are never offered
         else:
             assert spec.name in names
     type_names = {ft.name for ft in list_feature_types()}
@@ -88,7 +90,7 @@ def test_schemas_describe_units_planes_and_sketch_and_extrude_formats() -> None:
     sketch = _tool(toolset, "feature_add__sketch")["function"]["parameters"]["properties"]["params"]
     data = sketch["properties"]["sketch"]
     assert set(data["required"]) == {"version", "name", "plane", "entities", "constraints", "counters"}
-    assert data["properties"]["entities"]["items"]["properties"]["kind"]["enum"] == ["point", "line", "circle", "arc", "spline", "ellipse"]
+    assert data["properties"]["entities"]["items"]["properties"]["kind"]["enum"] == ["point", "line", "circle", "arc", "spline", "ellipse", "text"]
 
 
 def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
@@ -106,6 +108,10 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
         "feature_add__curve_pattern", "feature_add__loft",
             # routing points take a face / edge / vertex source
             "feature_add__cpoint", "feature_add__rpoint",
+            # an edge flange takes the sheet's end edge
+            "feature_add__edge_flange",
+        # a dome stands on a planar face
+        "feature_add__dome",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

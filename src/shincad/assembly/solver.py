@@ -14,6 +14,7 @@ Distances are mm, angles degrees (in the constraint ``value``), radians internal
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -32,7 +33,9 @@ __all__ = [
     "MATE_KINDS",
     "SolveResult",
     "TANGENT_HELP",
+    "EXTENDED_TYPES",
     "analyze",
+    "commit_couplings",
     "diagnose",
     "drag_pose",
     "drag_point",
@@ -49,7 +52,7 @@ _FD_EPS = 1e-6
 _RANK_TOL = 1e-6
 _HOLD_TURN = 1.0
 _HOLD_SLIDE = 1e-3
-_RANK_ORDER = {"plane": 0, "line": 1, "point": 2}
+_RANK_ORDER = {"plane": 0, "line": 1, "point": 2, "curve": 3}
 
 
 @dataclass
@@ -64,8 +67,12 @@ class Entity:
     point: np.ndarray
     direction: np.ndarray | None = None
     radius: float | None = None
+    #: ``curve`` only (an edge chain, for the 路徑 mate): the polyline in body coordinates, shape (N, 3).
+    path: np.ndarray | None = None
 
     def __post_init__(self) -> None:
+        if self.path is not None:
+            self.path = np.asarray(self.path, dtype=float)
         self.point = np.asarray(self.point, dtype=float)
         if self.direction is not None:
             d = np.asarray(self.direction, dtype=float)
@@ -73,8 +80,10 @@ class Entity:
             self.direction = d / norm if norm > 1e-15 else d
         if self.kind not in _RANK_ORDER:
             raise ValueError(f"未知的幾何類型 {self.kind!r}")
-        if self.kind != "point" and self.direction is None:
+        if self.kind in ("plane", "line") and self.direction is None:
             raise ValueError(f"{self.kind} 需要方向")
+        if self.kind == "curve" and (self.path is None or len(self.path) < 2):
+            raise ValueError("curve 需要至少兩個取樣點")
 
 
 @dataclass
@@ -101,6 +110,18 @@ class Constraint:
     #: angle only: the axis the angle is signed about, in the frame of body ``a`` (world when ``a`` is -1).
     #: ``None`` keeps the old unsigned behaviour (the nearest of the mirrored solutions).
     ref_dir: np.ndarray | None = None
+    #: Entities beyond the first two: 寬度 (the two tab faces) and 對稱 (the plane), as (body index, entity).
+    others: list[tuple[int, "Entity"]] = field(default_factory=list)
+    #: distance / angle only: (min, max) limits in the same units as ``value`` (``None`` = unlimited side).
+    limits: tuple[float | None, float | None] | None = None
+    #: gear / rack_pinion / screw only: the coupling state (see ``assembly.couplings``).
+    coupling: object | None = None
+
+    def bodies(self) -> set[int]:
+        """Indices of every body the mate touches (the world, ``-1``, excluded)."""
+        found = {self.a, self.b, *(body for body, _ in self.others)}
+        found.discard(-1)
+        return found
 
 
 #: type -> allowed (kind, kind) pairs (unordered).
@@ -121,7 +142,17 @@ MATE_KINDS: dict[str, set[frozenset[str]]] = {
     },
     "angle": {frozenset(p) for p in (("plane",), ("plane", "line"), ("line",))},
     "lock": set(),
+    # advanced / mechanical mates (see ``assembly.couplings``); width and symmetric check their own entity kinds
+    "width": set(),
+    "symmetric": set(),
+    "gear": {frozenset(("line",))},
+    "rack_pinion": {frozenset(("line",))},
+    "screw": {frozenset(("line",))},
+    "path": {frozenset(("point", "curve"))},
 }
+
+#: Mates that take more or fewer than two references / are solved by ``assembly.couplings``.
+EXTENDED_TYPES = ("width", "symmetric", "gear", "rack_pinion", "screw", "path")
 
 
 #: Tangent pairs that need a radius on the curved side(s): plane-point, line-line, line-point, point-point.
@@ -146,7 +177,7 @@ def tangent_error(ea: Entity, eb: Entity) -> str | None:
 
 def mate_is_valid(mate_type: str, kind_a: str | None, kind_b: str | None) -> bool:
     """True when ``mate_type`` can join entities of these kinds (lock needs none)."""
-    if mate_type == "lock":
+    if mate_type in ("lock", "width", "symmetric"):
         return True
     pairs = MATE_KINDS.get(mate_type)
     if not pairs or kind_a is None or kind_b is None:
@@ -177,6 +208,10 @@ def _pose_of(poses: Sequence[np.ndarray], index: int) -> np.ndarray | None:
 def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
     """Residual vector of ``c`` (zero when satisfied); its length depends only on the mate."""
     pose_a, pose_b = _pose_of(poses, c.a), _pose_of(poses, c.b)
+    if c.type in EXTENDED_TYPES:
+        from shincad.assembly import couplings
+
+        return couplings.residual(c, poses)
     if c.type == "lock":
         base_a = np.eye(4) if pose_a is None else pose_a
         base_b = np.eye(4) if pose_b is None else pose_b
@@ -217,22 +252,43 @@ def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
         return _tangent_residual(c, ea, eb, d1, d2, delta, sign, kinds)
     if t == "distance":
         if kinds == ("plane", "plane"):
-            return np.concatenate([d1 - sign * d2, [d1 @ delta - gap]])
+            return np.concatenate([d1 - sign * d2, [_distance_gap(c, d1 @ delta, True)]])
         if kinds == ("plane", "line"):
-            return np.array([d1 @ d2, d1 @ delta - gap])
+            return np.array([d1 @ d2, _distance_gap(c, d1 @ delta, True)])
         if kinds == ("plane", "point"):
-            return np.array([d1 @ delta - gap])
+            return np.array([_distance_gap(c, d1 @ delta, True)])
         if kinds == ("line", "line"):
-            return np.concatenate([d1 - sign * d2, [_soft_norm(np.cross(d1, delta)) - abs(gap)]])
+            return np.concatenate([d1 - sign * d2, [_distance_gap(c, _soft_norm(np.cross(d1, delta)), False)]])
         if kinds == ("line", "point"):
-            return np.array([_soft_norm(np.cross(d1, delta)) - abs(gap)])
-        return np.array([_soft_norm(delta) - abs(gap)])
+            return np.array([_distance_gap(c, _soft_norm(np.cross(d1, delta)), False)])
+        return np.array([_distance_gap(c, _soft_norm(delta), False)])
     if t == "angle":
         axis = None
         if c.ref_dir is not None:
             axis = c.ref_dir if pose_a is None else pose_a[:3, :3] @ c.ref_dir
+        if c.limits is not None:
+            return _angle_limit_residual(d1, d2, sign, kinds, c.limits, axis, c.flip)
         return _angle_residual(d1, d2, sign, kinds, c.value, axis, c.flip)
     raise ValueError(f"未知的結合類型 {c.type!r}")
+
+
+def _distance_gap(c: Constraint, x: float, signed: bool) -> float:
+    """Residual of the measured distance ``x``: ``x - value`` or, with 距離範圍 limits, how far ``x`` is outside them.
+
+    ``signed`` distances (to a plane) follow ``flip`` (the limits swap sides); the unsigned ones are lengths.
+    """
+    if c.limits is None:
+        return x - (-c.value if c.flip and signed else c.value if signed else abs(c.value))
+    low, high = c.limits
+    if signed and c.flip:
+        low, high = (None if high is None else -high), (None if low is None else -low)
+    elif not signed and low is not None:
+        low = max(low, 0.0)
+    if low is not None and x < low:
+        return x - low
+    if high is not None and x > high:
+        return x - high
+    return 0.0
 
 
 def _tangent_residual(
@@ -328,6 +384,28 @@ def _angle_residual(
     return np.array([math.atan2(_soft_norm(np.cross(d1, u)), float(d1 @ u)) - target])
 
 
+def _angle_limit_residual(
+    d1: np.ndarray, d2: np.ndarray, sign: float, kinds: tuple[str, str],
+    limits: tuple[float | None, float | None], axis: np.ndarray | None, flip: bool,
+) -> np.ndarray:
+    """角度範圍: zero while the angle (degrees) is inside ``limits``, otherwise the overshoot in radians."""
+    if kinds == ("plane", "line"):
+        current = math.degrees(math.atan2(float(d1 @ d2), _soft_norm(np.cross(d1, d2))))
+    else:
+        u = sign * d2
+        if axis is not None:
+            current = math.degrees(math.atan2(float(axis @ np.cross(d1, u)), float(d1 @ u)))
+            current = -current if flip else current
+        else:
+            current = math.degrees(math.atan2(_soft_norm(np.cross(d1, u)), float(d1 @ u)))
+    low, high = limits
+    if low is not None and current < low:
+        return np.array([math.radians(current - low)])
+    if high is not None and current > high:
+        return np.array([math.radians(current - high)])
+    return np.zeros(1)
+
+
 # ---------------------------------------------------------------------------
 # core Levenberg-Marquardt
 
@@ -343,6 +421,13 @@ class SolveResult:
 
 
 Extra = Callable[[Sequence[np.ndarray]], np.ndarray]
+
+
+def commit_couplings(constraints: Sequence[Constraint], poses: Sequence[np.ndarray]) -> None:
+    """Remember the unwrapped rotation of every coupled body (gear / rack / screw) for the next solve."""
+    for c in constraints:
+        if c.coupling is not None:
+            c.coupling.commit(c, poses)  # type: ignore[attr-defined]
 
 
 def _stack(constraints: Sequence[Constraint], extras: Sequence[Extra], poses: Sequence[np.ndarray]) -> np.ndarray:
@@ -437,6 +522,41 @@ def _result(
     return SolveResult(poses, worst < SATISFIED_TOL, worst, iterations, residuals)
 
 
+def _limit_value(c: Constraint, poses: Sequence[np.ndarray]) -> float:
+    """Current distance (mm) or angle (degrees) of a limited mate, in the units of its limits."""
+    if c.type == "angle":
+        return measure_angle(c, poses)
+    assert c.ea is not None and c.eb is not None
+    probe = dataclasses.replace(c, limits=None, value=0.0, flip=False)
+    x = float(residual(probe, poses)[-1])
+    return -x if c.flip and "plane" in (c.ea.kind, c.eb.kind) else x
+
+
+def _violated_bound(c: Constraint, poses: Sequence[np.ndarray]) -> float | None:
+    """The limit a 範圍 mate is outside of at ``poses`` (``None`` when it is inside)."""
+    assert c.limits is not None and c.ea is not None and c.eb is not None
+    low, high = c.limits
+    if c.type == "distance" and "plane" not in (c.ea.kind, c.eb.kind) and low is not None:
+        low = max(low, 0.0)
+    value = _limit_value(c, poses)
+    if low is not None and value < low - 1e-12:
+        return low
+    if high is not None and value > high + 1e-12:
+        return high
+    return None
+
+
+def _solve_core(
+    poses: list[np.ndarray], free: list[int], constraints: Sequence[Constraint], extras: Sequence[Extra],
+    max_iter: int, tol: float,
+) -> tuple[list[np.ndarray], int]:
+    def fun(p: Sequence[np.ndarray]) -> np.ndarray:
+        return _stack(constraints, extras, p)
+
+    poses, _, iterations = _levenberg_marquardt(fun, poses, free, max_iter=max_iter, tol=tol)
+    return poses, iterations
+
+
 def solve(
     bodies: Sequence[Body],
     constraints: Sequence[Constraint],
@@ -445,15 +565,36 @@ def solve(
     max_iter: int = 100,
     tol: float = _SOLVE_TOL,
 ) -> SolveResult:
-    """Move the non-fixed bodies so every constraint holds; the input poses are not modified."""
+    """Move the non-fixed bodies so every constraint holds; the input poses are not modified.
+
+    A distance / angle mate with 範圍 limits is an inequality. The least-squares solver is happiest with smooth
+    equations, so a limit the poses violate is pinned (solved as an equality at that limit) for this call, and
+    a limit that only becomes violated while solving is pinned in the next round.
+    """
     poses = [b.pose.copy() for b in bodies]
     free = [i for i, b in enumerate(bodies) if not b.fixed]
-
-    def fun(p: Sequence[np.ndarray]) -> np.ndarray:
-        return _stack(constraints, extras, p)
-
-    poses, _, iterations = _levenberg_marquardt(fun, poses, free, max_iter=max_iter, tol=tol)
-    return _result(poses, constraints, extras, iterations)
+    limited = [c for c in constraints if c.limits is not None]
+    iterations = 0
+    if not limited:
+        poses, iterations = _solve_core(poses, free, constraints, extras, max_iter, tol)
+    else:
+        pins: dict[str, float] = {}
+        for _ in range(4):
+            for c in limited:
+                bound = _violated_bound(c, poses)
+                if bound is not None:
+                    pins[c.id] = bound
+            active = [
+                dataclasses.replace(c, limits=(pins[c.id], pins[c.id])) if c.id in pins else c for c in constraints
+            ]
+            poses, used = _solve_core(poses, free, active, extras, max_iter, tol)
+            iterations += used
+            if all(c.id in pins or _violated_bound(c, poses) is None for c in limited):
+                break
+    result = _result(poses, constraints, extras, iterations)
+    if result.converged:
+        commit_couplings(constraints, result.poses)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +608,7 @@ def _drag(
     extras: Sequence[Extra],
     mate_weight: float,
     exempt: int | None = None,
+    refine: bool = False,
 ) -> SolveResult:
     start = [b.pose.copy() for b in bodies]
     free = [i for i, b in enumerate(bodies) if not b.fixed]
@@ -491,6 +633,13 @@ def _drag(
         return np.concatenate([hard, soft(p), hold])
 
     poses, _, _ = _levenberg_marquardt(fun, start, free, max_iter=25, tol=1e-7)
+    if refine:
+        # the pull toward "everything stays" also resists bodies the mates have to move along (a gear turned by
+        # its partner, a rack rolled by its pinion): finish again with the pull toward the target alone
+        def aimed(p: Sequence[np.ndarray]) -> np.ndarray:
+            return np.concatenate([_stack(constraints, extras, p) * mate_weight, soft(p)])
+
+        poses, _, _ = _levenberg_marquardt(aimed, poses, free, max_iter=20, tol=1e-9)
     # project back onto the mates exactly; the drag residual no longer takes part
     polished = [Body(b.id, poses[i], b.fixed) for i, b in enumerate(bodies)]
     return solve(polished, constraints, extras, max_iter=40)
@@ -531,7 +680,7 @@ def drag_pose(
     def soft(p: Sequence[np.ndarray]) -> np.ndarray:
         return (p[index][:3] - goal).ravel()
 
-    return _drag(bodies, constraints, soft, extras, mate_weight, exempt=index)
+    return _drag(bodies, constraints, soft, extras, mate_weight, exempt=index, refine=True)
 
 
 # ---------------------------------------------------------------------------
@@ -631,10 +780,10 @@ def diagnose(bodies: Sequence[Body], constraints: Sequence[Constraint]) -> Diagn
     for c in constraints:
         trial = [*accepted, c]
         if not solve(bodies, trial).converged:
-            touched = {c.a, c.b} - {-1}
-            related = [k.id for k in accepted if touched & {k.a, k.b}]
+            touched = c.bodies()
+            related = [k.id for k in accepted if touched & k.bodies()]
             return Diagnosis(False, c.id, related)
         accepted.append(c)
     # each prefix solved but the whole did not (local minimum): blame the last mate
     last = constraints[-1]
-    return Diagnosis(False, last.id, [k.id for k in constraints[:-1] if {last.a, last.b} & {k.a, k.b} - {-1}])
+    return Diagnosis(False, last.id, [k.id for k in constraints[:-1] if last.bodies() & k.bodies()])

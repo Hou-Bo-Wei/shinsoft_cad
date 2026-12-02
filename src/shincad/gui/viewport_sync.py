@@ -6,6 +6,7 @@ import logging
 
 import numpy as np
 
+from shincad.core.materials import Material, MaterialError
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.reference_display import RefAxisItem, RefPlaneItem
 from shincad.gui.sketch.render import SketchWireDisplay, sketch_wire_polylines
@@ -35,6 +36,7 @@ class ViewportSync:
         controller.replaced.connect(self._reset)
         controller.changed.connect(self.update)
         controller.display_changed.connect(self.update)
+        controller.flat_changed.connect(self._flat_changed)
         controller.view_changed.connect(self.apply_view)
         self.update()
 
@@ -67,9 +69,9 @@ class ViewportSync:
 
     def _wire_entries(self) -> list[tuple[str, dict, bool]]:
         part = self.controller.part
-        if part is None or self.controller.document.is_hidden("sketches"):
+        if part is None or self.controller.document.is_hidden("sketches") or self.controller.flat_mode:
             return []
-        consumed = {f.params.get("sketch") for f in part.features if f.type == "extrude" and not f.suppressed}
+        consumed = {f.params.get("sketch") for f in part.features if f.type in ("extrude", "base_flange", "sketched_bend") and not f.suppressed}
         for f in part.features:
             if f.suppressed:
                 continue
@@ -79,7 +81,7 @@ class ViewportSync:
                 consumed.update(f.params["profiles"])
             if f.type in ("sweep", "loft") and isinstance(f.params.get("guides"), list):
                 consumed.update(f.params["guides"])
-            elif f.type in ("curve_pattern", "sketch_pattern"):
+            elif f.type in ("curve_pattern", "sketch_pattern", "rib"):
                 consumed.add(f.params.get("sketch"))
         entries = []
         for feature in part.features:
@@ -100,6 +102,11 @@ class ViewportSync:
     def refresh_wires(self) -> None:
         self.wires.set_sketches([(data, highlighted) for _, data, highlighted in self._wire_entries()])
 
+    def _flat_changed(self) -> None:
+        """The flat pattern replaces (or gives back) the folded part: frame the new shape."""
+        self._fit_next = True
+        self.update()
+
     def _reset(self) -> None:
         self._had_shape = False
         self._fit_next = True
@@ -113,7 +120,7 @@ class ViewportSync:
         try:
             # first shape after an empty view fits; losing the last shape goes back to the default view
             fit = self._fit_next or has_shape != self._had_shape
-            self.viewport.set_shape(shape, fit=fit)
+            self.viewport.set_shape(shape, fit=fit, color=self.body_color(part))
         except Exception:  # noqa: BLE001  (a display failure must not break editing)
             _logger.exception("could not display the part shape")
             self.viewport.set_shape(None, fit=False)
@@ -123,6 +130,20 @@ class ViewportSync:
         self.refresh_wires()
         self.apply_view(render=False)
         self.viewport.render()
+
+    @staticmethod
+    def body_color(part) -> tuple[float, float, float] | None:  # type: ignore[no-untyped-def]
+        """Display colour of the part: its override, else its material's colour, else None (the default grey-blue)."""
+        if part is None:
+            return None
+        try:
+            if part.color_override:
+                return Material(name="-", density=1.0, color=part.color_override).rgb
+            if part.material:
+                return Material.from_dict(part.material).rgb
+        except MaterialError:
+            return None
+        return None
 
     def _notify_after_update(self) -> None:
         for callback in self.after_update:

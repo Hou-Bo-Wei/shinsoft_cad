@@ -44,6 +44,10 @@ class AssemblyPicker(QObject):
         #: Called with (component id, final pose) when the drag ends.
         self.on_drag_finished: Callable[[str, np.ndarray], None] | None = None
         self.on_drag_error: Callable[[str], None] | None = None
+        #: 碰撞偵測 of the drag tools: "off" | "stop" | "highlight". ``on_drag_collision(session)`` is called after
+        #: every step (and with ``None`` when the drag ends) so the window can show the colliding regions.
+        self.collision_mode = "off"
+        self.on_drag_collision: Callable[[DragSession | None], None] | None = None
         self.on_clear: list[Callable[[], None]] = []
         #: ``(component id) -> translation`` of the exploded view: what is drawn is the solved pose plus this.
         self.offset_of: Callable[[str], np.ndarray] | None = None
@@ -194,7 +198,9 @@ class AssemblyPicker(QObject):
         shift = self.offset_of(cid) if self.offset_of is not None else np.zeros(3)
         self._drag_shift = np.array(shift, dtype=float)
         try:
-            self._drag = DragSession(self.assembly_source(), cid, np.array(point) - self._drag_shift)
+            self._drag = DragSession(
+                self.assembly_source(), cid, np.array(point) - self._drag_shift, collision=self.collision_mode
+            )
         except DragError as exc:
             if self.on_drag_error is not None:
                 self.on_drag_error(str(exc))
@@ -238,6 +244,8 @@ class AssemblyPicker(QObject):
             return
         if self.on_drag_poses is not None:
             self.on_drag_poses(poses)
+        if self.on_drag_collision is not None:
+            self.on_drag_collision(drag)
 
     def _end_drag(self) -> None:
         if self._handle_active:
@@ -247,5 +255,7 @@ class AssemblyPicker(QObject):
             return
         drag, self._drag = self._drag, None
         self._drag_plane = self._drag_press = None
+        if drag is not None and self.on_drag_collision is not None:
+            self.on_drag_collision(None)
         if drag is not None and self.on_drag_finished is not None:
             self.on_drag_finished(drag.component_id, drag.final_pose)

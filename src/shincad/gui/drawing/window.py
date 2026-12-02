@@ -29,13 +29,13 @@ from PySide6.QtWidgets import (
 from shincad.core.commands import CommandResult
 from shincad.drawing.fileio import FILE_EXTENSION, FileFormatError
 from shincad.drawing.model import item_by_id, view_scale
-from shincad.drawing.render import view_transform
+from shincad.drawing.render import view_inverse
 from shincad.drawing.views import ViewGeometry, compute_view
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.command_manager import CommandManager
-from shincad.gui.drawing import ai_context, tools as tools_module
+from shincad.gui.drawing import ai_context, tools as tools_module, tools_w
 from shincad.gui.drawing.controller import DrawingController
 from shincad.gui.drawing.panels import DrawingTree, PropertiesPanel, ToolPanel
 from shincad.gui.drawing.scene import DrawingView, SheetScene
@@ -116,7 +116,7 @@ class DrawingWindow(QMainWindow):
         self.chat_panel.can_start = self._ai_blocker
         self.task_pane = TaskPane()
         self.task_pane.add_tab("AI 助手", self.chat_panel)
-        self.tools = {cls.key: cls(self) for cls in tools_module.TOOLS}
+        self.tools = {cls.key: cls(self) for cls in (*tools_module.TOOLS, *tools_w.TOOLS)}
         self.tool = self.tools["select"]
         #: Replaceable by tests: (title, label, text, multiline) -> text or None.
         self.text_asker = lambda title, label, text, multiline: _ask_text(self, title, label, text, multiline)
@@ -197,6 +197,17 @@ class DrawingWindow(QMainWindow):
         self.note_action = action("註解", "note", "在圖紙上加文字註解", lambda: self.set_tool("note"))
         self.balloon_action = action("零件號球", "balloon", "在組合件視圖上為零組件加項次號球", lambda: self.set_tool("balloon"))
         self.bom_action = action("材料明細表", "bom", "依組合件的零組件產生材料明細表", lambda: self.set_tool("bom"))
+        self.aux_view_action = action("輔助視圖", "aux_view", "垂直於一條參考邊線的視圖（看斜面的真實形狀）", lambda: self.set_tool("auxiliary"))
+        self.aligned_section_action = action("對齊剖面", "aligned_section", "兩段剖面線，斜切面轉到與第一段同一平面再投影", lambda: self.set_tool("aligned_section"))
+        self.broken_out_action = action("局部剖視", "broken_out", "在視圖上圈一塊範圍，往內切開到指定深度", lambda: self.set_tool("broken_out"))
+        self.break_view_action = action("斷裂視圖", "break_view", "拿掉長零件中間一段，兩半靠攏並畫斷裂線（尺寸仍顯示真實長度）", lambda: self.set_tool("break_view"))
+        self.crop_action = action("裁剪視圖", "crop_view", "只保留視圖中圓形或封閉雲形線範圍內的線條", lambda: self.set_tool("crop"))
+        self.surface_finish_action = action("表面粗糙度", "surface_finish", "在邊線上標註表面粗糙度符號", lambda: self.set_tool("surface_finish"))
+        self.gdt_action = action("幾何公差", "gdt", "標註幾何公差特徵控制框（符號、公差、最多三個基準）", lambda: self.set_tool("gdt"))
+        self.datum_action = action("基準特徵符號", "datum", "標註基準特徵符號（A、B、C）", lambda: self.set_tool("datum"))
+        self.hole_table_action = action("孔表", "hole_table", "依視圖上的孔產生孔表（標籤、X、Y、尺寸）", lambda: self.set_tool("hole_table"))
+        self.revision_table_action = action("修訂表", "revision_table", "放置修訂表（版次、說明、日期、核准）", lambda: self.set_tool("revision_table"))
+        self.general_table_action = action("一般表格", "table", "放置可編輯儲存格的一般表格", lambda: self.set_tool("general_table"))
         self.harness_action = action("攤平佈線", "harness", "把組合件的線束攤平成 2D 線束圖並附電線清單", self.add_harness)
         self.add_sheet_action = action("新增圖頁", "sheet", "在工程圖加一張圖頁", self.add_sheet)
         self.delete_sheet_action = action("刪除圖頁", "delete", "刪除目前的圖頁", self.delete_sheet)
@@ -230,6 +241,15 @@ class DrawingWindow(QMainWindow):
         ):
             insert_menu.addAction(item)
         insert_menu.addSeparator()
+        for item in (self.aux_view_action, self.aligned_section_action, self.broken_out_action, self.break_view_action, self.crop_action):
+            insert_menu.addAction(item)
+        insert_menu.addSeparator()
+        for item in (
+            self.surface_finish_action, self.gdt_action, self.datum_action, self.hole_table_action, self.revision_table_action,
+            self.general_table_action,
+        ):
+            insert_menu.addAction(item)
+        insert_menu.addSeparator()
         insert_menu.addAction(self.harness_action)
         sheet_menu = menus.addMenu("圖頁")
         sheet_menu.addAction(self.add_sheet_action)
@@ -247,6 +267,11 @@ class DrawingWindow(QMainWindow):
                 self.projected_action,
                 self.section_action,
                 self.detail_action,
+                self.aux_view_action,
+                self.aligned_section_action,
+                self.broken_out_action,
+                self.break_view_action,
+                self.crop_action,
                 None,
                 self.dimension_action,
                 self.model_items_action,
@@ -257,6 +282,13 @@ class DrawingWindow(QMainWindow):
                 self.bom_action,
                 None,
                 self.harness_action,
+            ],
+        )
+        manager.add_tab(
+            "註記",
+            [
+                self.surface_finish_action, self.gdt_action, self.datum_action, None, self.hole_table_action, self.revision_table_action,
+                self.general_table_action,
             ],
         )
         manager.add_tab("輸出", [self.pdf_action, self.dxf_action])
@@ -336,10 +368,7 @@ class DrawingWindow(QMainWindow):
 
     def to_local(self, view: dict[str, Any], x: float, y: float) -> tuple[float, float]:
         """Sheet point -> the view's model coordinates."""
-        geometry = self.geometry(view)
-        to_paper, scale = view_transform(self.drawing, view, geometry)
-        ox, oy = to_paper((0.0, 0.0))
-        return ((x - ox) / scale, (y - oy) / scale)
+        return view_inverse(self.drawing, view, self.geometry(view))((x, y))
 
     def model_view_options(self) -> dict[str, Any]:
         return self.tool_panel.view_options()
@@ -363,7 +392,11 @@ class DrawingWindow(QMainWindow):
             ("select", self.select_action), ("model_view", self.model_view_action), ("projected", self.projected_action),
             ("section", self.section_action), ("detail", self.detail_action), ("dimension", self.dimension_action),
             ("center_mark", self.center_mark_action), ("centerline", self.centerline_action), ("note", self.note_action),
-            ("balloon", self.balloon_action), ("bom", self.bom_action),
+            ("balloon", self.balloon_action), ("bom", self.bom_action), ("auxiliary", self.aux_view_action),
+            ("aligned_section", self.aligned_section_action), ("broken_out", self.broken_out_action),
+            ("break_view", self.break_view_action), ("crop", self.crop_action), ("surface_finish", self.surface_finish_action),
+            ("gdt", self.gdt_action), ("datum", self.datum_action), ("hole_table", self.hole_table_action),
+            ("revision_table", self.revision_table_action), ("general_table", self.general_table_action),
         ):
             act.setCheckable(True)
             act.setChecked(name == key)
@@ -387,6 +420,9 @@ class DrawingWindow(QMainWindow):
                 if self.tool.key != "select":
                     self.set_tool("select")
             event.accept()
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if getattr(self.tool, "key_enter", lambda: False)():
+                event.accept()
         elif event.key() == Qt.Key.Key_Delete:
             self.delete_selected()
             event.accept()
@@ -409,7 +445,7 @@ class DrawingWindow(QMainWindow):
         kind, _, item_id = single.partition(":")
         if kind == "viewline":
             kind = "view"
-        if kind in ("view", "dim", "mark", "note", "balloon", "table") and item_id:
+        if kind in ("view", "dim", "mark", "note", "balloon", "table", "anno") and item_id:
             self.tree.choose(kind, item_id)
             self.properties.set_selection(kind, item_id)
         else:
@@ -426,7 +462,7 @@ class DrawingWindow(QMainWindow):
             self.selected = set()
             self.scene.set_selected(set())
             return
-        if kind in ("view", "dim", "mark", "note", "balloon", "table"):
+        if kind in ("view", "dim", "mark", "note", "balloon", "table", "anno"):
             owner = f"{kind}:{item_id}"
             self.selected = {owner}
             self.scene.set_selected(self.selected)
@@ -443,6 +479,12 @@ class DrawingWindow(QMainWindow):
             text = self.ask_text("尺寸文字", "取代文字（<DIM> 代表量測值，留空還原）：", dim.get("text", ""), False)
             if text is not None:
                 self.run("dimension_edit", {"dimension_id": item_id, "text": text})
+        elif kind == "anno":
+            anno = item_by_id(self.drawing, "annotations", item_id)
+            key, label = {"surface_finish": ("ra", "Ra 值："), "gdt": ("tolerance", "公差值："), "datum": ("label", "基準代號：")}[anno["kind"]]
+            text = self.ask_text("符號標註", label, str(anno.get(key, "")), False)
+            if text is not None and (text or anno["kind"] == "surface_finish"):
+                self.run("annotation_edit", {"annotation_id": item_id, key: text})
         elif kind == "note":
             note = item_by_id(self.drawing, "notes", item_id)
             text = self.ask_text("註解", "註解文字：", note["text"], True)
@@ -455,6 +497,7 @@ class DrawingWindow(QMainWindow):
             command = {
                 "view": ("view_delete", "view_id"), "dim": ("dimension_delete", "dimension_id"), "mark": ("mark_delete", "mark_id"),
                 "note": ("note_delete", "note_id"), "balloon": ("balloon_delete", "balloon_id"), "table": ("table_delete", "table_id"),
+                "anno": ("annotation_delete", "annotation_id"),
             }.get(kind)
             if command is not None:
                 self.run(command[0], {command[1]: item_id})
@@ -546,7 +589,11 @@ class DrawingWindow(QMainWindow):
         self.model_view_action.setEnabled(has_model)
         self.standard_action.setEnabled(has_model)
         has_views = bool(self.drawing["views"])
-        for act in (self.projected_action, self.section_action, self.detail_action, self.dimension_action, self.center_mark_action, self.centerline_action):
+        for act in (
+            self.projected_action, self.section_action, self.detail_action, self.dimension_action, self.center_mark_action, self.centerline_action,
+            self.aux_view_action, self.aligned_section_action, self.broken_out_action, self.break_view_action, self.crop_action,
+            self.surface_finish_action, self.gdt_action, self.datum_action, self.hole_table_action,
+        ):
             act.setEnabled(has_views)
         self.model_items_action.setEnabled(source.part is not None and has_views)
         assembly = bool(source.components)

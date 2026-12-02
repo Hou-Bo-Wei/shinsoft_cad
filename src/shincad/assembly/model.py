@@ -22,6 +22,8 @@ __all__ = [
     "FEATURE_KINDS",
     "MATE_LABELS",
     "MATE_TYPES",
+    "LIMIT_TYPES",
+    "ref_count_range",
     "Mate",
     "MateRef",
     "Motor",
@@ -32,7 +34,12 @@ __all__ = [
 ]
 
 #: Mate types in the order the PropertyManager lists them, and their zh-TW names (SolidWorks terms).
-MATE_TYPES = ("coincident", "parallel", "perpendicular", "tangent", "concentric", "distance", "angle", "lock")
+MATE_TYPES = (
+    "coincident", "parallel", "perpendicular", "tangent", "concentric", "distance", "angle", "lock",
+    "width", "symmetric", "path", "gear", "rack_pinion", "screw",
+)
+#: 距離／角度 mates can carry a minimum / maximum (SolidWorks 「限制距離」「限制角度」).
+LIMIT_TYPES = ("distance", "angle")
 MATE_LABELS = {
     "coincident": "重合",
     "parallel": "平行",
@@ -42,7 +49,25 @@ MATE_LABELS = {
     "distance": "距離",
     "angle": "角度",
     "lock": "鎖定",
+    "width": "寬度",
+    "symmetric": "對稱",
+    "path": "路徑",
+    "gear": "齒輪",
+    "rack_pinion": "齒條與小齒輪",
+    "screw": "螺旋",
 }
+
+
+def ref_count_range(mate_type: str) -> tuple[int, int]:
+    """How many references a mate takes: (min, max). 寬度 = 2 slot faces + 2 tab faces, 對稱 = 2 entities + a plane,
+    路徑 = a point and one or more edges, everything else two."""
+    if mate_type == "width":
+        return 4, 4
+    if mate_type == "symmetric":
+        return 3, 3
+    if mate_type == "path":
+        return 2, 12
+    return 2, 2
 #: What a mate reference can point at: topology of a component's part, its datum planes/origin,
 #: the whole component (lock) -- ``component`` None means the assembly's own origin and planes.
 REF_KINDS = ("face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis")
@@ -179,6 +204,15 @@ class Mate:
     #: angle only: the axis the angle is signed about, in the frame of the first reference's component
     #: (world when it has none). ``None`` = unsigned angle (files from before the signed angle mate).
     ref_dir: list[float] | None = None
+    #: gear / rack_pinion / screw: what the coupling captured when the mate was made (world axes, sign, phase).
+    data: dict[str, Any] | None = None
+    #: distance / angle only: the 範圍 limits (``None`` = no limit on that side). Both ``None`` = an exact value.
+    limit_min: float | None = None
+    limit_max: float | None = None
+
+    @property
+    def limited(self) -> bool:
+        return self.limit_min is not None or self.limit_max is not None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -195,6 +229,12 @@ class Mate:
             data["relative"] = copy.deepcopy(self.relative)
         if self.ref_dir is not None:
             data["ref_dir"] = list(self.ref_dir)
+        if self.data is not None:
+            data["data"] = copy.deepcopy(self.data)
+        if self.limit_min is not None:
+            data["limit_min"] = self.limit_min
+        if self.limit_max is not None:
+            data["limit_max"] = self.limit_max
         return data
 
     @classmethod
@@ -207,8 +247,9 @@ class Mate:
         if d.get("type") not in MATE_TYPES:
             raise ValueError(f"結合類型 {d.get('type')!r} 不正確（可用：{'、'.join(MATE_TYPES)}）")
         refs = d.get("refs")
-        if not isinstance(refs, list) or len(refs) != 2:
-            raise ValueError("結合需要兩個參考")
+        low, high = ref_count_range(d["type"])
+        if not isinstance(refs, list) or not low <= len(refs) <= high:
+            raise ValueError("結合需要兩個參考" if low == high == 2 else f"「{MATE_LABELS[d['type']]}」結合需要 {low}{'' if low == high else f'～{high}'} 個參考")
         relative = d.get("relative")
         if relative is not None:
             P.from_list(relative)
@@ -230,10 +271,16 @@ class Mate:
             suppressed=bool(d.get("suppressed", False)),
             relative=copy.deepcopy(relative),
             ref_dir=ref_dir,
+            data=copy.deepcopy(d["data"]) if isinstance(d.get("data"), dict) else None,
+            limit_min=None if d.get("limit_min") is None else float(d["limit_min"]),
+            limit_max=None if d.get("limit_max") is None else float(d["limit_max"]),
         )
 
     def components(self) -> set[str]:
-        return self.refs[0].components() | self.refs[1].components()
+        found: set[str] = set()
+        for ref in self.refs:
+            found |= ref.components()
+        return found
 
 
 @dataclass

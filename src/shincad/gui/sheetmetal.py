@@ -1,0 +1,223 @@
+"""鈑金 tab: 基材凸緣, 邊線凸緣, 繪製的彎折, 鈑金參數, 展平／摺疊 and the flat pattern DXF export.
+
+The commands themselves (``feature_add`` of ``sheet_metal`` / ``base_flange`` / ``edge_flange`` /
+``sketched_bend``, ``flat_pattern_set``, ``flat_pattern_export_dxf``) live in ``core``; this class only opens
+the PropertyManager forms and keeps the buttons in step with the document.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QFileDialog, QMainWindow
+
+from shincad.core.sheetmetal_features import part_settings
+from shincad.gui.actions import make_action
+
+__all__ = ["SheetMetalTools"]
+
+DEFAULT_FLANGE_LENGTH = 20
+DEFAULT_FLANGE_ANGLE = 90
+SHEET_TAB = "鈑金"
+
+
+def _ask_dxf_path(window: QMainWindow, default_name: str) -> str | None:
+    path, _filter = QFileDialog.getSaveFileName(window, "匯出展平圖樣", default_name, "DXF 檔 (*.dxf)")
+    return path or None
+
+
+class SheetMetalTools(QObject):
+    """The sheet-metal commands of the command manager and the 插入 menu."""
+
+    def __init__(self, window: QMainWindow) -> None:
+        super().__init__(window)
+        self.window = window
+        #: Replaceable for tests: ``(default file name) -> path or None``.
+        self.ask_save_path: Callable[[str], str | None] = lambda name: _ask_dxf_path(window, name)
+        #: The next form to open once the 鈑金 parameter form (opened first for a part that has none) is confirmed.
+        self._pending: tuple[str, dict] | None = None
+        #: Summary of the last DXF export, for tests and the status bar.
+        self.last_export: dict | None = None
+        self.base_flange_action: QAction = make_action(
+            window, "基材凸緣", "base_flange",
+            "把選取的草圖做成鈑金：封閉輪廓＝平板，開放線串＝依轉角折彎", self.insert_base_flange,
+        )
+        self.edge_flange_action: QAction = make_action(
+            window, "邊線凸緣", "edge_flange", "在選取的鈑金端面長邊加一段折起的凸緣", self.insert_edge_flange
+        )
+        self.sketched_bend_action: QAction = make_action(
+            window, "繪製的彎折", "sketched_bend", "沿畫在鈑金平面上的一條草圖線折彎", self.insert_sketched_bend
+        )
+        self.sheet_metal_action: QAction = make_action(
+            window, "鈑金參數", "sheet_metal", "設定板厚、彎折半徑、K 係數與釋放槽", self.edit_sheet_parameters
+        )
+        self.flatten_action: QAction = make_action(
+            window, "展平", "flatten", "切換顯示鈑金零件的平板型式（展開圖樣）", self._flatten_triggered, checkable=True
+        )
+        self.export_action: QAction = make_action(
+            window, "匯出展平圖樣", "flat_dxf", "把平板型式輸出成 DXF（外形、折彎線與彎折註記）", self.export_dxf
+        )
+        panel = window.property_panel  # type: ignore[attr-defined]
+        panel.feature_created.connect(self._on_created)
+        panel.mode_changed.connect(lambda: QTimer.singleShot(0, self._drop_stale_pending))
+        tree = window.feature_tree  # type: ignore[attr-defined]
+        tree.flat_pattern_requested.connect(self.toggle_flat)
+        tree.flat_export_requested.connect(self.export_dxf)
+        window.controller.view_changed.connect(self._sync_flat_action)  # type: ignore[attr-defined]
+
+    # -- layout --------------------------------------------------------------------------------
+
+    def command_items(self) -> list[QAction | None]:
+        """Buttons of the 鈑金 tab."""
+        return [
+            self.base_flange_action, self.edge_flange_action, self.sketched_bend_action, None,
+            self.flatten_action, self.export_action, None, self.sheet_metal_action,
+        ]
+
+    def add_to_menu(self, menu) -> None:  # type: ignore[no-untyped-def]
+        """Put the commands in a 鈑金 submenu of ``menu`` (the 插入 menu)."""
+        submenu = menu.addMenu("鈑金")
+        for action in (self.base_flange_action, self.edge_flange_action, self.sketched_bend_action):
+            submenu.addAction(action)
+        submenu.addSeparator()
+        for action in (self.flatten_action, self.export_action, self.sheet_metal_action):
+            submenu.addAction(action)
+
+    def actions(self) -> tuple[QAction, ...]:
+        return (
+            self.base_flange_action, self.edge_flange_action, self.sketched_bend_action,
+            self.sheet_metal_action, self.flatten_action, self.export_action,
+        )
+
+    # -- state ---------------------------------------------------------------------------------
+
+    def refresh_state(self) -> None:
+        window = self.window
+        controller = window.controller  # type: ignore[attr-defined]
+        frozen = window.sketch_editor.active or controller.locked  # type: ignore[attr-defined]
+        part = controller.part
+        has_sheet = part is not None and part_settings(part) is not None
+        solid = has_sheet and part.shape is not None
+        selected = window.feature_tree.selected_feature()  # type: ignore[attr-defined]
+        sketch_selected = selected is not None and selected.type == "sketch"
+        free = not frozen and part is not None
+        self.sheet_metal_action.setEnabled(free)
+        self.base_flange_action.setEnabled(free and sketch_selected and (part.shape is None))
+        self.edge_flange_action.setEnabled(free and solid)
+        self.sketched_bend_action.setEnabled(free and solid and sketch_selected)
+        self.flatten_action.setEnabled(free and solid)
+        self.export_action.setEnabled(free and solid)
+        self._sync_flat_action()
+
+    def _sync_flat_action(self) -> None:
+        flat = self.window.controller.flat_mode  # type: ignore[attr-defined]
+        if self.flatten_action.isChecked() != flat:
+            self.flatten_action.blockSignals(True)
+            self.flatten_action.setChecked(flat)
+            self.flatten_action.blockSignals(False)
+
+    # -- forms ---------------------------------------------------------------------------------
+
+    def _panel(self):  # type: ignore[no-untyped-def]
+        return self.window.property_panel  # type: ignore[attr-defined]
+
+    def _sheet_feature(self):  # type: ignore[no-untyped-def]
+        part = self.window.controller.part  # type: ignore[attr-defined]
+        if part is None:
+            return None
+        found = None
+        for feature in part.features:
+            if feature.type == "sheet_metal":
+                found = feature
+        return found
+
+    def _selected_sketch(self):  # type: ignore[no-untyped-def]
+        selected = self.window.feature_tree.selected_feature()  # type: ignore[attr-defined]
+        return selected if selected is not None and selected.type == "sketch" else None
+
+    def _say(self, text: str) -> None:
+        self.window.statusBar().showMessage(text, 6000)  # type: ignore[attr-defined]
+
+    def insert_base_flange(self) -> bool:
+        """基材凸緣 of the selected sketch; a part without 鈑金 parameters gets that form first."""
+        sketch = self._selected_sketch()
+        if sketch is None:
+            self._say("請先在特徵樹選取要做成鈑金的草圖")
+            return False
+        initial = {"sketch": sketch.id}
+        if self._sheet_feature() is None:
+            self._pending = ("base_flange", initial)
+            return self._panel().new_feature("sheet_metal", {})
+        return self._panel().new_feature("base_flange", initial)
+
+    def insert_edge_flange(self) -> bool:
+        return self._panel().new_feature(
+            "edge_flange", {"angle": DEFAULT_FLANGE_ANGLE, "length": DEFAULT_FLANGE_LENGTH}
+        )
+
+    def insert_sketched_bend(self) -> bool:
+        sketch = self._selected_sketch()
+        if sketch is None:
+            self._say("請先在特徵樹選取折彎線草圖（畫在鈑金平面上的一條線）")
+            return False
+        return self._panel().new_feature("sketched_bend", {"sketch": sketch.id, "angle": DEFAULT_FLANGE_ANGLE})
+
+    def edit_sheet_parameters(self) -> bool:
+        feature = self._sheet_feature()
+        if feature is None:
+            return self._panel().new_feature("sheet_metal", {})
+        return self._panel().edit_feature(feature.id)
+
+    def _on_created(self, feature_id: str) -> None:
+        pending = self._pending
+        part = self.window.controller.part  # type: ignore[attr-defined]
+        if pending is None or part is None:
+            return
+        try:
+            created = part.find(feature_id)
+        except KeyError:
+            return
+        if created.type == "sheet_metal":
+            self._pending = None
+            self._panel().new_feature(*pending)
+
+    def _drop_stale_pending(self) -> None:
+        """The 鈑金 form was closed without a new feature (cancel): forget the form that was to follow."""
+        if self._pending is not None and self._panel().mode == "idle":
+            self._pending = None
+
+    # -- flat pattern -----------------------------------------------------------------------------
+
+    def _flatten_triggered(self, checked: bool = False) -> None:
+        self.toggle_flat(checked)
+
+    def toggle_flat(self, flat: bool | None = None) -> bool:
+        """展平 / 摺疊 through ``flat_pattern_set`` (no argument: switch)."""
+        controller = self.window.controller  # type: ignore[attr-defined]
+        want = (not controller.flat_mode) if flat is None else bool(flat)
+        result = controller.execute("flat_pattern_set", {"part_id": controller.part_id, "flat": want})
+        if not result.ok:
+            self._say(result.message)
+        self._sync_flat_action()
+        return result.ok
+
+    def export_dxf(self) -> bool:
+        """Write the flat pattern to a DXF file chosen by the user."""
+        controller = self.window.controller  # type: ignore[attr-defined]
+        part = controller.part
+        if part is None:
+            return False
+        path = self.ask_save_path(f"{controller.display_name}-展平.dxf")
+        if not path:
+            return False
+        if not Path(path).suffix:
+            path += ".dxf"
+        result = controller.execute("flat_pattern_export_dxf", {"part_id": part.id, "path": path})
+        if not result.ok:
+            return False
+        self.last_export = dict(result.data)
+        self._say(f"已匯出展平圖樣：{path}（{result.data.get('bends', 0)} 個彎折）")
+        return True

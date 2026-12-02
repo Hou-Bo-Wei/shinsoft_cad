@@ -12,6 +12,7 @@ import cadquery
 from shincad.drawing import geom2d
 from shincad.drawing.model import item_by_id, resolve_frame, section_arrow, section_path, section_steps
 from shincad.drawing.source import ModelSource, exploded_source
+from shincad.drawing.special_views import aligned_section_shape, apply_post, broken_out_shape, post_signature
 from shincad.kernel.errors import KernelError
 from shincad.kernel.hlr import Curve, Frame, hlr_project
 
@@ -38,6 +39,8 @@ class ViewGeometry:
     #: View coordinates that sit at the view's reference point on the sheet (a detail view: the circle centre).
     offset: Vec2 = (0.0, 0.0)
     error: str = ""
+    #: A crop view with a polygon / spline profile shows only what lies inside this polygon (view coordinates).
+    crop_polygon: list[Vec2] | None = None
 
     def curves(self, *, hidden: bool = False, tangent: bool = False) -> list[Curve]:
         out = list(self.visible)
@@ -85,14 +88,30 @@ def view_source(drawing: dict[str, Any], view: dict[str, Any], source: ModelSour
 def view_key(drawing: dict[str, Any], view: dict[str, Any]) -> tuple:
     kind = view.get("kind", "model")
     frame = resolve_frame(drawing, view)
-    base = (kind, _r(frame.eye), _r(frame.right), _r(frame.up), is_exploded(drawing, view))
+    base = (kind, _r(frame.eye), _r(frame.right), _r(frame.up), is_exploded(drawing, view), _broken_out_key(view))
     if kind == "section":
         s = view["section"]
-        return base + (tuple(_r(p) for p in section_path(s)), bool(s.get("flip")), view["parent"], view_key(drawing, item_by_id(drawing, "views", view["parent"])))
+        return base + (
+            tuple(_r(p) for p in section_path(s)), bool(s.get("flip")), bool(s.get("aligned")), view["parent"],
+            view_key(drawing, item_by_id(drawing, "views", view["parent"])),
+        )
     if kind == "detail":
         d = view["detail"]
-        return base + (_r(d["center"]), round(float(d["radius"]), 6), view_key(drawing, item_by_id(drawing, "views", view["parent"])))
+        parent = item_by_id(drawing, "views", view["parent"])
+        return base + (_r(d["center"]), round(float(d["radius"]), 6), view_key(drawing, parent), post_signature(parent))
     return base
+
+
+def _broken_out_key(view: dict[str, Any]) -> tuple:
+    """The 局部剖視 entries of a view as something hashable."""
+    out = []
+    for entry in view.get("broken_out") or []:
+        profile = entry["profile"]
+        out.append((
+            round(float(entry["depth"]), 6), profile.get("kind"), tuple(map(float, profile.get("center", ()))), float(profile.get("radius", 0.0)),
+            tuple(tuple(map(float, p)) for p in profile.get("pts", ())),
+        ))
+    return tuple(out)
 
 
 def view_extent(source: ModelSource, frame: Frame) -> tuple[float, float]:
@@ -215,7 +234,28 @@ def _drop_jog_lines(result, jogs: list[tuple[Vec3, Vec3]], frame: Frame, origin:
 
 
 def compute_view(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> ViewGeometry:
-    """The (cached) geometry of ``view``; a failure comes back as an empty geometry with ``error`` set."""
+    """The (cached) geometry of ``view`` with its crop and broken strips applied; a failure comes back as an empty
+    geometry with ``error`` set."""
+    base = _compute_base(drawing, view, source)
+    signature = post_signature(view)
+    if signature is None or base.error:
+        return base
+    key = ("post", source.key, view_key(drawing, view), signature)
+    hit = _cache.get(key)
+    if hit is not None:
+        _cache.move_to_end(key)
+        return hit
+    try:
+        result = apply_post(base, view)
+    except Exception as exc:  # noqa: BLE001
+        return ViewGeometry(base.frame, base.origin, error=f"裁剪或斷裂運算失敗：{exc}")
+    _cache[key] = result
+    while len(_cache) > _CACHE_LIMIT:
+        _cache.popitem(last=False)
+    return result
+
+
+def _compute_base(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> ViewGeometry:
     frame = resolve_frame(drawing, view)
     key_source = source
     source = view_source(drawing, view, source)
@@ -235,11 +275,22 @@ def compute_view(drawing: dict[str, Any], view: dict[str, Any], source: ModelSou
             geometry = _detail_geometry(drawing, view, source, frame, origin)
         elif kind == "section":
             parent_frame = resolve_frame(drawing, item_by_id(drawing, "views", view["parent"]))
-            cut, planes, jogs = _section_shape(source, parent_frame, view["section"], origin)
+            if view["section"].get("aligned"):
+                cut, planes, jogs = aligned_section_shape(source.shape, parent_frame, view["section"], origin, math.dist(*source.bbox) * 2.0 + 10.0)
+            else:
+                cut, planes, jogs = _section_shape(source, parent_frame, view["section"], origin)
             result = hlr_project(cut, frame, origin, _deflection(source))
             _drop_jog_lines(result, jogs, frame, origin, max(1e-3, _deflection(source)))
             geometry = ViewGeometry(frame, origin, hatch_chains=_face_chains(cut, planes, frame, origin))
             _fill(geometry, result)
+        elif view.get("broken_out"):
+            cut = source.shape
+            planes = []
+            for entry in view["broken_out"]:
+                cut, floor = broken_out_shape(cut, frame, origin, entry, source.bbox)
+                planes.extend(floor)
+            geometry = ViewGeometry(frame, origin, hatch_chains=_face_chains(cut, planes, frame, origin))
+            _fill(geometry, hlr_project(cut, frame, origin, _deflection(source)))
         else:
             geometry = ViewGeometry(frame, origin)
             _fill(geometry, hlr_project(source.shape, frame, origin, _deflection(source)))

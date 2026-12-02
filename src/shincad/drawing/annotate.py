@@ -9,7 +9,7 @@ from typing import Any
 from shincad.drawing import prims as P
 from shincad.drawing.prims import DimEntity, Prim, Vec2
 
-__all__ = ["balloon_prims", "dim_entity", "dim_text", "dim_prims", "measure", "mark_prims"]
+__all__ = ["balloon_prims", "dim_base_text", "dim_entity", "dim_prims", "dim_text", "dim_text_parts", "dxf_dim_text", "mark_prims", "measure", "tolerance_of"]
 
 TEXT_H = 3.5
 ARROW = 3.0
@@ -47,6 +47,60 @@ def measure(dim: dict[str, Any]) -> float:
     return math.degrees(min(diff, 2 * math.pi - diff))
 
 
+def _base_text(dim: dict[str, Any]) -> str:
+    kind = dim["type"]
+    value = _fmt(measure(dim))
+    shown = {"diameter": f"Ø{value}", "radius": f"R{value}", "angle": f"{value}°"}.get(kind, value)
+    override = dim.get("text")
+    if isinstance(override, str) and override:
+        return override.replace("<DIM>", shown)
+    return shown
+
+
+def dim_base_text(dim: dict[str, Any]) -> str:
+    """The dimension text without tolerance: the measured value (with its Ø / R / ° mark) or the override with <DIM> filled in."""
+    return _base_text(dim)
+
+
+def _signed(value: float) -> str:
+    text = _fmt(abs(value))
+    return text if text == "0" else ("+" if value > 0 else "-") + text
+
+
+def tolerance_of(dim: dict[str, Any]) -> dict[str, Any] | None:
+    """The valid ``tol`` record of a dimension (尺寸公差), or None. Callouts carry no tolerance."""
+    tol = dim.get("tol")
+    if not isinstance(tol, dict) or dim.get("type") == "callout" or tol.get("kind") not in ("symmetric", "bilateral", "limit", "fit"):
+        return None
+    return tol
+
+
+def dim_text_parts(dim: dict[str, Any]) -> tuple[str, tuple[str, str] | None, bool]:
+    """``(main text, stacked (upper, lower) or None, limit)`` of a dimension.
+
+    ``main`` is what is drawn on the dimension line (the value, ``50 ±0.1``, ``Ø20 H7/g6``); a bilateral tolerance adds
+    a small stacked pair to its right; a limit dimension replaces the value by the stacked limits (``limit`` True).
+    """
+    base = _base_text(dim)
+    tol = tolerance_of(dim)
+    if tol is None:
+        return base, None, False
+    kind = tol["kind"]
+    upper = float(tol.get("upper", 0.0) or 0.0)
+    lower = float(tol.get("lower", 0.0) or 0.0)
+    if kind == "symmetric":
+        return f"{base} ±{_fmt(abs(upper))}", None, False
+    if kind == "bilateral":
+        return base, (_signed(upper), _signed(lower)), False
+    if kind == "fit":
+        fit = str(tol.get("fit", "")).strip()
+        return (f"{base} {fit}" if fit else base), None, False
+    value = measure(dim)
+    prefix = {"diameter": "Ø", "radius": "R"}.get(dim["type"], "")
+    suffix = "°" if dim["type"] == "angle" else ""
+    return "", (f"{prefix}{_fmt(value + upper)}{suffix}", f"{prefix}{_fmt(value + lower)}{suffix}"), True
+
+
 def dim_text(dim: dict[str, Any]) -> str:
     """The text shown: the measured value with its prefix/suffix, or the user's override (``<DIM>`` = the value)."""
     kind = dim["type"]
@@ -54,12 +108,57 @@ def dim_text(dim: dict[str, Any]) -> str:
         override = dim.get("text")
         lines = str(override).split(chr(10)) if isinstance(override, str) and override else dim.get("lines") or []
         return chr(10).join(lines)
-    value = _fmt(measure(dim))
-    shown = {"diameter": f"Ø{value}", "radius": f"R{value}", "angle": f"{value}°"}.get(kind, value)
+    main, stack, limit = dim_text_parts(dim)
+    if stack is None:
+        return main
+    return f"{stack[0]} / {stack[1]}" if limit else f"{main} {stack[0]}/{stack[1]}"
+
+
+def dxf_dim_text(dim: dict[str, Any]) -> str:
+    """The text override of the DIMENSION entity (``<>`` = the measurement; empty = just the measurement)."""
     override = dim.get("text")
-    if isinstance(override, str) and override:
-        return override.replace("<DIM>", shown)
-    return shown
+    plain = override.replace("<DIM>", "<>") if isinstance(override, str) and override else ""
+    tol = tolerance_of(dim)
+    if tol is None:
+        return plain
+    base = plain or "<>"
+    kind = tol["kind"]
+    upper = float(tol.get("upper", 0.0) or 0.0)
+    lower = float(tol.get("lower", 0.0) or 0.0)
+    if kind == "symmetric":
+        return f"{base} ±{_fmt(abs(upper))}"
+    if kind == "bilateral":
+        return base + "{\\H0.7x;\\S" + f"{_signed(upper)}^{_signed(lower)};" + "}"
+    if kind == "fit":
+        fit = str(tol.get("fit", "")).strip()
+        return f"{base} {fit}" if fit else base
+    _main, stack, _limit = dim_text_parts(dim)
+    return "\\S" + f"{stack[0]}^{stack[1]};" if stack else base
+
+
+def _stack_prims(out: list[Prim], stack: tuple[str, str], limit: bool, label: str, owner: str) -> list[Prim]:
+    """The small stacked tolerance texts next to (bilateral) or in place of (limit) the dimension text."""
+    main = next((p for p in reversed(out) if p.kind == "text"), None)
+    if main is None:
+        return []
+    ax, ay = main.pts[0]
+    rot = main.rotation
+    a = math.radians(rot)
+    u, n = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+
+    def at(s: float, o: float) -> Vec2:
+        return (ax + u[0] * s + n[0] * o, ay + u[1] * s + n[1] * o)
+
+    if limit:
+        return [
+            P.text(DIM, at(0.0, 1.4), stack[0], height=2.2, rotation=rot, anchor="bc", owner=owner),
+            P.text(DIM, at(0.0, -0.9), stack[1], height=2.2, rotation=rot, anchor="bc", owner=owner),
+        ]
+    start = P.text_width(label, TEXT_H) / 2 + 0.8
+    return [
+        P.text(DIM, at(start, 1.8), stack[0], height=1.7, rotation=rot, anchor="bl", owner=owner),
+        P.text(DIM, at(start, 0.0), stack[1], height=1.7, rotation=rot, anchor="bl", owner=owner),
+    ]
 
 
 def _sub(a: Vec2, b: Vec2) -> Vec2:
@@ -185,8 +284,8 @@ def dim_prims(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: floa
     """Primitives of one dimension. ``to_paper`` maps view coordinates to the sheet; ``scale`` is the view scale."""
     owner = f"dim:{dim['id']}"
     out: list[Prim] = []
-    label = dim_text(dim)
     kind = dim["type"]
+    label, stack, limit = (dim_text(dim), None, False) if kind == "callout" else dim_text_parts(dim)
     place = to_paper(tuple(dim["placement"]))  # type: ignore[arg-type]
     if kind in ("horizontal", "vertical", "aligned"):
         a, b = to_paper(tuple(dim["pts"][0])), to_paper(tuple(dim["pts"][1]))  # type: ignore[arg-type]
@@ -214,6 +313,8 @@ def dim_prims(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: floa
     else:
         v, a, b = (to_paper(tuple(p)) for p in dim["pts"][:3])  # type: ignore[arg-type]
         _angular(v, a, b, place, label, owner, out)
+    if stack is not None:
+        out.extend(_stack_prims(out, stack, limit, label, owner))
     return out
 
 
@@ -222,8 +323,7 @@ def dim_entity(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: flo
     owner = f"dim:{dim['id']}"
     kind = dim["type"]
     place = to_paper(tuple(dim["placement"]))  # type: ignore[arg-type]
-    override = dim.get("text")
-    text = override.replace("<DIM>", "<>") if isinstance(override, str) and override else ""
+    text = dxf_dim_text(dim)
     if kind in ("horizontal", "vertical", "aligned"):
         a, b = to_paper(tuple(dim["pts"][0])), to_paper(tuple(dim["pts"][1]))  # type: ignore[arg-type]
         if math.dist(a, b) < 1e-6:

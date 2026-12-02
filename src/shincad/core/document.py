@@ -99,6 +99,9 @@ class Part:
         self.features: list[Feature] = []
         self.params = ParameterTable()
         self.rollback: int | None = None
+        # assigned material (``Material.to_dict()`` snapshot) and a display colour that overrides the material's
+        self.material: dict[str, Any] | None = None
+        self.color_override: str | None = None
         self.shape: cadquery.Shape | None = None
         self.statuses: dict[str, FeatureStatus] = {}
         # data of the last rebuild's non-geometry features, keyed by feature id
@@ -319,6 +322,8 @@ class Part:
             "features": [feature.to_dict() for feature in self.features],
             "params": self.params.to_dict(),
             "rollback": self.rollback,
+            **({"material": copy.deepcopy(self.material)} if self.material is not None else {}),
+            **({"color_override": self.color_override} if self.color_override is not None else {}),
         }
 
     @classmethod
@@ -345,6 +350,16 @@ class Part:
                 raise ValueError(f"part {d['id']!r}: rollback must be an integer or null")
             part._check_rollback_value(rollback)
         part.rollback = rollback
+        material = d.get("material")
+        if material is not None:
+            if not isinstance(material, dict):
+                raise ValueError(f"part {d['id']!r}: material must be an object or null")
+            part.material = copy.deepcopy(material)
+        override = d.get("color_override")
+        if override is not None:
+            if not isinstance(override, str):
+                raise ValueError(f"part {d['id']!r}: color_override must be a string or null")
+            part.color_override = override
         part._normalize_rollback()
         return part
 
@@ -388,7 +403,7 @@ class Document:
                     if isinstance(item, dict) and isinstance(item.get("id"), str):
                         ids.add(item["id"])
         if self.drawing_data is not None:
-            for key in ("sheets", "views", "dimensions", "marks", "notes", "balloons", "tables"):
+            for key in ("sheets", "views", "dimensions", "marks", "notes", "balloons", "tables", "annotations"):
                 for item in self.drawing_data.get(key, []):
                     if isinstance(item, dict) and isinstance(item.get("id"), str):
                         ids.add(item["id"])

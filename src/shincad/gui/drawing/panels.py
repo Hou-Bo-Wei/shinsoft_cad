@@ -36,14 +36,17 @@ from shincad.drawing.model import (
     format_scale,
     view_scale,
 )
+from shincad.drawing.symbols import annotation_summary
+from shincad.drawing.tables import TABLE_KIND_LABELS
+from shincad.gui.drawing import forms_w
 from shincad.gui.drawing.controller import DrawingController
 from shincad.gui.icons import icon
 
 KIND_ROLE = int(Qt.ItemDataRole.UserRole)
 VALUE_ROLE = KIND_ROLE + 1
 
-VIEW_ICONS = {"model": "drawing_view", "projected": "projected_view", "section": "section_view", "detail": "detail_view", "harness": "harness"}
-KIND_LABELS = {"model": "模型視角", "projected": "投影視圖", "section": "剖面視圖", "detail": "細部放大圖", "harness": "攤平佈線"}
+VIEW_ICONS = {"model": "drawing_view", "projected": "projected_view", "section": "section_view", "detail": "detail_view", "harness": "harness", "auxiliary": "aux_view"}
+KIND_LABELS = {"model": "模型視角", "projected": "投影視圖", "section": "剖面視圖", "detail": "細部放大圖", "harness": "攤平佈線", "auxiliary": "輔助視圖"}
 
 
 class DrawingTree(QTreeWidget):
@@ -107,6 +110,9 @@ class DrawingTree(QTreeWidget):
                         for balloon in drawing["balloons"]:
                             if balloon["view"] == view["id"]:
                                 self._add(item, "balloon", balloon["id"], f"零件號球 {balloon['item']}", "balloon")
+                        for anno in drawing.get("annotations", []):
+                            if anno["view"] == view["id"]:
+                                self._add(item, "anno", anno["id"], annotation_summary(anno), {"surface_finish": "surface_finish", "gdt": "gdt", "datum": "datum"}.get(anno["kind"], "note"))
 
                 add_views(sheet_item, None)
                 for note in drawing["notes"]:
@@ -114,7 +120,8 @@ class DrawingTree(QTreeWidget):
                         self._add(sheet_item, "note", note["id"], "註解：" + note["text"].split("\n")[0][:20], "note")
                 for table in drawing["tables"]:
                     if table["sheet"] == sheet["id"]:
-                        self._add(sheet_item, "table", table["id"], "材料明細表" if table["kind"] == "bom" else "電線清單", "bom")
+                        icon_name = {"hole": "hole_table", "revision": "revision_table", "general": "table"}.get(table["kind"], "bom")
+                        self._add(sheet_item, "table", table["id"], TABLE_KIND_LABELS.get(table["kind"], "表格"), icon_name)
             self.expandAll()
         finally:
             self._blocked = False
@@ -201,10 +208,14 @@ class PropertiesPanel(QWidget):
                 self._dim_form(form, drawing, item_id)
             elif kind == "note":
                 self._note_form(form, drawing, item_id)
-            elif kind in ("mark", "balloon", "table"):
+            elif kind == "anno":
+                forms_w.anno_form(self, form, drawing, item_id)
+            elif kind == "table":
+                forms_w.table_form(self, form, drawing, item_id)
+            elif kind in ("mark", "balloon"):
                 button = QPushButton("刪除")
-                button.clicked.connect(lambda: self._run({"mark": "mark_delete", "balloon": "balloon_delete", "table": "table_delete"}[kind], {f"{kind}_id": item_id}))
-                form.addRow(QLabel({"mark": "中心符號線／中心線", "balloon": "零件號球", "table": "表格"}[kind]))
+                button.clicked.connect(lambda: self._run({"mark": "mark_delete", "balloon": "balloon_delete"}[kind], {f"{kind}_id": item_id}))
+                form.addRow(QLabel({"mark": "中心符號線／中心線", "balloon": "零件號球"}[kind]))
                 form.addRow(button)
                 self.fields["delete"] = button
             else:
@@ -320,6 +331,7 @@ class PropertiesPanel(QWidget):
                 spin.editingFinished.connect(lambda s=spin, k=key: self._run("view_edit", {"view_id": view_id, k: s.value()}))
                 self.fields[key] = spin
                 form.addRow(label, spin)
+        forms_w.view_feature_rows(self, form, view)
         button = QPushButton("刪除視圖")
         button.clicked.connect(lambda: self._run("view_delete", {"view_id": view_id}))
         self.fields["delete"] = button
@@ -342,6 +354,8 @@ class PropertiesPanel(QWidget):
                 reattach.clicked.connect(lambda: self._run("dimension_reattach", {"dimension_id": dim_id}))
                 self.fields["reattach"] = reattach
                 form.addRow(reattach)
+        if dim["type"] != "callout":
+            forms_w.tolerance_rows(self, form, dim)
         form.addRow("取代文字", self._line("text", dim.get("text", ""), lambda text: self._run("dimension_edit", {"dimension_id": dim_id, "text": text}) if text != dim.get("text", "") else None))
         hint = QLabel("文字可用 <DIM> 代表量測值，例如 <DIM> 通孔")
         hint.setWordWrap(True)

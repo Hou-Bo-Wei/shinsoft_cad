@@ -28,13 +28,14 @@ from shincad.assembly.explode import explode_offsets
 from shincad.assembly.explode_commands import ANIMATION_FRAMES
 from shincad.assembly.fileio import FILE_EXTENSION, FileFormatError
 from shincad.assembly.interference import check_interference
-from shincad.assembly.library import library
+from shincad.assembly.library import ASSEMBLY_SUFFIX, library
 from shincad.assembly.problem import component_shapes
 from shincad.assembly.routing_parts import BUILTIN_PARTS, ensure_builtin_parts
 from shincad.assembly.routing_solve import get_routing_result
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.assembly import ai_context
+from shincad.gui.assembly.bom_panel import BomPanel
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, component_items, datum_plane_pick, origin_pick
 from shincad.gui.assembly.display import AssemblyDisplay
@@ -77,7 +78,7 @@ _logger = logging.getLogger("shincad.gui")
 LEFT_WIDTH = 320
 EXPLODE_FRAME_MS = 30
 _ASSEMBLY_PLANES = ("top", "front", "right")
-PART_FILTER = "ShinCAD 零件 (*.shcad)"
+PART_FILTER = "ShinCAD 零件或子組合件 (*.shcad *.shasm);;ShinCAD 零件 (*.shcad);;ShinCAD 組合件 (*.shasm)"
 ASSEMBLY_FILTER = f"ShinCAD 組合件 (*{FILE_EXTENSION})"
 
 
@@ -144,6 +145,10 @@ class AssemblyWindow(QMainWindow):
         self.wire_dialog: WireDialog | None = None
         self.motion_panel = MotionPanel(self.controller, self.display)
         self.motion_panel.hide()
+        self.bom_panel = BomPanel(self.controller)
+        self.bom_panel.hide()
+        #: 碰撞偵測 while dragging: "off" | "stop" | "highlight" (see ``assembly.drag``).
+        self.collision_mode = "off"
         self.command_manager = CommandManager(settings)
         self.confirmation_corner = ConfirmationCorner(self.viewport)
         self.flyout = FlyoutTree(self.viewport)
@@ -187,6 +192,7 @@ class AssemblyWindow(QMainWindow):
         column.addWidget(self.command_manager)
         column.addWidget(self.splitter, 1)
         column.addWidget(self.motion_panel)
+        column.addWidget(self.bom_panel)
         self.setCentralWidget(central)
         self.editing_label = QLabel("")
         self.dof_label = QLabel("")
@@ -212,6 +218,15 @@ class AssemblyWindow(QMainWindow):
         self.rotate_action = action("旋轉零組件", "rotate_component", "在圖形區拖曳以旋轉浮動的零組件", self.use_rotate_tool, checkable=True)
         self.move_action.setChecked(True)
         self.interference_action = action("干涉檢查", "interference", "找出體積互相重疊的零組件", self.check_interference)
+        self.collision_action = action(
+            "碰撞偵測", "interference", "拖曳零組件時偵測碰撞：停止在碰撞處，或把碰撞的區域標成紅色", self.toggle_collision, checkable=True
+        )
+        self.collision_stop_action = action(
+            "停止於碰撞", "move_component", "勾選：碰到其他零組件就停住；取消勾選：不阻擋，只把碰撞區域標成紅色（碰撞偵測開啟時才有作用）",
+            self._collision_options_changed, checkable=True,
+        )
+        self.collision_stop_action.setChecked(True)
+        self.bom_action = action("材料明細表", "bom", "顯示或隱藏材料明細表（頂層、縮排、僅零件；可匯出 CSV）", self.toggle_bom, checkable=True)
         self.motor_action = action("旋轉馬達", "motor", "為選取的圓柱面或圓形邊所屬的零組件加旋轉馬達", self.add_motor)
         self.motion_action = action("動作研究", "motion", "顯示或隱藏動作研究面板（播放馬達或結合的動畫）", self.toggle_motion, checkable=True)
         self.fit_action = action("縮放至適當大小", "fit_all", "把整個組合件放進視窗", self.viewport.fit_all, ["F"])
@@ -284,6 +299,9 @@ class AssemblyWindow(QMainWindow):
         tools_menu = menus.addMenu("工具")
         evaluate_menu = tools_menu.addMenu("評估")
         evaluate_menu.addAction(self.interference_action)
+        evaluate_menu.addAction(self.collision_action)
+        evaluate_menu.addAction(self.collision_stop_action)
+        evaluate_menu.addAction(self.bom_action)
         tools_menu.addAction(self.motion_action)
 
     def _build_command_manager(self) -> None:
@@ -300,11 +318,14 @@ class AssemblyWindow(QMainWindow):
                 None,
                 self.move_action,
                 self.rotate_action,
+                self.collision_action,
+                self.collision_stop_action,
                 None,
                 self.motor_action,
                 self.motion_action,
                 None,
                 self.interference_action,
+                self.bom_action,
             ],
         )
         manager.add_tab(
@@ -320,7 +341,7 @@ class AssemblyWindow(QMainWindow):
                 self.flatten_action,
             ],
         )
-        manager.add_tab("評估", [self.interference_action])
+        manager.add_tab("評估", [self.interference_action, self.collision_action, self.bom_action])
         manager.set_current_tab("組合件")
 
     def _connect(self) -> None:
@@ -349,6 +370,8 @@ class AssemblyWindow(QMainWindow):
         self.picker.handle_end = self._handle_end
         self.picker.offset_of = self._offset_of
         self.motion_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
+        self.bom_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
+        self.picker.on_drag_collision = self._drag_collision
         self.motion_panel.running_changed.connect(self._motion_running)
         self.picker.click_override = self._click_override
         self.picker.on_clear.append(self.cancel_placement)
@@ -1113,6 +1136,9 @@ class AssemblyWindow(QMainWindow):
         from shincad.gui import windows
 
         component = self.controller.assembly.component(component_id)
+        if component.part_path.lower().endswith(ASSEMBLY_SUFFIX):
+            windows.open_any_path(self._settings, component.part_path, self)
+            return
         windows.open_part_window(self._settings, component.part_path, self)
 
     # -- evaluation and motion ------------------------------------------------------------------------------
@@ -1132,6 +1158,43 @@ class AssemblyWindow(QMainWindow):
             self.statusBar().showMessage("沒有發現干涉", 5000)
             file_ui._show_info(self, "干涉檢查", "沒有發現干涉。")
         return found
+
+    def toggle_collision(self) -> None:
+        """碰撞偵測 on / off for the drag tools."""
+        self._collision_options_changed()
+        self.statusBar().showMessage(
+            {"off": "已關閉碰撞偵測", "stop": "碰撞偵測：拖曳時碰到其他零組件就停住",
+             "highlight": "碰撞偵測：拖曳時把碰撞的區域標成紅色"}[self.collision_mode], 5000,
+        )
+
+    def _collision_options_changed(self) -> None:
+        if not self.collision_action.isChecked():
+            self.collision_mode = "off"
+        else:
+            self.collision_mode = "stop" if self.collision_stop_action.isChecked() else "highlight"
+        self.picker.collision_mode = self.collision_mode
+
+    def _drag_collision(self, drag) -> None:  # type: ignore[no-untyped-def]
+        """Mark where the dragged component collides (red regions) and say so; ``None``: the drag ended."""
+        hits = [] if drag is None else drag.hits
+        if not hits:
+            if self.display.overlap_count:
+                self.display.clear_overlaps()
+                self.viewport.render()
+            return
+        names = {c.id: c.name for c in self.controller.assembly.components}
+        moving = names.get(drag.component_id, "?")
+        others = "、".join(f"「{names.get(h.other, '?')}」" for h in hits)
+        state = "已停止於碰撞" if drag.blocked else "碰撞"
+        self.statusBar().showMessage(f"{state}：「{moving}」與 {others} 干涉")
+        self.display.show_overlaps([h.shape for h in hits if h.shape is not None])
+
+    def toggle_bom(self) -> None:
+        """材料明細表 panel on / off."""
+        visible = self.bom_action.isChecked()
+        self.bom_panel.setVisible(visible)
+        if visible:
+            self.bom_panel.refresh()
 
     def add_motor(self) -> bool:
         """旋轉馬達: the selected cylindrical face or circular edge becomes the axis of a motor."""

@@ -12,7 +12,7 @@ import itertools
 import math
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from shincad.gui.sketch import dimensioning, relations
 from shincad.gui.sketch.relations import COMPOSITE_RELATIONS, relation_label  # noqa: F401  (re-exported)
@@ -23,7 +23,7 @@ from shincad.sketch import curves as cv
 from shincad.sketch import external, ops
 from shincad.sketch import spline as spl
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Ellipse, Line, Point, Sketch, Spline
+from shincad.sketch.model import CONSTRAINT_SPECS, Arc, Circle, Constraint, Ellipse, Line, Point, Sketch, Spline, Text
 from shincad.sketch.solver import SolveResult, solve_sketch
 
 #: Where a point goes: an existing/virtual snap target or a free position.
@@ -932,6 +932,48 @@ class SketchWorkspace:
         """A lone point (a snap onto an existing point just returns it)."""
         with self.transaction(apply=False):
             return self._point(where)
+
+    def add_text(self, where: Where, content: str = "文字", **style: object) -> str:
+        """文字 anchored at ``where`` (a snap onto a point reuses it); returns the text entity id."""
+        with self.transaction(apply=False):
+            anchor = self._point(where)
+            return self.sketch.add_text(anchor, content, **style)
+
+    #: Keys of a text entity the property form edits.
+    TEXT_KEYS = ("text", "font", "height", "angle", "bold", "italic", "width_factor", "spacing", "halign", "curve", "flip")
+
+    def text_values(self, text_id: str) -> dict:
+        """Current values of the form fields of a text entity (plus the curves it could follow)."""
+        entity = self.sketch.get(text_id)
+        if not isinstance(entity, Text):
+            raise SketchError("選取的圖元不是文字")
+        values: dict = {key: getattr(entity, key) for key in self.TEXT_KEYS}
+        values["curves"] = [
+            (e.id, f"{label} {e.id}")
+            for e in self.sketch.entities.values()
+            if e.kind in ("line", "circle", "arc", "spline", "ellipse") and not getattr(e, "construction", False)
+            for label in [{"line": "直線", "circle": "圓", "arc": "圓弧", "spline": "雲形線", "ellipse": "橢圓"}[e.kind]]
+        ]
+        return values
+
+    def set_text_value(self, text_id: str, key: str, value: object) -> None:
+        """Change one field of a text entity (one undo step); picking a curve moves the anchor onto its start."""
+        if key not in self.TEXT_KEYS:
+            raise SketchError(f"文字沒有「{key}」這個欄位")
+        entity = self.sketch.get(text_id)
+        if not isinstance(entity, Text):
+            raise SketchError("選取的圖元不是文字")
+        if key == "curve" and value:
+            target = self.sketch.entities.get(str(value))
+            if target is None or target.kind not in ("line", "circle", "arc", "spline", "ellipse"):
+                raise SketchError("文字只能沿草圖中的線、圓、弧、雲形線或橢圓排列")
+        with self.transaction(apply=False):
+            if key == "curve" and value and not entity.curve:
+                from shincad.gui.sketch.geometry2d import entity_polyline
+
+                start = entity_polyline(self.sketch, str(value))[0]
+                self.sketch.move_point(entity.anchor, start[0], start[1])
+            self.sketch.replace_entity(replace(entity, **{key: value}))
 
     def add_arc_three_points(self, start: Where, end: Where, through: Vec2) -> str:
         """Arc from ``start`` to ``end`` passing ``through``; the centre is a new point."""

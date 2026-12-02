@@ -1,15 +1,26 @@
-"""Interactive dragging of one component within what its mates allow (SolidWorks 「移動／旋轉零組件」)."""
+"""Interactive dragging of one component within what its mates allow (SolidWorks 「移動／旋轉零組件」).
+
+With 碰撞偵測 on (``collision`` = "stop" or "highlight") every step is also tested for collisions of the dragged
+component (see ``assembly.collision``): "stop" keeps the component at the last collision-free place (a short
+bisection first finds the place where it touches), "highlight" lets it through and reports where it overlaps.
+"""
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import numpy as np
 
 from shincad.assembly import poses as P
+from shincad.assembly.collision import CollisionChecker, CollisionHit
 from shincad.assembly.model import Assembly
 from shincad.assembly.problem import Problem, ShapeOf, build_problem, library_shape
 from shincad.assembly.solver import SolveResult, drag_point, drag_pose
 
-__all__ = ["DragError", "DragSession"]
+__all__ = ["COLLISION_MODES", "DragError", "DragSession"]
+
+COLLISION_MODES = ("off", "stop", "highlight")
+_BISECT_STEPS = 4
 
 
 class DragError(Exception):
@@ -25,7 +36,10 @@ class DragSession:
         component_id: str,
         grab_world: np.ndarray | None = None,
         shape_of: ShapeOf = library_shape,
+        collision: str = "off",
     ) -> None:
+        if collision not in COLLISION_MODES:
+            raise ValueError(f"未知的碰撞偵測方式 {collision!r}")
         component = assembly.component(component_id)
         if component.fixed:
             raise DragError(f"零組件「{component.name}」是固定的，請先設為浮動")
@@ -44,6 +58,18 @@ class DragSession:
             center = np.array([box.center.x, box.center.y, box.center.z])
         self.center_world = body_pose[:3, :3] @ center + body_pose[:3, 3]
         self.last: SolveResult | None = None
+        self.collision = collision
+        #: Components the dragged one overlaps right now (the attempted pose when it was stopped).
+        self.hits: list[CollisionHit] = []
+        #: True while "stop" keeps the component back from the pose the mouse asks for.
+        self.blocked = False
+        self._checker: CollisionChecker | None = None
+        self._initial = {cid: self.start[i].copy() for cid, i in self.problem.index.items()}
+        self._good = {cid: p.copy() for cid, p in self._initial.items()}
+        self._last_param: np.ndarray | None = None
+        if collision != "off" and shape is not None:
+            self._checker = CollisionChecker(self.problem.shapes, component_id)
+            self._checker.begin(self._good)
 
     def _poses(self, result: SolveResult) -> dict[str, np.ndarray]:
         self.last = result
@@ -51,21 +77,78 @@ class DragSession:
             body.pose = pose
         return {cid: result.poses[i].copy() for cid, i in self.problem.index.items()}
 
+    def _restore(self, poses: dict[str, np.ndarray]) -> None:
+        for cid, i in self.problem.index.items():
+            self.problem.bodies[i].pose = poses[cid].copy()
+
+    def _guarded(
+        self, attempt: Callable[[float], SolveResult], low_poses: dict[str, np.ndarray]
+    ) -> dict[str, np.ndarray]:
+        """Run ``attempt(1.0)``; with collision detection on, stop short of a collision (see the module docstring).
+
+        ``attempt(t)`` solves with the mouse target moved the fraction ``t`` of the way from where ``low_poses``
+        (the poses at ``t = 0``) are.
+        """
+        poses = self._poses(attempt(1.0))
+        checker = self._checker
+        if checker is None:
+            return poses
+        hits = checker.check(poses, want_shapes=True)
+        if not hits and self.collision == "stop":
+            hits = checker.swept(self._good, poses, want_shapes=True)
+        if self.collision == "highlight":
+            self.hits = hits
+            self._good = poses
+            return poses
+        if not hits:
+            self.hits, self.blocked, self._good = [], False, poses
+            return poses
+        self.hits = hits
+        if not self.blocked:  # the moment it touches: find the place just before it
+            good = low_poses
+            low, high = 0.0, 1.0
+            for _ in range(_BISECT_STEPS):
+                mid = 0.5 * (low + high)
+                self._restore(good)
+                trial = self._poses(attempt(mid))
+                if checker.check(trial) or checker.swept(good, trial):
+                    high = mid
+                else:
+                    low, good = mid, trial
+            self._good = good
+        self.blocked = True
+        self._restore(self._good)
+        return {cid: p.copy() for cid, p in self._good.items()}
+
     def drag_to(self, target_world: np.ndarray) -> dict[str, np.ndarray]:
         """Pull the grabbed point toward ``target_world``; returns the poses of all components."""
         if self.local_grab is None:
             raise DragError("沒有抓取點")
-        result = drag_point(self.problem.bodies, self.problem.constraints, self.index, self.local_grab[:3], target_world)
-        return self._poses(result)
+        goal = np.asarray(target_world, dtype=float)
+        origin = self._last_param if self._last_param is not None else self.start[self.index][:3, :3] @ self.local_grab[:3] + self.start[self.index][:3, 3]
+
+        def attempt(t: float) -> SolveResult:
+            assert self.local_grab is not None
+            return drag_point(
+                self.problem.bodies, self.problem.constraints, self.index, self.local_grab[:3], origin + (goal - origin) * t
+            )
+
+        poses = self._guarded(attempt, self._good)
+        if not self.blocked:
+            self._last_param = goal
+        return poses
 
     def rotate_by(self, rotation_vector: np.ndarray) -> dict[str, np.ndarray]:
         """Turn the component about its centre by ``rotation_vector`` (world axes, radians) from where it started."""
-        delta = np.eye(4)
-        delta[:3, :3] = P.rotation_exp(np.asarray(rotation_vector, dtype=float))
-        delta[:3, 3] = self.center_world - delta[:3, :3] @ self.center_world
-        target = delta @ self.start[self.index]
-        result = drag_pose(self.problem.bodies, self.problem.constraints, self.index, target)
-        return self._poses(result)
+        vector = np.asarray(rotation_vector, dtype=float)
+
+        def attempt(t: float) -> SolveResult:
+            delta = np.eye(4)
+            delta[:3, :3] = P.rotation_exp(vector * t)
+            delta[:3, 3] = self.center_world - delta[:3, :3] @ self.center_world
+            return drag_pose(self.problem.bodies, self.problem.constraints, self.index, delta @ self.start[self.index])
+
+        return self._guarded(attempt, self._initial)
 
     @property
     def final_pose(self) -> np.ndarray:

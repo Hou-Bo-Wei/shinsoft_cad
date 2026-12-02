@@ -597,7 +597,7 @@ def _find_profiles_impl(sketch: Sketch, tol: Any) -> ProfileSet:
 
     curves: dict[str, _Curve] = {}
     for entity in sketch.entities.values():
-        if entity.kind == "point":
+        if entity.kind in ("point", "text"):  # text is turned into faces by ``sketch_to_faces``
             continue
         if getattr(entity, "construction", False):
             continue
@@ -1413,7 +1413,27 @@ def sketch_to_faces(sketch: Sketch, tol: float = 1e-6) -> list[cq.Face]:
         raise SketchProfileError(
             f"輪廓片段未頭尾相接：實體 {'、'.join(ps.open_entities)}"
         )
-    return [profile_to_face(profile, sketch, tol) for profile in ps.profiles]
+    return [profile_to_face(profile, sketch, tol) for profile in ps.profiles] + text_to_faces(sketch)
+
+
+def text_to_faces(sketch: Sketch) -> list[cq.Face]:
+    """The glyph faces of every non-construction ``Text`` of the sketch, placed on the sketch plane."""
+    texts = [t for t in sketch.texts if not t.construction]
+    if not texts:
+        return []
+    from . import text as text_engine
+
+    plane = sketch.plane
+    frame = cq.Plane(origin=plane.origin, xDir=plane.x_dir, normal=plane.normal)
+    faces: list[cq.Face] = []
+    for entity in texts:
+        for face in text_engine.text_faces(sketch, entity):
+            placed = face.transformShape(frame.rG)
+            normal = placed.normalAt()
+            if normal.x * plane.normal[0] + normal.y * plane.normal[1] + normal.z * plane.normal[2] < 0.0:
+                placed = cq.Face(placed.wrapped.Reversed())
+            faces.append(placed)
+    return faces
 
 
 def sketch_to_wire(sketch: Sketch, tol: float = 1e-6) -> cq.Wire:

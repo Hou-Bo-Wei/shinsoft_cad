@@ -16,9 +16,15 @@ from shincad.kernel.hlr import Frame, frame_for
 if TYPE_CHECKING:
     from shincad.core.document import Document
 
+Vec2 = tuple[float, float]
+
 __all__ = [
     "DIM_TYPES",
     "DISPLAY_MODES",
+    "aligned_frame",
+    "aligned_section_points",
+    "aux_directions",
+    "auxiliary_frame",
     "ORIENTATIONS",
     "ORIENTATION_LABELS",
     "SHEET_SIZES",
@@ -66,7 +72,7 @@ PROJECTIONS = {"first": "第一角法（CNS／ISO）", "third": "第三角法"}
 #: Flat lists in ``drawing_data`` holding items with ids, and the id prefix of each.
 COLLECTIONS = {
     "sheets": "sheet", "views": "view", "dimensions": "dim", "marks": "mark", "notes": "note",
-    "balloons": "balloon", "tables": "table",
+    "balloons": "balloon", "tables": "table", "annotations": "anno",
 }
 
 TITLE_FIELDS = ("company", "name", "number", "material", "scale", "date", "author")
@@ -91,6 +97,7 @@ def empty_drawing_data(
         "notes": [],
         "balloons": [],
         "tables": [],
+        "annotations": [],
     }
 
 
@@ -110,7 +117,10 @@ def item_by_id(drawing: dict[str, Any], name: str, item_id: str) -> dict[str, An
     for item in drawing.get(name, []):
         if item.get("id") == item_id:
             return item
-    label = {"sheets": "圖頁", "views": "視圖", "dimensions": "尺寸", "marks": "符號線", "notes": "註解", "balloons": "零件號球", "tables": "表格"}
+    label = {
+        "sheets": "圖頁", "views": "視圖", "dimensions": "尺寸", "marks": "符號線", "notes": "註解", "balloons": "零件號球",
+        "tables": "表格", "annotations": "符號標註",
+    }
     raise KeyError(f"找不到{label.get(name, name)} {item_id!r}")
 
 
@@ -266,7 +276,45 @@ def section_steps(path: list[tuple[float, float]], flip: bool = False) -> list[t
     return steps
 
 
+def aux_directions(aux: dict[str, Any]) -> tuple[Vec2, Vec2]:
+    """``(d, p)`` of an auxiliary view: the unit direction of the picked edge and the unit direction (in the parent view)
+    towards the side the new view is placed on, perpendicular to the edge."""
+    (x1, y1), (x2, y2) = aux["p1"], aux["p2"]
+    length = math.hypot(x2 - x1, y2 - y1) or 1.0
+    d = ((x2 - x1) / length, (y2 - y1) / length)
+    p = (-d[1], d[0])
+    return (d, (-p[0], -p[1])) if aux.get("flip") else (d, p)
+
+
+def auxiliary_frame(parent: Frame, aux: dict[str, Any], projection: str) -> Frame:
+    """The frame of a 輔助視圖: looks perpendicular to the picked edge (inside the parent's view plane), with the edge
+    horizontal. The view is seen from the side it is placed on (third angle) or from the opposite side (first angle)."""
+    d, p = aux_directions(aux)
+    eye2 = p if projection == "third" else (-p[0], -p[1])
+    sign = 1.0 if (eye2[0] * -d[1] + eye2[1] * d[0]) > 0 else -1.0  # eye relative to the left normal of the edge
+    eye = parent.direction_to_world(eye2)
+    up = tuple(-sign * c for c in parent.eye)
+    return frame_for(eye, up)  # type: ignore[arg-type]
+
+
+def aligned_section_points(section: dict[str, Any]) -> tuple[Vec2, Vec2, Vec2]:
+    """``(p1, center, p2)`` of an aligned section: the first cut runs ``p1`` to the centre, the second from there to ``p2``."""
+    path = section_path(section)
+    if len(path) != 3:
+        raise ValueError("對齊剖面的剖面線必須是三個點：起點、旋轉中心、終點")
+    return path[0], path[1], path[2]
+
+
+def aligned_frame(parent: Frame, section: dict[str, Any]) -> Frame:
+    """The frame of an aligned section: looks along the first cut's arrow, the rotation axis (the parent's eye) is up."""
+    ax, ay = section_arrow(section)
+    arrow = parent.direction_to_world((ax, ay))
+    return frame_for((-arrow[0], -arrow[1], -arrow[2]), parent.eye)
+
+
 def section_frame(parent: Frame, section: dict[str, Any]) -> Frame:
+    if section.get("aligned"):
+        return aligned_frame(parent, section)
     ax, ay = section_arrow(section)
     arrow = parent.direction_to_world((ax, ay))
     eye = (-arrow[0], -arrow[1], -arrow[2])
@@ -290,4 +338,6 @@ def resolve_frame(drawing: dict[str, Any], view: dict[str, Any]) -> Frame:
         return projected_frame(parent_frame, view["direction"], drawing.get("projection", "first"))
     if kind == "section":
         return section_frame(parent_frame, view["section"])
+    if kind == "auxiliary":
+        return auxiliary_frame(parent_frame, view["aux"], drawing.get("projection", "first"))
     return parent_frame  # detail

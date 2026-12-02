@@ -78,6 +78,38 @@ class PointTool(Tool):
             self._fail(exc)
 
 
+class TextTool(Tool):
+    """文字: click where the text starts; the new text is selected so its content, font and size are edited in the form."""
+
+    name = "text"
+    label = "文字"
+    ctrl_selects = True
+    option_defs = (Option("height", "字高", "float", 10.0, "mm", minimum=0.1),)
+
+    def __init__(self, ws: SketchWorkspace) -> None:
+        super().__init__(ws)
+        self.finished = False
+
+    @property
+    def prompt(self) -> str:
+        return "點選文字的起點（可落在點上），之後在左側的欄位輸入內容、字型與大小"
+
+    def move(self, p: Pointer) -> None:
+        self._snap(p)
+
+    def click(self, p: Pointer) -> None:
+        self.message = ""
+        snap = self._snap(p)
+        where: Where = snap if snap is not None else p.pos
+        try:
+            text_id = self.ws.add_text(where, "文字", height=float(self.options["height"]))
+        except SketchError as exc:
+            self._fail(exc)
+            return
+        self.ws.selection = [text_id]
+        self.finished = True
+
+
 class _MultiClickTool(Tool):
     """Drawing tool that collects a fixed number of positions, then builds something."""
 
@@ -626,6 +658,7 @@ class PartialEllipseTool(_MultiClickTool):
 
 
 TOOLS: dict[str, Callable[[SketchWorkspace], Tool]] = {
+    "text": TextTool,
     "spline": SplineTool,
     "ellipse": EllipseTool,
     "ellipse_partial": PartialEllipseTool,

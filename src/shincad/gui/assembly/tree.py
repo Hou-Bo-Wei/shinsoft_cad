@@ -6,7 +6,7 @@ from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
-from shincad.assembly.library import library
+from shincad.assembly.library import ASSEMBLY_SUFFIX, SubNode, library
 from shincad.assembly.model import MATE_LABELS, Assembly
 from shincad.assembly.routing_solve import get_routing_result
 from shincad.gui.assembly.controller import AssemblyController
@@ -33,6 +33,8 @@ KIND_CREF_PLANE = "cref_plane"
 KIND_CREF_AXIS = "cref_axis"
 KIND_EXPLODE = "explode"
 KIND_XSTEP = "xstep"
+#: A component inside a subassembly (read-only, value: ``"<component id>/<path of names>"``).
+KIND_SUBCOMP = "subcomp"
 DATUM_KINDS = (KIND_ORIGIN, KIND_PLANE, KIND_CPLANE, KIND_CORIGIN, KIND_CREF_PLANE, KIND_CREF_AXIS)
 
 MATE_ICONS = {
@@ -44,6 +46,12 @@ MATE_ICONS = {
     "distance": "distance",
     "angle": "angle",
     "lock": "fixed",
+    "width": "equal",
+    "symmetric": "symmetric",
+    "path": "spline",
+    "gear": "motor",
+    "rack_pinion": "move_component",
+    "screw": "rotate_component",
 }
 _PLANES = (("top", "上視基準面", "plane_top"), ("front", "前視基準面", "plane_front"), ("right", "右視基準面", "plane_right"))
 _GREY = QBrush(QColor(140, 140, 140))
@@ -101,7 +109,10 @@ class AssemblyTree(QTreeWidget):
                 state = status.components.get(component.id)
                 prefix = component_prefix(component.fixed, state.dof if state else 0, status.solved)
                 label = f"{prefix}{component.name}"
-                item = self._item(root, KIND_COMPONENT, component.id, label, "part")
+                is_sub = component.part_path.lower().endswith(ASSEMBLY_SUFFIX)
+                item = self._item(root, KIND_COMPONENT, component.id, label, "assembly" if is_sub else "part")
+                if is_sub and not component.suppressed:
+                    self._sub_items(item, component.id, library.children(component.part_path))
                 self._component_datums(item, component)
                 if component.suppressed:
                     item.setForeground(0, _GREY)
@@ -131,9 +142,28 @@ class AssemblyTree(QTreeWidget):
                 child = root.child(i)
                 if child.data(0, KIND_ROLE) == KIND_COMPONENT:
                     child.setExpanded(keep is not None and keep[1].split(":")[0] == child.data(0, VALUE_ROLE))
+                    if self._has_subcomponents(child):
+                        child.setExpanded(True)
             self._restore(keep)
         finally:
             self._blocked = False
+
+    @staticmethod
+    def _has_subcomponents(item: QTreeWidgetItem) -> bool:
+        return any(item.child(i).data(0, KIND_ROLE) == KIND_SUBCOMP for i in range(item.childCount()))
+
+    def _sub_items(self, parent: QTreeWidgetItem, prefix: str, nodes: tuple[SubNode, ...]) -> None:
+        """The components of a subassembly under its node, nested as deep as the subassemblies go."""
+        for i, node in enumerate(nodes):
+            key = f"{prefix}/{i}"
+            item = self._item(parent, KIND_SUBCOMP, key, node.name, "assembly" if node.kind == "assembly" else "part")
+            item.setToolTip(0, node.path)
+            if node.suppressed:
+                item.setForeground(0, _GREY)
+                item.setText(0, f"{node.name}（抑制）")
+            self._sub_items(item, key, node.children)
+            if node.children:
+                item.setExpanded(True)
 
     def _component_datums(self, parent: QTreeWidgetItem, component) -> None:  # type: ignore[no-untyped-def]
         """Under a component: its 原點, 前／上／右基準面 and the 基準面／基準軸 features of its part (clickable in a mate)."""
@@ -327,7 +357,8 @@ class AssemblyTree(QTreeWidget):
         assembly: Assembly = self.controller.assembly
         if kind == KIND_COMPONENT:
             component = assembly.component(value)
-            menu.addAction("開啟零件", lambda: self.open_part_requested.emit(value))
+            sub = component.part_path.lower().endswith(ASSEMBLY_SUFFIX)
+            menu.addAction("開啟子組合件" if sub else "開啟零件", lambda: self.open_part_requested.emit(value))
             menu.addAction("浮動" if component.fixed else "固定", lambda: self.act_toggle_fixed(value))
             menu.addAction("解除抑制" if component.suppressed else "抑制", lambda: self.act_toggle_suppressed(value))
             menu.addAction("重新命名…", lambda: self.act_rename(value))

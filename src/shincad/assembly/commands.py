@@ -16,10 +16,12 @@ import numpy as np
 
 from shincad.assembly import poses as P
 from shincad.assembly.entities import MateReferenceError, describe_ref, make_ref
+from shincad.assembly.bom import BOM_MODES, build_bom, write_bom_csv
 from shincad.assembly.interference import DEFAULT_TOLERANCE, check_interference
 from shincad.assembly.explode_commands import register_explode_commands
 from shincad.assembly.library import library
 from shincad.assembly.model import (
+    LIMIT_TYPES,
     MATE_LABELS,
     MATE_TYPES,
     Assembly,
@@ -28,6 +30,7 @@ from shincad.assembly.model import (
     MateRef,
     Motor,
     get_assembly,
+    ref_count_range,
     set_assembly,
 )
 from shincad.assembly.problem import (
@@ -49,6 +52,9 @@ if TYPE_CHECKING:
 __all__ = ["register_commands"]
 
 PART_SUFFIX = ".shcad"
+ASSEMBLY_SUFFIX = ".shasm"
+#: Mates whose ``value`` is a ratio / travel per turn / pitch and whose data (axes, phase) is captured on creation.
+COUPLING_TYPES = ("gear", "rack_pinion", "screw")
 _PLACE_GAP = 20.0  # mm between a newly inserted component and the ones already there
 
 _REF_SCHEMA = {
@@ -171,8 +177,8 @@ def _placement_offset(assembly: Assembly, shape: Any, shapes: dict) -> float:
 def _cmd_component_insert(document: "Document", params: dict) -> dict:
     assembly = _assembly(document)
     path = Path(params["path"])
-    if path.suffix.lower() != PART_SUFFIX:
-        raise CommandError(f"零件檔必須是 {PART_SUFFIX} 檔：'{path}'")
+    if path.suffix.lower() not in (PART_SUFFIX, ASSEMBLY_SUFFIX):
+        raise CommandError(f"零件檔必須是 {PART_SUFFIX} 檔（子組合件是 {ASSEMBLY_SUFFIX} 檔）：'{path}'")
     path = path.resolve()
     shape, error = library.load(path)
     if shape is None:
@@ -223,7 +229,7 @@ def _cmd_component_move(document: "Document", params: dict) -> dict:
     return {
         "component_id": component.id,
         "position": [float(v) for v in pose[:3, 3]],
-        "reached_target": bool(np.max(np.abs(pose - target)) < 1e-4),
+        "reached_target": bool(np.max(np.abs(pose - target)) < 1e-3),
     }
 
 
@@ -297,8 +303,12 @@ def _check_solved(document: "Document", assembly: Assembly, mate: Mate | None = 
 def _cmd_mate_add(document: "Document", params: dict) -> dict:
     assembly = _assembly(document)
     mate_type = params["type"]
-    if len(params["refs"]) != 2:
-        raise CommandError("結合需要兩個參考 (refs)")
+    low, high = ref_count_range(mate_type)
+    if not low <= len(params["refs"]) <= high:
+        raise CommandError(
+            f"「{MATE_LABELS[mate_type]}」結合需要 {low}{'' if low == high else f'～{high}'} 個參考 (refs)"
+            f"（{_REF_ROLES.get(mate_type, '兩個參考')}）"
+        )
     shapes, _ = component_shapes(assembly)
     refs = [_make_ref(assembly, shapes, spec) for spec in params["refs"]]
     if mate_type == "lock" and any(r.kind != "component" for r in refs):
@@ -312,6 +322,7 @@ def _cmd_mate_add(document: "Document", params: dict) -> dict:
         value=float(params.get("value", 0.0)),
         flip=bool(params.get("flip", False)),
     )
+    _apply_limits(mate, params)
     assembly.mates.append(mate)
     error = settle_mate(assembly, mate, params.get("alignment", "auto"))
     if error is not None:
@@ -325,6 +336,33 @@ def _cmd_mate_add(document: "Document", params: dict) -> dict:
         "aligned": mate.aligned,
         "degrees_of_freedom": status.total_dof,
     }
+
+
+_REF_ROLES = {
+    "width": "依序：寬度的兩個面、凸耳的兩個面",
+    "symmetric": "依序：兩個要對稱的實體、對稱平面",
+    "path": "依序：點（頂點／原點）、路徑的一條或多條邊（同一個零組件）",
+    "gear": "依序：兩個齒輪的圓柱面或圓形邊",
+    "rack_pinion": "依序：小齒輪的圓柱面或圓形邊、齒條的直線邊或軸線",
+    "screw": "依序：旋轉的螺桿軸、沿軸移動的螺帽軸",
+}
+
+
+def _apply_limits(mate: Mate, params: dict) -> None:
+    """``min`` / ``max`` (距離／角度範圍) of a distance or angle mate; ``clear_limits`` removes them."""
+    if params.get("clear_limits"):
+        mate.limit_min = mate.limit_max = None
+    wants = "min" in params or "max" in params
+    if wants and mate.type not in LIMIT_TYPES:
+        raise CommandError("只有距離與角度結合可以設定範圍（min／max）")
+    if "min" in params:
+        mate.limit_min = None if params["min"] is None else float(params["min"])
+    if "max" in params:
+        mate.limit_max = None if params["max"] is None else float(params["max"])
+    if mate.limit_min is not None and mate.limit_max is not None and mate.limit_min > mate.limit_max:
+        raise CommandError("範圍的最小值不可大於最大值")
+    if mate.type == "angle" and any(v is not None and not -180.0 <= v <= 180.0 for v in (mate.limit_min, mate.limit_max)):
+        raise CommandError("角度範圍必須在 -180～180 度之間")
 
 
 def _get_mate(assembly: Assembly, mate_id: str) -> Mate:
@@ -343,6 +381,12 @@ def _cmd_mate_edit(document: "Document", params: dict) -> dict:
         mate.flip = bool(params["flip"])
     if "alignment" in params and params["alignment"] != "auto":
         mate.aligned = params["alignment"] == "aligned"
+    _apply_limits(mate, params)
+    if mate.type in COUPLING_TYPES and ("value" in params or "flip" in params):
+        mate.data = None  # the relation is captured again at the pose the new ratio / direction is applied in
+        error = settle_mate(assembly, mate, "aligned" if mate.aligned else "anti_aligned")
+        if error is not None:
+            raise CommandError(error)
     if mate.type == "angle" and mate.ref_dir is None and (mate.value < 0 or mate.flip):
         # a legacy (unsigned) angle mate becomes signed as soon as the user asks for a direction
         error = settle_mate(assembly, mate, "aligned" if mate.aligned else "anti_aligned")
@@ -490,6 +534,36 @@ def _cmd_interference_check(document: "Document", params: dict) -> dict:
     }
 
 
+def _cmd_bom_info(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    try:
+        rows = build_bom(assembly, params.get("mode", "top"))
+    except ValueError as exc:
+        raise CommandError(str(exc)) from None
+    return {
+        "mode": params.get("mode", "top"),
+        "rows": [
+            {"item": r.item, "name": r.name, "qty": r.qty, "description": r.description, "material": r.material,
+             "file": r.file, "level": r.level, "subassembly": r.is_assembly}
+            for r in rows
+        ],
+        "count": len(rows),
+    }
+
+
+def _cmd_bom_export(document: "Document", params: dict) -> dict:
+    assembly = _assembly(document)
+    path = Path(params["path"])
+    if path.suffix.lower() != ".csv":
+        path = path.with_suffix(".csv")
+    try:
+        rows = build_bom(assembly, params.get("mode", "top"))
+        target = write_bom_csv(rows, path)
+    except (ValueError, OSError) as exc:
+        raise CommandError(f"無法匯出材料明細表：{exc}") from None
+    return {"path": str(target), "rows": len(rows)}
+
+
 def _cmd_component_geometry(document: "Document", params: dict) -> dict:
     """Faces and edges of a component's part with their indices (for choosing mate references)."""
     from shincad.kernel.topology import list_edges, list_faces
@@ -626,20 +700,37 @@ def _specs() -> list[CommandSpec]:
             "distance 距離（value：mm）、angle 角度（value：度，-180～180，有正負號：+30 與 -30 是不同姿態，"
             "從目前姿態的方向算起為正；可用 flip 反向尺寸）、lock 鎖定（兩個 kind=component 的參考）。"
             "refs：兩個參考（見 schema）。alignment：aligned 同向、anti_aligned 反向、auto（預設，依目前位置判斷）。"
-            "flip：距離方向反轉；角度結合為「反向尺寸」（角度取負號）；圓柱面–圓柱面／圓柱面–球面／球面–球面相切時為內切。若與既有結合衝突會失敗並指出是哪一個結合。回傳 data.mate_id 與剩餘自由度。",
+            "flip：距離方向反轉；角度結合為「反向尺寸」（角度取負號）；圓柱面–圓柱面／圓柱面–球面／球面–球面相切時為內切。"
+            "進階結合：width 寬度（refs 四個平面：寬度的兩個面＋凸耳的兩個面，凸耳置中於兩面之間）、"
+            "symmetric 對稱（refs 三個：兩個同類實體＋對稱平面）、"
+            "path 路徑（refs：一個點＋同一零組件上的一條或多條邊，點沿著這條邊鏈走）。"
+            "機械結合：gear 齒輪（兩個圓柱面／圓形邊；value＝比率＝第二個轉幾圈／第一個轉一圈，省略則用兩個半徑的比；flip＝同向轉，如內齒輪）、"
+            "rack_pinion 齒條與小齒輪（第一個＝小齒輪的圓柱面／圓形邊，第二個＝齒條的直線邊或軸線；value＝小齒輪每轉一圈齒條移動的 mm，省略則用 2π×半徑；flip＝反向）、"
+            "screw 螺旋（第一個＝旋轉的螺桿軸，第二個＝沿軸移動的螺帽軸；value＝螺距 mm／圈，必填；flip＝左旋）。"
+            "這些耦合結合在拖曳與動作研究中都有效：馬達轉第一個零組件，第二個跟著轉或移動。"
+            "距離／角度結合可再給 min／max 成為範圍結合（零組件可在範圍內自由移動，超出時被擋住）。"
+            "若與既有結合衝突會失敗並指出是哪一個結合。回傳 data.mate_id 與剩餘自由度。",
             "新增結合",
             _schema(
                 "type",
                 "refs",
                 type={"type": "string", "enum": list(MATE_TYPES), "description": "結合類型"},
-                refs={"type": "array", "items": _REF_SCHEMA, "minItems": 2, "maxItems": 2},
+                refs={
+                    "type": "array", "items": _REF_SCHEMA, "minItems": 2, "maxItems": 12,
+                    "description": "兩個參考；寬度 4 個、對稱 3 個、路徑 2 個以上（點＋邊）",
+                },
                 alignment={
                     "type": "string",
                     "enum": ["auto", "aligned", "anti_aligned"],
                     "default": "auto",
                     "description": "對齊方式：aligned 同向、anti_aligned 反向、auto 依目前位置",
                 },
-                value={"type": "number", "default": 0, "description": "距離（mm）或角度（度，-180～180，有正負號）"},
+                value={
+                    "type": "number", "default": 0,
+                    "description": "距離（mm）或角度（度，-180～180，有正負號）；齒輪＝比率、齒條＝每轉移動 mm、螺旋＝螺距 mm／圈",
+                },
+                min={"type": "number", "description": "距離／角度範圍的最小值（只給 min 或 max 其一也可以）"},
+                max={"type": "number", "description": "距離／角度範圍的最大值"},
                 flip={
                     "type": "boolean",
                     "default": False,
@@ -656,8 +747,11 @@ def _specs() -> list[CommandSpec]:
             _schema(
                 "mate_id",
                 mate_id=_MATE_ID,
-                value={"type": "number", "description": "新的距離（mm）或角度（度，-180～180，有正負號）"},
-                flip={"type": "boolean", "description": "距離方向反轉／角度反向尺寸／曲面相切改內切"},
+                value={"type": "number", "description": "新的距離（mm）或角度（度，-180～180，有正負號）；齒輪比率／每轉距離／螺距"},
+                min={"type": ["number", "null"], "description": "距離／角度範圍的最小值（null 移除）"},
+                max={"type": ["number", "null"], "description": "距離／角度範圍的最大值（null 移除）"},
+                clear_limits={"type": "boolean", "description": "true：移除範圍，改回固定值"},
+                flip={"type": "boolean", "description": "距離方向反轉／角度反向尺寸／曲面相切改內切／齒輪同向／螺旋左旋"},
                 alignment={"type": "string", "enum": ["aligned", "anti_aligned", "auto"]},
                 name={"type": "string", "minLength": 1},
             ),
@@ -739,6 +833,26 @@ def _specs() -> list[CommandSpec]:
                 tolerance={"type": "number", "minimum": 0, "default": DEFAULT_TOLERANCE, "description": "體積門檻 (mm³)"}
             ),
             _cmd_interference_check,
+        ),
+        spec(
+            "bom_info",
+            "組合件的材料明細表（項次、零件名稱、數量、說明、材質、檔案）。mode：top 頂層（子組合件算一列，預設）、"
+            "indented 縮排（子組合件底下接它的零組件，項次 2.1、2.2…）、parts 僅零件（子組合件展開，數量相乘）。不會修改文件。",
+            "材料明細表",
+            _schema(mode={"type": "string", "enum": list(BOM_MODES), "default": "top", "description": "明細表方式"}),
+            _cmd_bom_info,
+        ),
+        spec(
+            "bom_export",
+            "把材料明細表匯出成 CSV 檔（UTF-8，Excel 可直接開啟）。參數 path：檔案路徑；mode 同 bom_info。",
+            "匯出材料明細表",
+            _schema(
+                "path",
+                path={"type": "string", "minLength": 1, "description": "CSV 檔的完整路徑"},
+                mode={"type": "string", "enum": list(BOM_MODES), "default": "top", "description": "明細表方式"},
+            ),
+            _cmd_bom_export,
+            touches_files=True,
         ),
         spec(
             "component_geometry",

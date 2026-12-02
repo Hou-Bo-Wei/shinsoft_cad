@@ -402,7 +402,7 @@ def pick_owner(render: SheetRender | None, x: float, y: float, tol: float, accep
     if render is None:
         return ""
     best: tuple[float, int, str] | None = None
-    priority = {"dim": 0, "balloon": 0, "note": 0, "mark": 1, "table": 1, "viewline": 1, "view": 2}
+    priority = {"dim": 0, "balloon": 0, "note": 0, "anno": 0, "mark": 1, "table": 1, "viewline": 1, "view": 2}
     for prim in render.prims:
         if not prim.owner or prim.owner == "frame":
             continue

@@ -101,7 +101,7 @@ class SelectTool(Tool):
         additive = bool(mods & Qt.KeyboardModifier.ControlModifier)
         self.win.select_owner(owner, additive=additive)
         self._drag = None
-        if owner and not additive and owner.split(":")[0] in ("view", "dim", "balloon", "note", "table"):
+        if owner and not additive and owner.split(":")[0] in ("view", "dim", "balloon", "note", "table", "anno"):
             self._drag = {"owner": owner, "start": (x, y), "moved": False}
 
     def move(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
@@ -142,6 +142,12 @@ class SelectTool(Tool):
                 scale = self.win.view_scale(view)
                 px, py = balloon["pos"]
                 self.win.run("balloon_edit", {"balloon_id": item_id, "position": [px + dx / scale, py + dy / scale]})
+            elif kind == "anno":
+                anno = item_by_id(drawing, "annotations", item_id)
+                view = item_by_id(drawing, "views", anno["view"])
+                scale = self.win.view_scale(view)
+                px, py = anno["pos"]
+                self.win.run("annotation_edit", {"annotation_id": item_id, "position": [px + dx / scale, py + dy / scale]})
             elif kind == "note":
                 note = item_by_id(drawing, "notes", item_id)
                 self.win.run("note_edit", {"note_id": item_id, "position": [note["pos"][0] + dx, note["pos"][1] + dy]})
@@ -153,7 +159,7 @@ class SelectTool(Tool):
 
     def double(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         owner = pick_owner(self.win.render, x, y, self.tol())
-        if owner.startswith(("dim:", "note:")):
+        if owner.startswith(("dim:", "note:", "anno:")):
             self.win.edit_text_of(owner)
 
     def cancel(self) -> bool:

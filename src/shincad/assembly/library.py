@@ -6,10 +6,13 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cadquery
 
-__all__ = ["PartDatum", "PartLibrary", "PartPoint", "library"]
+__all__ = ["ASSEMBLY_SUFFIX", "PartDatum", "PartLibrary", "PartPoint", "SubNode", "library"]
+
+ASSEMBLY_SUFFIX = ".shasm"
 
 
 @dataclass(frozen=True)
@@ -44,13 +47,30 @@ class PartDatum:
         return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
+@dataclass(frozen=True)
+class SubNode:
+    """One component of a subassembly file (for the nested tree and the BOM), recursively."""
+
+    name: str
+    path: str
+    #: "part" | "assembly"
+    kind: str
+    children: tuple["SubNode", ...] = ()
+    suppressed: bool = False
+
+
 @dataclass
 class _Entry:
-    stamp: tuple[int, int]
+    stamp: Any
     shape: cadquery.Shape | None
     error: str
     points: tuple[PartPoint, ...] = ()
     datums: tuple[PartDatum, ...] = ()
+    #: Subassembly files only: the files its shape was built from (for change detection) and its component tree.
+    deps: tuple[str, ...] = ()
+    children: tuple[SubNode, ...] = ()
+    #: "material" / "description" of the part, when it has them (for the BOM).
+    props: tuple[tuple[str, str], ...] = ()
 
 
 def _datums(part) -> tuple[PartDatum, ...]:  # type: ignore[no-untyped-def]
@@ -74,6 +94,20 @@ def _datums(part) -> tuple[PartDatum, ...]:  # type: ignore[no-untyped-def]
                 )
         except (KeyError, TypeError, ValueError):
             continue
+    return tuple(found)
+
+
+def _properties(part) -> tuple[tuple[str, str], ...]:  # type: ignore[no-untyped-def]
+    """Material name and description of a part (whatever the part document offers; both may be missing)."""
+    found: list[tuple[str, str]] = []
+    material = getattr(part, "material", None)
+    if isinstance(material, dict) and material.get("name"):
+        found.append(("material", str(material["name"])))
+    elif isinstance(material, str) and material:
+        found.append(("material", material))
+    description = getattr(part, "description", "") or (material.get("description", "") if isinstance(material, dict) else "")
+    if description:
+        found.append(("description", str(description)))
     return tuple(found)
 
 
@@ -104,11 +138,19 @@ class PartLibrary:
     def __init__(self) -> None:
         self._entries: dict[str, _Entry] = {}
         self._lock = threading.RLock()
+        self._loading: set[str] = set()
 
     @staticmethod
     def _stamp(path: Path) -> tuple[int, int]:
         info = path.stat()
         return (info.st_mtime_ns, info.st_size)
+
+    def _full_stamp(self, path: Path, entry: _Entry | None) -> Any:
+        """Own stamp plus, for a subassembly, the stamps of every file inside it (any change reloads it)."""
+        own = self._stamp(path)
+        if entry is None or not entry.deps:
+            return own
+        return (own, tuple(self._stamp(Path(dep)) if Path(dep).exists() else None for dep in entry.deps))
 
     def load(self, path: str | os.PathLike) -> tuple[cadquery.Shape | None, str]:
         """(shape, "") or (None, zh-TW reason)."""
@@ -117,14 +159,19 @@ class PartLibrary:
         target = Path(path)
         key = str(target)
         with self._lock:
+            entry = self._entries.get(key)
             try:
-                stamp = self._stamp(target)
+                stamp = self._full_stamp(target, entry)
             except OSError:
                 self._entries.pop(key, None)
                 return None, f"找不到零件檔 '{target}'"
-            entry = self._entries.get(key)
             if entry is not None and entry.stamp == stamp:
                 return entry.shape, entry.error
+            if target.suffix.lower() == ASSEMBLY_SUFFIX:
+                result = self._load_subassembly(target, key)
+                result.stamp = self._full_stamp(target, result)
+                self._entries[key] = result
+                return result.shape, result.error
             try:
                 document = load_document(target)
             except FileFormatError as exc:
@@ -136,9 +183,69 @@ class PartLibrary:
                 if part is None or part.shape is None:
                     result = _Entry(stamp, None, f"零件檔 '{target.name}' 沒有實體")
                 else:
-                    result = _Entry(stamp, part.shape, "", _routing_points(part), _datums(part))
+                    result = _Entry(stamp, part.shape, "", _routing_points(part), _datums(part), props=_properties(part))
             self._entries[key] = result
             return result.shape, result.error
+
+    def _load_subassembly(self, target: Path, key: str) -> _Entry:
+        """A ``.shasm`` file as one rigid component: its solved components moved to their poses, as one compound."""
+        from shincad.assembly import poses as P
+        from shincad.assembly.fileio import load_assembly
+        from shincad.assembly.model import get_assembly
+        from shincad.assembly.problem import world_shape
+        from shincad.core.fileio import FileFormatError
+
+        own = self._stamp(target)
+        if key in self._loading:
+            return _Entry(own, None, f"子組合件 '{target.name}' 直接或間接包含它自己（循環參照）")
+        self._loading.add(key)
+        try:
+            try:
+                document = load_assembly(target)
+                assembly = get_assembly(document)
+            except FileFormatError as exc:
+                return _Entry(own, None, str(exc))
+            except Exception as exc:  # noqa: BLE001  (a damaged subassembly must not stop the parent from opening)
+                return _Entry(own, None, f"無法讀取子組合件 '{target}'：{exc}")
+            placed: list[cadquery.Shape] = []
+            deps: list[str] = []
+            nodes: list[SubNode] = []
+            for component in assembly.components:
+                deps.append(component.part_path)
+                shape, error = (None, "") if component.suppressed else self.load(component.part_path)
+                sub = self._entries.get(str(Path(component.part_path)))
+                kind = "assembly" if component.part_path.lower().endswith(ASSEMBLY_SUFFIX) else "part"
+                nodes.append(
+                    SubNode(component.name, component.part_path, kind, sub.children if sub else (), component.suppressed)
+                )
+                if sub is not None:
+                    deps.extend(sub.deps)
+                if shape is not None:
+                    placed.append(world_shape(shape, P.from_list(component.transform)))
+                elif error and not component.suppressed:
+                    return _Entry(own, None, f"子組合件 '{target.name}' 的零組件「{component.name}」：{error}")
+            if not placed:
+                return _Entry(own, None, f"子組合件 '{target.name}' 沒有實體", deps=tuple(deps), children=tuple(nodes))
+            compound = cadquery.Compound.makeCompound(placed)
+            return _Entry(own, compound, "", deps=tuple(dict.fromkeys(deps)), children=tuple(nodes))
+        finally:
+            self._loading.discard(key)
+
+    def properties(self, path: str | os.PathLike) -> dict[str, str]:
+        """``material`` / ``description`` of the part file (only the ones it has)."""
+        self.load(path)
+        with self._lock:
+            entry = self._entries.get(str(Path(path)))
+            return dict(entry.props) if entry is not None else {}
+
+    def children(self, path: str | os.PathLike) -> tuple[SubNode, ...]:
+        """The component tree of a subassembly file (empty for a part or an unreadable file)."""
+        if Path(path).suffix.lower() != ASSEMBLY_SUFFIX:
+            return ()
+        self.load(path)
+        with self._lock:
+            entry = self._entries.get(str(Path(path)))
+            return entry.children if entry is not None else ()
 
     def routing_points(self, path: str | os.PathLike) -> tuple[PartPoint, ...]:
         """CPoints and RPoints of the part file (empty when it has none or cannot be loaded)."""
@@ -162,7 +269,7 @@ class PartLibrary:
             if entry is None:
                 return False
             try:
-                return self._stamp(Path(path)) != entry.stamp
+                return self._full_stamp(Path(path), entry) != entry.stamp
             except OSError:
                 return True
 

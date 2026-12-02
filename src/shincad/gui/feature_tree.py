@@ -7,6 +7,7 @@ from PySide6.QtGui import QBrush, QColor, QIcon, QKeyEvent, QPixmap
 from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
 from shincad.core.features import get_feature_type
+from shincad.core.sheetmetal_features import part_settings
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.icons import faded_icon, icon, overlay_icon
 
@@ -18,6 +19,8 @@ KIND_ORIGIN = "origin"
 KIND_PLANE = "plane"
 KIND_FEATURE = "feature"
 KIND_ROLLBACK = "rollback"
+KIND_FLAT = "flat_pattern"
+KIND_MATERIAL = "material"
 
 #: Fixed datum items; the plane names are the ones the sketch plane API uses.
 DATUM_ITEMS = (
@@ -63,7 +66,13 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
         "circular_pattern": "pattern_circular",
         "curve_pattern": "pattern_curve",
         "sketch_pattern": "pattern_sketch",
+        "rib": "rib",
+        "dome": "dome",
         "mirror": "mirror",
+        "sheet_metal": "sheet_metal",
+        "base_flange": "base_flange",
+        "edge_flange": "edge_flange",
+        "sketched_bend": "sketched_bend",
         "sketch": "sketch",
         "ref_plane": "ref_plane",
         "ref_axis": "ref_axis",
@@ -122,6 +131,12 @@ class FeatureTree(QTreeWidget):
     edit_sketch_requested = Signal(str)
     #: User double-clicked a feature: show its dimensions in the graphics area (as SolidWorks does).
     dimensions_requested = Signal(str)
+    #: The 平板型式 item was double-clicked or its menu asked to switch between folded and flat.
+    flat_pattern_requested = Signal()
+    #: The 平板型式 menu asked for the DXF export.
+    flat_export_requested = Signal()
+    #: User asked to edit the part's material (double-click or menu on the 材質 item).
+    material_requested = Signal()
 
     def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -165,11 +180,32 @@ class FeatureTree(QTreeWidget):
             item.setIcon(0, datum_icon(kind, value, hidden))
             if hidden:
                 item.setForeground(0, _GREY)
+        self._add_material(root, part)
         for index, feature in enumerate(part.features):
             if part.rollback is not None and index == part.rollback:
                 self._add_rollback_marker(root)
             self._add_feature(root, part, feature)
+        self._add_flat_pattern(root, part)
         root.setExpanded(True)
+
+    def _add_flat_pattern(self, root: QTreeWidgetItem, part) -> None:  # type: ignore[no-untyped-def]
+        """SolidWorks' 平板型式 item, at the end of a sheet-metal part's tree (not a feature record)."""
+        if part.shape is None or part_settings(part) is None:
+            return
+        flat = self.controller.flat_mode
+        item = QTreeWidgetItem(root, ["平板型式" + ("（已展平）" if flat else "")])
+        item.setData(0, KIND_ROLE, KIND_FLAT)
+        item.setIcon(0, icon("flatten"))
+        item.setToolTip(0, "按兩下展平／摺疊；按右鍵可匯出 DXF")
+
+    def _add_material(self, root: QTreeWidgetItem, part) -> None:  # type: ignore[no-untyped-def]
+        name = part.material.get("name") if part.material else None
+        item = QTreeWidgetItem(root, [f"材質 <{name or '未指定'}>"])
+        item.setData(0, KIND_ROLE, KIND_MATERIAL)
+        item.setIcon(0, icon("material"))
+        item.setToolTip(0, "按兩下或按右鍵編輯材質")
+        if name is None:
+            item.setForeground(0, _GREY)
 
     def _add_rollback_marker(self, root: QTreeWidgetItem) -> None:
         marker = QTreeWidgetItem(root, [ROLLBACK_TEXT])
@@ -321,6 +357,10 @@ class FeatureTree(QTreeWidget):
         """Double-click shows the feature's dimensions; editing is in the right-click menu."""
         if item.data(0, KIND_ROLE) == KIND_FEATURE:
             self.dimensions_requested.emit(item.data(0, VALUE_ROLE))
+        elif item.data(0, KIND_ROLE) == KIND_MATERIAL:
+            self.material_requested.emit()
+        elif item.data(0, KIND_ROLE) == KIND_FLAT:
+            self.flat_pattern_requested.emit()
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
         item = self.itemAt(pos)
@@ -340,6 +380,16 @@ class FeatureTree(QTreeWidget):
             menu.addAction("回溯到最後", self.act_rollback_end)
             return menu
         part = self.controller.part
+        if kind == KIND_FLAT:
+            flat = self.controller.flat_mode
+            menu.addAction(icon("flatten"), "摺疊" if flat else "展平", self.flat_pattern_requested.emit)
+            menu.addAction(icon("flat_dxf"), "匯出展平圖樣為 DXF…", self.flat_export_requested.emit)
+            return menu
+        if kind == KIND_MATERIAL:
+            menu.addAction(icon("material"), "編輯材質…", self.material_requested.emit)
+            if part is not None and part.material is not None:
+                menu.addAction("不指定材質", lambda: self._run("part_material_set", part_id=part.id, name=""))
+            return menu
         if kind in (KIND_PLANE, KIND_ORIGIN):
             token = item.data(0, VALUE_ROLE) or "origin"
             hidden = self.controller.document.is_hidden(token)

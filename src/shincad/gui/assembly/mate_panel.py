@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shincad.assembly.couplings import default_ratio
 from shincad.assembly.entities import MateReferenceError, describe_ref, entity_from_ref, make_ref
-from shincad.assembly.model import MATE_LABELS, MATE_TYPES, Mate, MateRef
+from shincad.assembly.model import LIMIT_TYPES, MATE_LABELS, MATE_TYPES, Mate, MateRef, ref_count_range
 from shincad.assembly.problem import try_mate
 from shincad.assembly.library import library
 from shincad.assembly.solver import Constraint, Entity, mate_is_valid, measure_angle, residual
@@ -35,8 +36,30 @@ from shincad.gui.selection import Pick, SelectionModel
 
 DEFAULT_DISTANCE = 10.0
 DEFAULT_ANGLE = 90.0
+#: Mates whose value is a ratio / distance per turn / pitch rather than a distance or an angle.
+COUPLING_TYPES = ("gear", "rack_pinion", "screw")
+#: Types that need no alignment choice.
+_NO_ALIGNMENT = ("lock", "width", "path", "gear", "rack_pinion", "screw")
+_MAX_PICKS = 12
+_VALUE_LABELS = {
+    "distance": "距離（mm）",
+    "angle": "角度（度）",
+    "gear": "比率（第二個轉幾圈／第一個轉一圈）",
+    "rack_pinion": "每轉一圈移動（mm）",
+    "screw": "螺距（mm／圈）",
+}
+_FLIP_LABELS = {
+    "angle": "反向尺寸",
+    "tangent": "內切（曲面對曲面）",
+    "gear": "同向轉動（內齒輪）",
+    "rack_pinion": "反向",
+    "screw": "左旋",
+}
 _PICKABLE = ("face", "edge", "vertex", "component", "datum_plane", "origin", "ref_plane", "ref_axis")
-_PROMPT = "在圖形區或特徵樹選取兩個要結合的面、邊、頂點、基準面、原點或參考幾何（Ctrl＋點選可取消）。"
+_PROMPT = (
+    "在圖形區或特徵樹選取兩個要結合的面、邊、頂點、基準面、原點或參考幾何（Ctrl＋點選可取消）。"
+    "寬度：4 個平面（寬度的 2 面＋凸耳的 2 面）；對稱：2 個實體＋對稱平面；路徑：1 個點＋路徑的邊。"
+)
 
 
 def suggest_type(kind_a: str, kind_b: str, radius_a: bool, radius_b: bool) -> str:
@@ -97,7 +120,7 @@ class MatePanel(QWidget):
         layout.addWidget(self.prompt)
         layout.addWidget(QLabel("要結合的實體"))
         self.picks = QListWidget()
-        self.picks.setFixedHeight(64)
+        self.picks.setFixedHeight(92)
         layout.addWidget(self.picks)
 
         layout.addWidget(self._rule("結合類型"))
@@ -133,6 +156,19 @@ class MatePanel(QWidget):
         value_layout.addWidget(self.value_label)
         value_layout.addWidget(self.value_spin, 1)
         layout.addWidget(self.value_row)
+        self.limit_check = QCheckBox("範圍限制（最小～最大）")
+        layout.addWidget(self.limit_check)
+        self.limit_row = QWidget()
+        limit_layout = QHBoxLayout(self.limit_row)
+        limit_layout.setContentsMargins(0, 0, 0, 0)
+        self.limit_min_spin = QDoubleSpinBox()
+        self.limit_max_spin = QDoubleSpinBox()
+        for label, spin in (("最小", self.limit_min_spin), ("最大", self.limit_max_spin)):
+            spin.setRange(-100000.0, 100000.0)
+            spin.setDecimals(3)
+            limit_layout.addWidget(QLabel(label))
+            limit_layout.addWidget(spin, 1)
+        layout.addWidget(self.limit_row)
         self.flip_check = QCheckBox("反轉尺寸方向")
         layout.addWidget(self.flip_check)
         self.align_row = QWidget()
@@ -151,6 +187,9 @@ class MatePanel(QWidget):
         self.ok_button.clicked.connect(self.accept)
         self.cancel_button.clicked.connect(self.cancel)
         self.value_spin.valueChanged.connect(self._options_changed)
+        self.limit_check.toggled.connect(self._limit_toggled)
+        self.limit_min_spin.valueChanged.connect(self._options_changed)
+        self.limit_max_spin.valueChanged.connect(self._options_changed)
         self.flip_check.toggled.connect(self._options_changed)
         self.aligned_radio.clicked.connect(lambda: self._alignment_clicked(True))
         self.anti_radio.clicked.connect(lambda: self._alignment_clicked(False))
@@ -206,6 +245,9 @@ class MatePanel(QWidget):
             button.setEnabled(False)
         self._update_options()  # sets the value range for this mate type first
         self.value_spin.setValue(mate.value)
+        self.limit_check.setChecked(mate.limited)
+        self.limit_min_spin.setValue(mate.limit_min if mate.limit_min is not None else mate.value)
+        self.limit_max_spin.setValue(mate.limit_max if mate.limit_max is not None else mate.value)
         self.flip_check.setChecked(mate.flip)
         (self.aligned_radio if mate.aligned else self.anti_radio).setChecked(True)
         self._busy = False
@@ -218,8 +260,8 @@ class MatePanel(QWidget):
             assert self._edit_id is not None
             result = self.controller.execute("mate_edit", self._edit_params(), report=False)
         elif self.mode == "new":
-            if self._type is None or len(self._refs) != 2:
-                self._say("請先選取兩個實體並選擇結合類型", error=True)
+            if self._type is None or not self._count_ok(self._type):
+                self._say("請先選取要結合的實體並選擇結合類型", error=True)
                 return False
             result = self.controller.execute("mate_add", self._add_params(), report=False)
         else:
@@ -255,13 +297,13 @@ class MatePanel(QWidget):
 
     def _read_selection(self) -> None:
         picks = [p for p in self.selection.items() if p.kind in _PICKABLE]
-        if len(picks) > 2:
+        if len(picks) > _MAX_PICKS:
             self._busy = True
             try:
-                self.selection.set(picks[:2])
+                self.selection.set(picks[:_MAX_PICKS])
             finally:
                 self._busy = False
-            picks = picks[:2]
+            picks = picks[:_MAX_PICKS]
         self._refs, self._entities = [], []
         names = {c.id: c.name for c in self.controller.assembly.components}
         self.picks.clear()
@@ -298,34 +340,72 @@ class MatePanel(QWidget):
             return make_ref(None, component, {"kind": pick.kind, "feature": name}, datums)
         return make_ref(self._shape_of(pick.key), pick.key, {"kind": pick.kind, "index": pick.index})
 
+    def _count_ok(self, mate_type: str) -> bool:
+        low, high = ref_count_range(mate_type)
+        return low <= len(self._refs) <= high
+
+    def _type_allowed(self, mate_type: str) -> bool:
+        """Can ``mate_type`` join the picks made so far (count and kinds of geometry)?"""
+        if not self._count_ok(mate_type) or len(self._entities) != len(self._refs):
+            return False
+        entities, refs = self._entities, self._refs
+        if mate_type == "lock":
+            return len(refs) == 2
+        if mate_type == "width":
+            return all(e is not None and e.kind == "plane" for e in entities)
+        if mate_type == "symmetric":
+            first, second, plane = entities
+            return (
+                first is not None and second is not None and plane is not None and plane.kind == "plane"
+                and first.kind == second.kind and first.kind in ("plane", "line", "point")
+            )
+        if mate_type == "path":
+            owners = {r.component for r in refs[1:]}
+            first = entities[0]
+            return (
+                first is not None and first.kind == "point" and all(r.kind == "edge" for r in refs[1:])
+                and len(owners) == 1 and None not in owners
+            )
+        first, second = entities[0], entities[1]
+        if first is None or second is None:
+            return False
+        return mate_is_valid(mate_type, first.kind, second.kind)
+
     def _choose_default_type(self) -> None:
         for button in self.type_buttons.values():
             button.setAutoExclusive(False)
-        if len(self._refs) != 2:
+        count = len(self._refs)
+        if count < 2 or len(self._entities) != count:
             self._type = None
             for t, button in self.type_buttons.items():
                 button.setEnabled(False)
                 button.setChecked(False)
             return
-        kinds = [e.kind if e is not None else None for e in self._entities]
         for t, button in self.type_buttons.items():
-            button.setEnabled(mate_is_valid(t, kinds[0], kinds[1]) or (t == "lock"))
-        if all(r.kind == "component" for r in self._refs):
-            wanted = "lock"
-        elif None in kinds:
-            wanted = "lock"
+            button.setEnabled(self._type_allowed(t))
+        if count == 2:
+            kinds = [e.kind if e is not None else None for e in self._entities]
+            if all(r.kind == "component" for r in self._refs) or None in kinds:
+                wanted = "lock"
+            else:
+                e1, e2 = self._entities
+                assert e1 is not None and e2 is not None
+                wanted = suggest_type(e1.kind, e2.kind, e1.radius is not None, e2.radius is not None)
+                if not self._type_allowed(wanted):
+                    wanted = next((t for t in MATE_TYPES if self._type_allowed(t)), wanted)
         else:
-            e1, e2 = self._entities
-            assert e1 is not None and e2 is not None
-            wanted = suggest_type(e1.kind, e2.kind, e1.radius is not None, e2.radius is not None)
+            wanted = next((t for t in ("width", "symmetric", "path") if self._type_allowed(t)), "")
         if self._type is None or not self.type_buttons[self._type].isEnabled():
-            self._type = wanted
+            self._type = wanted or None
         for t, button in self.type_buttons.items():
             button.setChecked(t == self._type)
         self._seed_value()
 
     def _seed_value(self) -> None:
-        """Start a distance / angle mate from the current measurement, like SolidWorks."""
+        """Start a distance / angle mate from the current measurement, like SolidWorks; a gear / rack from the radii."""
+        if self._type in COUPLING_TYPES and len(self._entities) == 2:
+            self._seed_coupling_value()
+            return
         if self._type not in ("distance", "angle") or len(self._entities) != 2:
             return
         ea, eb = self._entities
@@ -348,7 +428,25 @@ class MatePanel(QWidget):
         finally:
             self._busy = False
 
+    def _seed_coupling_value(self) -> None:
+        ea, eb = self._entities
+        value = 0.0
+        if ea is not None and eb is not None:
+            if self._type == "gear":
+                value = default_ratio(ea, eb) or 1.0
+            elif self._type == "rack_pinion" and ea.radius:
+                value = round(2.0 * math.pi * ea.radius, 3)
+        self._busy = True
+        try:
+            self.value_spin.setValue(value)
+        finally:
+            self._busy = False
+
     # -- options and preview ---------------------------------------------------------------------------
+
+    def _limit_toggled(self, _on: bool) -> None:
+        self._update_options()
+        self._options_changed()
 
     def _type_clicked(self, mate_type: str) -> None:
         if self.mode == "edit":
@@ -374,27 +472,30 @@ class MatePanel(QWidget):
 
     def _update_options(self) -> None:
         mate_type = self._type
-        has_value = mate_type in ("distance", "angle")
+        coupling = mate_type in COUPLING_TYPES
+        has_value = mate_type in ("distance", "angle") or coupling
         self.value_row.setVisible(has_value)
-        self.flip_check.setVisible(mate_type in ("distance", "angle", "tangent"))
-        self.flip_check.setText(
-            {"angle": "反向尺寸", "tangent": "內切（曲面對曲面）"}.get(mate_type or "", "反轉尺寸方向")
-        )
+        limited = mate_type in LIMIT_TYPES
+        self.limit_check.setVisible(limited)
+        self.limit_row.setVisible(limited and self.limit_check.isChecked())
+        self.flip_check.setVisible(mate_type in ("distance", "angle", "tangent", *COUPLING_TYPES))
+        self.flip_check.setText(_FLIP_LABELS.get(mate_type or "", "反轉尺寸方向"))
         limit = 180.0 if mate_type == "angle" else 100000.0
         self.value_spin.setRange(-limit, limit)
-        self.align_row.setVisible(mate_type not in (None, "lock"))
-        if mate_type == "angle":
-            self.value_label.setText("角度（度）")
-        elif mate_type == "distance":
-            self.value_label.setText("距離（mm）")
-        self.ok_button.setEnabled(self.mode == "edit" or (self._type is not None and len(self._refs) == 2))
+        self.limit_min_spin.setRange(-limit, limit)
+        self.limit_max_spin.setRange(-limit, limit)
+        self.align_row.setVisible(mate_type not in (None, *_NO_ALIGNMENT))
+        if mate_type in _VALUE_LABELS:
+            self.value_label.setText(_VALUE_LABELS[mate_type])
+        self.ok_button.setEnabled(self.mode == "edit" or (self._type is not None and self._count_ok(self._type)))
 
     def _candidate(self) -> Mate | None:
-        if self._type is None or len(self._refs) != 2:
+        if self._type is None or not self._count_ok(self._type):
             return None
         refs = self._refs
         if self._type == "lock":
             refs = [MateRef("component", r.component) for r in refs]
+        limited = self._type in LIMIT_TYPES and self.limit_check.isChecked()
         return Mate(
             id="__preview__",
             type=self._type,
@@ -403,6 +504,8 @@ class MatePanel(QWidget):
             aligned=True if self._user_alignment is None else self._user_alignment,
             value=self.value_spin.value(),
             flip=self.flip_check.isChecked(),
+            limit_min=self.limit_min_spin.value() if limited else None,
+            limit_max=self.limit_max_spin.value() if limited else None,
         )
 
     def _alignment_text(self) -> str:
@@ -418,6 +521,12 @@ class MatePanel(QWidget):
             mate = assembly.mate(self._edit_id)
             mate.value, mate.flip = self.value_spin.value(), self.flip_check.isChecked()
             mate.aligned = self.aligned_radio.isChecked()
+            if mate.type in LIMIT_TYPES:
+                limited = self.limit_check.isChecked()
+                mate.limit_min = self.limit_min_spin.value() if limited else None
+                mate.limit_max = self.limit_max_spin.value() if limited else None
+            if mate.type in COUPLING_TYPES:
+                mate.data = None
             assembly.mates = [m for m in assembly.mates if m.id != mate.id]
             trial = try_mate(assembly, mate, "aligned" if mate.aligned else "anti_aligned")
         else:
@@ -457,22 +566,30 @@ class MatePanel(QWidget):
                 refs.append({k: v for k, v in spec.items() if v not in (None, "")})
             else:
                 refs.append({"kind": ref.kind, "component": ref.component, "selector": ref.selector})
-        return {
+        params = {
             "type": self._type,
             "refs": refs,
             "alignment": self._alignment_text(),
             "value": self.value_spin.value(),
             "flip": self.flip_check.isChecked(),
         }
+        if self._type in LIMIT_TYPES and self.limit_check.isChecked():
+            params["min"], params["max"] = self.limit_min_spin.value(), self.limit_max_spin.value()
+        return params
 
     def _edit_params(self) -> dict:
         params: dict = {"mate_id": self._edit_id}
         mate = self.controller.assembly.mate(self._edit_id or "")
-        if mate.type in ("distance", "angle"):
+        if mate.type in ("distance", "angle", *COUPLING_TYPES):
             params["value"] = self.value_spin.value()
-        if mate.type in ("distance", "angle", "tangent"):
+        if mate.type in ("distance", "angle", "tangent", *COUPLING_TYPES):
             params["flip"] = self.flip_check.isChecked()
-        if mate.type not in ("lock",):
+        if mate.type in LIMIT_TYPES:
+            if self.limit_check.isChecked():
+                params["min"], params["max"] = self.limit_min_spin.value(), self.limit_max_spin.value()
+            else:
+                params["clear_limits"] = True
+        if mate.type not in _NO_ALIGNMENT:
             params["alignment"] = "aligned" if self.aligned_radio.isChecked() else "anti_aligned"
         return params
 

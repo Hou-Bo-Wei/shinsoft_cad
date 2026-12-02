@@ -38,6 +38,8 @@ from shincad.gui.file_ui import FileUi
 from shincad.gui.flyout_tree import FlyoutTree
 from shincad.gui.graphics_context import GraphicsContext
 from shincad.gui.icons import icon
+from shincad.gui.sheetmetal import SheetMetalTools
+from shincad.gui.material_ui import MaterialTools
 from shincad.gui.left_pane import LeftPane
 from shincad.gui.model_picker import ModelPicker
 from shincad.gui.param_table import ParamTable
@@ -57,6 +59,8 @@ DEFAULT_FILLET_RADIUS = 2
 DEFAULT_CHAMFER_DISTANCE = 2
 DEFAULT_SHELL_THICKNESS = 2
 DEFAULT_DRAFT_ANGLE = 3
+DEFAULT_RIB_THICKNESS = 3
+DEFAULT_DOME_HEIGHT = 5
 DEFAULT_PATTERN_SPACING = 20
 DEFAULT_PATTERN_COUNT = 3
 DEFAULT_CIRCULAR_COUNT = 6
@@ -91,6 +95,8 @@ class MainWindow(QMainWindow):
         self._build_central()
         self.view_actions = ViewActions(self)
         self.evaluate = EvaluateTools(self)
+        self.sheetmetal = SheetMetalTools(self)
+        self.material_tools = MaterialTools(self)
         self._build_menus()
         step("建立選單與選取工具…")
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
@@ -317,6 +323,12 @@ class MainWindow(QMainWindow):
         self.draft_action = self._add_enabled(
             insert_menu, "拔模", self.insert_draft, "draft", "把選取的面相對中立面傾斜一個角度"
         )
+        self.rib_action = self._add_enabled(
+            insert_menu, "肋", self.insert_rib, "rib", "用開放的草圖線長出一道肋，直到碰到實體"
+        )
+        self.dome_action = self._add_enabled(
+            insert_menu, "圓頂", self.insert_dome, "dome", "在實體的平面上做凸出或凹陷的圓頂"
+        )
         self.sweep_boss_action = self._add_enabled(
             insert_menu, "掃出填料/基材", lambda: self.insert_sweep("add"), "sweep_boss", "把輪廓草圖沿路徑草圖掃出實體"
         )
@@ -353,6 +365,7 @@ class MainWindow(QMainWindow):
         self.ref_axis_action = self._add_enabled(
             reference_menu, "基準軸", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
         )
+        self.sheetmetal.add_to_menu(insert_menu)
 
         routing_menu = insert_menu.addMenu("電氣佈線")
         self.cpoint_action = self._add_enabled(
@@ -410,6 +423,7 @@ class MainWindow(QMainWindow):
                     self.sketch_pattern_action, self.mirror_action,
                 ),
                 CommandStack(self.draft_action, self.shell_action),
+                CommandGroup(self.rib_action, self.dome_action),
                 None,
                 CommandMenu(
                     "參考幾何", "ref_plane", self.ref_plane_action, self.ref_axis_action,
@@ -418,6 +432,7 @@ class MainWindow(QMainWindow):
             ],
         )
         manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items])
+        manager.add_tab("鈑金", self.sheetmetal.command_items())
         manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action])
         manager.set_current_tab("特徵")
 
@@ -488,6 +503,7 @@ class MainWindow(QMainWindow):
         self.controller.error.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.feature_tree.selection_changed.connect(self._refresh_state)
         self.feature_tree.edit_requested.connect(self.edit_feature)
+        self.feature_tree.material_requested.connect(self.material_tools.edit_material)
         self.property_panel.feature_created.connect(self.feature_tree.select_feature)
         self.property_panel.set_sketch_editing_enabled(True)
         self.property_panel.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
@@ -614,6 +630,7 @@ class MainWindow(QMainWindow):
     def _refresh_state(self) -> None:
         controller = self.controller
         self.setWindowTitle(controller.window_title())
+        self.sheetmetal.refresh_state()
         evaluate = self.evaluate
         if self.sketch_editor.active or controller.locked:
             # The document is frozen while a sketch is open or the AI assistant is editing it.
@@ -667,7 +684,7 @@ class MainWindow(QMainWindow):
         return (
             self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action,
             self.linear_pattern_action, self.circular_pattern_action, self.mirror_action,
-            self.curve_pattern_action, self.sketch_pattern_action,
+            self.curve_pattern_action, self.sketch_pattern_action, self.dome_action, self.rib_action,
         )
 
     def _show_rebuild_errors(self) -> None:
@@ -728,6 +745,17 @@ class MainWindow(QMainWindow):
 
     def insert_draft(self) -> bool:
         return self._open_new_feature("draft", {"angle": DEFAULT_DRAFT_ANGLE})
+
+    def insert_rib(self) -> bool:
+        """肋: the selected sketch (an open curve) is the rib line."""
+        selected = self.feature_tree.selected_feature()
+        initial: dict = {"thickness": DEFAULT_RIB_THICKNESS}
+        if selected is not None and selected.type == "sketch":
+            initial["sketch"] = selected.id
+        return self._open_new_feature("rib", initial)
+
+    def insert_dome(self) -> bool:
+        return self._open_new_feature("dome", {"height": DEFAULT_DOME_HEIGHT})
 
     def insert_sweep(self, mode: str) -> bool:
         """掃出: the selected sketch is the profile; the path is picked next."""

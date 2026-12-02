@@ -38,7 +38,7 @@ def _menu_actions(tree, feature_id):
 
 def test_empty_document_tree_shows_part_and_datums(qapp):
     tree = FeatureTree(DocumentController())
-    assert tree.labels() == ["零件1", "原點", "上視基準面", "前視基準面", "右視基準面"]
+    assert tree.labels() == ["零件1", "原點", "上視基準面", "前視基準面", "右視基準面", "材質 <未指定>"]
     tree.setCurrentItem(tree.topLevelItem(0).child(1))
     assert tree.selected_plane() == "top"
     tree.setCurrentItem(tree.topLevelItem(0).child(2))
@@ -52,7 +52,7 @@ def test_empty_document_tree_shows_part_and_datums(qapp):
 def test_features_listed_with_type_labels(setup):
     _, tree, sketch_id, extrude_id = setup
     labels = tree.labels()
-    assert labels[5:] == ["底板草圖（草圖）", "伸長填料1（伸長填料）"]  # the engine names features with SolidWorks terms
+    assert labels[6:] == ["底板草圖（草圖）", "伸長填料1（伸長填料）"]  # the engine names features with SolidWorks terms
     assert tree.item_for_feature(sketch_id) is not None
 
 

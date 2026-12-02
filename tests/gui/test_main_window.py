@@ -75,7 +75,7 @@ def test_main_window_shell(qapp):
         tree = window.feature_tree
         assert tree.topLevelItemCount() == 1
         assert tree.topLevelItem(0).text(0) == "零件1"
-        assert tree.labels() == ["零件1", "原點", "上視基準面", "前視基準面", "右視基準面"]
+        assert tree.labels() == ["零件1", "原點", "上視基準面", "前視基準面", "右視基準面", "材質 <未指定>"]
 
         menubar = window.menuBar()
         assert [action.text() for action in menubar.actions()] == ["檔案", "編輯", "檢視", "插入", "工具", "說明"]

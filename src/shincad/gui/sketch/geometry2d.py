@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from shincad.sketch import spline as spl
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline, Text
 
 Vec2 = tuple[float, float]
 
@@ -126,8 +126,57 @@ def entity_polyline(sketch: Sketch, entity_id: str) -> list[Vec2]:
         return spline_polyline(sketch, entity)
     if isinstance(entity, Ellipse):
         return ellipse_polyline(sketch, entity)
+    if isinstance(entity, Text):
+        return text_box(sketch, entity)
     assert isinstance(entity, Arc)
     return arc_polyline(xy(sketch, entity.center), xy(sketch, entity.start), xy(sketch, entity.end))
+
+
+def text_loops(sketch: Sketch, text: Text) -> list[list[Vec2]]:
+    """Outline polylines of the glyphs of ``text`` ([] when the outlines cannot be computed)."""
+    from shincad.sketch import text as text_engine
+
+    try:
+        return text_engine.text_loops(sketch, text)
+    except SketchError:
+        return []
+
+
+def text_box(sketch: Sketch, text: Text) -> list[Vec2]:
+    """Closed rectangle around the glyphs (a small box at the anchor when there is nothing to draw)."""
+    loops = text_loops(sketch, text)
+    if not loops:
+        a = xy(sketch, text.anchor)
+        return [(a[0] - 1, a[1] - 1), (a[0] + 1, a[1] - 1), (a[0] + 1, a[1] + 1), (a[0] - 1, a[1] + 1), (a[0] - 1, a[1] - 1)]
+    xs = [p[0] for loop in loops for p in loop]
+    ys = [p[1] for loop in loops for p in loop]
+    return [(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys)), (min(xs), min(ys))]
+
+
+def entity_polylines(sketch: Sketch, entity_id: str) -> list[list[Vec2]]:
+    """Every polyline an entity is drawn with (text has one per glyph contour, everything else one)."""
+    entity = sketch.get(entity_id)
+    if isinstance(entity, Text):
+        return text_loops(sketch, entity) or [text_box(sketch, entity)]
+    return [entity_polyline(sketch, entity_id)]
+
+
+def _inside_polygon(pos: Vec2, polygon: list[Vec2]) -> bool:
+    inside = False
+    for a, b in zip(polygon, polygon[1:]):
+        if (a[1] > pos[1]) != (b[1] > pos[1]) and pos[0] < a[0] + (pos[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]):
+            inside = not inside
+    return inside
+
+
+def _text_distance(sketch: Sketch, text: Text, pos: Vec2) -> float:
+    """0 on or inside a glyph (even-odd over all contours), else the distance to the nearest outline."""
+    loops = text_loops(sketch, text)
+    if not loops:
+        return dist(pos, xy(sketch, text.anchor))
+    if sum(_inside_polygon(pos, loop) for loop in loops) % 2 == 1:
+        return 0.0
+    return min(point_segment_distance(pos, a, b) for loop in loops for a, b in zip(loop, loop[1:]))
 
 
 def entity_anchor(sketch: Sketch, entity_id: str) -> Vec2:
@@ -145,6 +194,8 @@ def entity_anchor(sketch: Sketch, entity_id: str) -> Vec2:
     if isinstance(entity, (Spline, Ellipse)):
         poly = entity_polyline(sketch, entity_id)
         return poly[len(poly) // 2]
+    if isinstance(entity, Text):
+        return xy(sketch, entity.anchor)
     assert isinstance(entity, Arc)
     c = xy(sketch, entity.center)
     s, e = xy(sketch, entity.start), xy(sketch, entity.end)
@@ -170,6 +221,8 @@ def entity_distance(sketch: Sketch, entity_id: str, pos: Vec2) -> float:
         return abs(dist(pos, xy(sketch, entity.center)) - entity.radius)
     if isinstance(entity, (Spline, Ellipse)):
         return spl.closest_on_polyline(entity_polyline(sketch, entity_id), pos)[0]
+    if isinstance(entity, Text):
+        return _text_distance(sketch, entity, pos)
     assert isinstance(entity, Arc)
     return point_arc_distance(pos, xy(sketch, entity.center), xy(sketch, entity.start), xy(sketch, entity.end))
 
@@ -263,7 +316,7 @@ def snap_point(
             return best[1]
     if edges:
         for entity_id, entity in sketch.entities.items():
-            if isinstance(entity, (Point, Spline, Ellipse)) or entity_id in skip_entities:
+            if isinstance(entity, (Point, Spline, Ellipse, Text)) or entity_id in skip_entities:
                 continue
             distance = entity_distance(sketch, entity_id, pos)
             if distance <= tol and (best is None or distance < best[0]):

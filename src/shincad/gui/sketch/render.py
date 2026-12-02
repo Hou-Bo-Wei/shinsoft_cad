@@ -18,10 +18,10 @@ from vtkmodules.util import numpy_support
 
 from shincad.gui import icons
 from shincad.gui.sketch import dimensioning
-from shincad.gui.sketch.geometry2d import Vec2, arc_polyline, circle_polyline, entity_polyline, xy
+from shincad.gui.sketch.geometry2d import Vec2, arc_polyline, circle_polyline, entity_polyline, entity_polylines, xy
 from shincad.gui.sketch.tools import Hint, Tool
 from shincad.gui.sketch.workspace import LINK_PREFIX, SketchWorkspace
-from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline, Text
 from shincad.sketch.plane import SketchPlane
 
 Color = tuple[float, float, float]
@@ -418,19 +418,21 @@ class SketchRenderer:
                 else:
                     (external_points if entity_id in members else plain_points).append((entity.x, entity.y))
                 continue
-            polyline = entity_polyline(sketch, entity_id)
+            polylines = entity_polylines(sketch, entity_id)  # text has one per glyph contour
             if entity_id in selected:
-                sel_lines.append(polyline)
+                sel_lines.extend(polylines)
             elif entity_id == hover:
-                hover_lines.append(polyline)
+                hover_lines.extend(polylines)
             elif entity_id in bad_entities:
-                bad_lines.append(polyline)
+                bad_lines.extend(polylines)
             elif entity_id in members:
-                external_lines.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
+                for polyline in polylines:
+                    external_lines.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
             elif entity.construction:
-                construction.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
+                for polyline in polylines:
+                    construction.extend(dash_polyline(polyline, DASH_PX * mm_per_px, GAP_PX * mm_per_px))
             else:
-                normal.append(polyline)
+                normal.extend(polylines)
         for spline in sketch.splines:  # tangent handles: a dashed line from the through-point
             for index, handle in enumerate(spline.tangents):
                 if handle and handle in sketch.entities and spline.points[index] in sketch.entities:
@@ -596,8 +598,9 @@ def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:
     references = sketch.reference_members()  # model references are not part of the sketch's own wire
     axes = {a for e in sketch.ellipses for a in (e.major_axis, e.minor_axis) if a}
     for entity_id, entity in sketch.entities.items():
-        if isinstance(entity, (Line, Circle, Arc, Spline, Ellipse)) and entity_id not in references and entity_id not in axes:
-            polylines.append([sketch.plane.to_3d(x, y) for x, y in entity_polyline(sketch, entity_id)])
+        if isinstance(entity, (Line, Circle, Arc, Spline, Ellipse, Text)) and entity_id not in references and entity_id not in axes:
+            for polyline in entity_polylines(sketch, entity_id):
+                polylines.append([sketch.plane.to_3d(x, y) for x, y in polyline])
     return polylines
 
 

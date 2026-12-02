@@ -6,13 +6,15 @@ import math
 from dataclasses import replace
 from typing import Any
 
-from shincad.drawing import geom2d
+from shincad.drawing import clip2d, geom2d
 from shincad.drawing import prims as P
-from shincad.drawing.annotate import balloon_prims, dim_entity, dim_prims, mark_prims
+from shincad.drawing.annotate import balloon_prims, dim_base_text, dim_entity, dim_prims, mark_prims
 from shincad.drawing.bom import BOM_COLUMNS, bom_table
+from shincad.drawing.breaks import break_line_prims, break_map
 from shincad.drawing.model import (
     TITLE_FIELDS,
     TITLE_LABELS,
+    aux_directions,
     format_scale,
     get_drawing,
     item_by_id,
@@ -24,9 +26,14 @@ from shincad.drawing.model import (
 from shincad.drawing.prims import Prim, SheetRender, Vec2
 from shincad.drawing.resolve import resolve_dimension, resolve_mark
 from shincad.drawing.source import ModelSource, source_for
+from shincad.drawing.symbols import anno_prims
+from shincad.drawing.tables import hole_overlay_prims, hole_table_data
 from shincad.drawing.views import ViewGeometry, compute_view
 
-__all__ = ["MARGIN_LEFT", "hatch_style", "MARGIN_OTHER", "TITLE_HEIGHT", "TITLE_WIDTH", "border_rect", "render_sheet", "table_box", "title_block_box", "view_transform"]
+__all__ = [
+    "MARGIN_LEFT", "MARGIN_OTHER", "TITLE_HEIGHT", "TITLE_WIDTH", "border_rect", "hatch_style", "render_sheet", "table_box",
+    "title_block_box", "view_inverse", "view_transform",
+]
 
 MARGIN_LEFT = 20.0
 MARGIN_OTHER = 10.0
@@ -51,11 +58,33 @@ def view_transform(drawing: dict[str, Any], view: dict[str, Any], geometry: View
     scale = view_scale(drawing, view)
     px, py = view.get("position", [0.0, 0.0])
     ox, oy = geometry.offset if geometry is not None else (0.0, 0.0)
+    bmap = break_map(view, scale)
+    if bmap.active:  # a broken view draws the points beyond a removed strip closer to the others
+
+        def to_paper_broken(p: Vec2) -> Vec2:
+            m = bmap.map_point(p)
+            return (px + (m[0] - ox) * scale, py + (m[1] - oy) * scale)
+
+        return to_paper_broken, scale
 
     def to_paper(p: Vec2) -> Vec2:
         return (px + (p[0] - ox) * scale, py + (p[1] - oy) * scale)
 
     return to_paper, scale
+
+
+def view_inverse(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeometry | None = None):  # type: ignore[no-untyped-def]
+    """``to_local(p)``: the sheet point to the view's model coordinates (the inverse of ``view_transform``)."""
+    scale = view_scale(drawing, view)
+    px, py = view.get("position", [0.0, 0.0])
+    ox, oy = geometry.offset if geometry is not None else (0.0, 0.0)
+    bmap = break_map(view, scale)
+
+    def to_local(p: Vec2) -> Vec2:
+        drawn = (ox + (p[0] - px) / scale, oy + (p[1] - py) / scale)
+        return bmap.unmap_point(drawn) if bmap.active else drawn
+
+    return to_local
 
 
 def _curve_prims(curves, to_paper, scale: float, layer: str, style: str, width: float, owner: str):  # type: ignore[no-untyped-def]
@@ -81,57 +110,121 @@ def hatch_style(view: dict[str, Any]) -> tuple[float, float]:
     return (float(angle) if isinstance(angle, (int, float)) else 45.0, float(spacing) if isinstance(spacing, (int, float)) and spacing > 0 else HATCH_SPACING)
 
 
-def _hatch_prims(geometry: ViewGeometry, to_paper, scale: float, owner: str, view: dict[str, Any]) -> list[Prim]:  # type: ignore[no-untyped-def]
+def _curve_anchor(curve) -> Vec2:  # type: ignore[no-untyped-def]
+    """A point that tells on which side of a broken strip the (already clipped) curve lies."""
+    kind = curve[0]
+    if kind == "line":
+        return ((curve[1][0] + curve[2][0]) / 2, (curve[1][1] + curve[2][1]) / 2)
+    if kind == "poly":
+        return curve[1][len(curve[1]) // 2]
+    if kind == "circle":
+        return curve[1]
+    sweep = (curve[4] - curve[3]) % 360.0 or 360.0
+    mid = math.radians(curve[3] + sweep / 2)
+    return (curve[1][0] + curve[2] * math.cos(mid), curve[1][1] + curve[2] * math.sin(mid))
+
+
+def _drawn_curves(curves, bmap):  # type: ignore[no-untyped-def]
+    """The curves moved to where a broken view draws them (each piece lies wholly on one side of every strip)."""
+    if not bmap.active:
+        return curves
+    out = []
+    for curve in curves:
+        dx, dy = bmap.shift_of(_curve_anchor(curve))
+        out.append(geom2d.transform_curve(curve, 1.0, dx, dy))
+    return out
+
+
+def _hatch_prims(geometry: ViewGeometry, to_paper, scale: float, owner: str, view: dict[str, Any], bmap=None) -> list[Prim]:  # type: ignore[no-untyped-def]
+    """Hatch lines of the cut faces. ``to_paper`` is the *linear* mapping; a broken view's strips are removed afterwards."""
     if not geometry.hatch_chains:
         return []
     chains = [[to_paper(p) for p in chain] for chain in geometry.hatch_chains]
     out: list[Prim] = []
     angle, spacing = hatch_style(view)
+    crop = [to_paper(p) for p in geometry.crop_polygon] if geometry.crop_polygon else None
+    bands = []
+    if bmap is not None and bmap.active:
+        for axis in (0, 1):
+            for band in bmap.bands[axis]:
+                lo = to_paper((band.lo, band.lo))[axis]
+                hi = to_paper((band.hi, band.hi))[axis]
+                bands.append((axis, lo, hi))
+        ox_paper = to_paper((0.0, 0.0))
+
+    def shift_of(q: Vec2) -> Vec2:
+        model = ((q[0] - ox_paper[0]) / scale, (q[1] - ox_paper[1]) / scale)
+        dx, dy = bmap.shift_of(model)
+        return (dx * scale, dy * scale)
+
     for a, b in geom2d.hatch_lines(chains, spacing, angle):
+        pieces = [(a, b)]
         if geometry.clip is not None:
             centre = to_paper(geometry.clip[0])
             piece = geom2d._clip_segment_to_circle(a, b, centre, geometry.clip[1] * scale)
-            if piece is None:
-                continue
-            a, b = piece
-        out.append(P.line("HATCH", a, b, width=0.18, owner=owner))
+            pieces = [piece] if piece is not None else []
+        if crop is not None:
+            pieces = [q for p in pieces for q in clip2d.clip_segment_to_polygon(p[0], p[1], crop)]
+        for axis, lo, hi in bands:
+            pieces = [q for p in pieces for q in clip2d.clip_segment_outside_band(p[0], p[1], axis, lo, hi)]
+        for p, q in pieces:
+            if bands:
+                dx, dy = shift_of(((p[0] + q[0]) / 2, (p[1] + q[1]) / 2))
+                p, q = (p[0] + dx, p[1] + dy), (q[0] + dx, q[1] + dy)
+            out.append(P.line("HATCH", p, q, width=0.18, owner=owner))
     return out
 
 
 def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeometry) -> tuple[list[Prim], tuple[float, float, float, float] | None]:
-    to_paper, scale = view_transform(drawing, view, geometry)
+    _to_paper_mapped, scale = view_transform(drawing, view, geometry)
+    bmap = break_map(view, scale)
+    px, py = view.get("position", [0.0, 0.0])
+    ox, oy = geometry.offset
+
+    def to_paper(p: Vec2) -> Vec2:  # linear: curves are moved to their drawn place first (see _drawn_curves)
+        return (px + (p[0] - ox) * scale, py + (p[1] - oy) * scale)
+
     owner = f"view:{view['id']}"
     display = view.get("display", "hidden_removed")
     tangent = bool(view.get("tangent", False))
-    out = _curve_prims(geometry.visible, to_paper, scale, "VISIBLE", "continuous", 0.5, owner)
+    drawn = lambda curves: _drawn_curves(curves, bmap)  # noqa: E731
+    out = _curve_prims(drawn(geometry.visible), to_paper, scale, "VISIBLE", "continuous", 0.5, owner)
     if tangent:
-        out += _curve_prims(geometry.tangent_visible, to_paper, scale, "VISIBLE", "continuous", 0.25, owner)
+        out += _curve_prims(drawn(geometry.tangent_visible), to_paper, scale, "VISIBLE", "continuous", 0.25, owner)
     if display == "hidden_dashed":
-        out += _curve_prims(geometry.hidden, to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
+        out += _curve_prims(drawn(geometry.hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
         if tangent:
-            out += _curve_prims(geometry.tangent_hidden, to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
+            out += _curve_prims(drawn(geometry.tangent_hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
     elif display == "wireframe":
-        out += _curve_prims(geometry.hidden, to_paper, scale, "VISIBLE", "continuous", 0.35, owner)
-    out += _hatch_prims(geometry, to_paper, scale, owner, view)
+        out += _curve_prims(drawn(geometry.hidden), to_paper, scale, "VISIBLE", "continuous", 0.35, owner)
+    out += _hatch_prims(geometry, to_paper, scale, owner, view, bmap)
     for (lx, ly), label, angle in geometry.labels:
         a = math.radians(angle)
-        px, py = to_paper((lx, ly))
-        out.append(P.text("TEXT", (px - math.sin(a) * 2.5, py + math.cos(a) * 2.5), label, height=3.5, rotation=angle, anchor="bc", owner=owner))
-    box = geom2d.bbox_of(geometry.curves(hidden=display != "hidden_removed", tangent=tangent))
+        px_, py_ = to_paper((lx, ly))
+        out.append(P.text("TEXT", (px_ - math.sin(a) * 2.5, py_ + math.cos(a) * 2.5), label, height=3.5, rotation=angle, anchor="bc", owner=owner))
+    box = geom2d.bbox_of(drawn(geometry.curves(hidden=display != "hidden_removed", tangent=tangent)))
     paper_box = None
     if box is not None:
         a, b = to_paper((box[0], box[1])), to_paper((box[2], box[3]))
         paper_box = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+        if bmap.active:
+            extent = geometry.bbox(hidden=True) or box
+            out += break_line_prims(view, bmap, to_paper, scale, extent, owner)
     if geometry.clip is not None:
         centre = to_paper(geometry.clip[0])
         r = geometry.clip[1] * scale
         out.append(P.circle("VISIBLE", centre, r, width=0.25, owner=owner))
         paper_box = (centre[0] - r, centre[1] - r, centre[0] + r, centre[1] + r)
+    if geometry.crop_polygon:
+        outline = [to_paper(p) for p in geometry.crop_polygon]
+        out.append(P.poly("VISIBLE", outline, closed=True, width=0.25, owner=owner))
+        xs, ys = [p[0] for p in outline], [p[1] for p in outline]
+        paper_box = (min(xs), min(ys), max(xs), max(ys))
     kind = view.get("kind")
-    if paper_box is not None and kind in ("section", "detail"):
+    if paper_box is not None and kind in ("section", "detail", "auxiliary"):
         letter = view.get("label", "")
         cx = (paper_box[0] + paper_box[2]) / 2
-        title = f"剖面 {letter}-{letter}" if kind == "section" else f"詳細 {letter}"
+        title = {"section": f"剖面 {letter}-{letter}", "detail": f"詳細 {letter}", "auxiliary": f"視圖 {letter}"}[kind]
         out.append(P.text("TEXT", (cx, paper_box[1] - 4.0), title, height=5.0, anchor="tc", owner=owner))
         if kind == "detail" or abs(scale - _sheet_scale(drawing, view)) > 1e-9:
             out.append(P.text("TEXT", (cx, paper_box[1] - 11.0), f"比例 {format_scale(scale)}", height=3.5, anchor="tc", owner=owner))
@@ -164,11 +257,28 @@ def _parent_marks(drawing: dict[str, Any], child: dict[str, Any], parent: dict[s
             # thick ends where the line starts, ends or changes direction
             out.append(P.line("CENTER", p, (p[0] + u[0] * seg, p[1] + u[1] * seg), width=0.7, owner=owner))
             out.append(P.line("CENTER", q, (q[0] - u[0] * seg, q[1] - u[1] * seg), width=0.7, owner=owner))
-        for end in (path[0], path[-1]):
-            tip = (end[0] + a[0] * 8.0, end[1] + a[1] * 8.0)
+        arrows = [a, a]
+        if section.get("aligned") and len(path) >= 2:  # the second cut has its own arrow, perpendicular to it
+            (x1, y1), (x2, y2) = path[-2], path[-1]
+            n = math.hypot(x2 - x1, y2 - y1) or 1.0
+            left = (-(y2 - y1) / n, (x2 - x1) / n)
+            arrows[1] = (-left[0], -left[1]) if section.get("flip") else left
+        for end, arrow in zip((path[0], path[-1]), arrows):
+            tip = (end[0] + arrow[0] * 8.0, end[1] + arrow[1] * 8.0)
             out.append(P.line("CENTER", end, tip, width=0.5, owner=owner))
-            out.append(P.arrow_head(tip, a, 3.0, 0.9, layer="CENTER", owner=owner))
-            out.append(P.text("TEXT", (tip[0] + a[0] * 4.0, tip[1] + a[1] * 4.0), letter, height=5.0, anchor="mc", owner=owner))
+            out.append(P.arrow_head(tip, arrow, 3.0, 0.9, layer="CENTER", owner=owner))
+            out.append(P.text("TEXT", (tip[0] + arrow[0] * 4.0, tip[1] + arrow[1] * 4.0), letter, height=5.0, anchor="mc", owner=owner))
+    elif child["kind"] == "auxiliary":
+        aux = child["aux"]
+        d, p = aux_directions(aux)
+        (x1, y1), (x2, y2) = (to_paper(tuple(aux["p1"])), to_paper(tuple(aux["p2"])))  # type: ignore[arg-type]
+        mid = ((x1 + x2) / 2, (y1 + y2) / 2)
+        look = p if drawing.get("projection", "first") == "third" else (-p[0], -p[1])  # towards the viewer: the arrow comes from there
+        tail = (mid[0] + look[0] * 16.0, mid[1] + look[1] * 16.0)
+        head = (mid[0] + look[0] * 3.0, mid[1] + look[1] * 3.0)
+        out.append(P.line("CENTER", tail, head, width=0.5, owner=owner))
+        out.append(P.arrow_head(head, (-look[0], -look[1]), 3.0, 0.9, layer="CENTER", owner=owner))
+        out.append(P.text("TEXT", (tail[0] + look[0] * 4.0, tail[1] + look[1] * 4.0), letter, height=5.0, anchor="mc", owner=owner))
     else:
         detail = child["detail"]
         c = to_paper(tuple(detail["center"]))  # type: ignore[arg-type]
@@ -247,17 +357,24 @@ def table_data(drawing: dict[str, Any], table: dict[str, Any], source: ModelSour
         from shincad.drawing.harness import WIRE_COLUMNS, wire_table
 
         return [w for _h, w in WIRE_COLUMNS], wire_table(source)
+    if table.get("kind") == "hole":
+        return hole_table_data(drawing, table, source)
     columns = table.get("columns", [])
     widths = [float(c[1]) for c in columns]
-    return widths, [[str(c[0]) for c in columns]] + [[str(v) for v in row] for row in table.get("rows", [])]
+    count = len(widths)
+    cells = [[str(v) for v in row][:count] + [""] * (count - len(row)) for row in table.get("rows", [])]
+    return widths, [[str(c[0]) for c in columns]] + cells
 
 
 def table_box(drawing: dict[str, Any], table: dict[str, Any], source: ModelSource) -> tuple[float, float, float, float]:
     widths, rows = table_data(drawing, table, source)
     w, h = sum(widths), ROW_HEIGHT * len(rows)
     px, py = table["pos"]
-    if table.get("anchor", "br") == "br":
+    anchor = table.get("anchor", "br")
+    if anchor == "br":
         return (px - w, py, px, py + h)
+    if anchor == "tr":
+        return (px - w, py - h, px, py)
     return (px, py - h, px + w, py)  # top-left anchor
 
 
@@ -312,7 +429,7 @@ def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: 
         if box is not None:
             result.view_boxes[view["id"]] = box
     for view in views:
-        if view.get("kind") in ("section", "detail") and view.get("parent") in geometries and not geometries[view["parent"]].error:
+        if view.get("kind") in ("section", "detail", "auxiliary") and view.get("parent") in geometries and not geometries[view["parent"]].error:
             parent = item_by_id(drawing, "views", view["parent"])
             if parent.get("sheet") == sheet["id"]:
                 result.prims.extend(replace(p, group=parent["id"]) for p in _parent_marks(drawing, view, parent, geometries[parent["id"]]))
@@ -329,7 +446,11 @@ def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: 
         result.prims.extend(
             replace(p, group=view["id"], **({"layer": layer} if layer else {})) for p in dim_prims(effective, to_paper, scale)
         )
-        entity = dim_entity(effective, to_paper, scale)
+        entity_dim = effective
+        if effective["type"] in ("horizontal", "vertical", "aligned") and break_map(view, scale).active:
+            # the entity is measured on the drawn (shortened) points, so a broken view needs the true value as literal text
+            entity_dim = {**effective, "text": dim_base_text(effective)}
+        entity = dim_entity(entity_dim, to_paper, scale)
         if entity is not None:
             result.dim_entities.append(replace(entity, layer=layer or entity.layer))
     for mark in drawing.get("marks", []):
@@ -356,7 +477,17 @@ def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: 
         for i, text_line in enumerate(str(note.get("text", "")).split("\n")):
             px, py = note["pos"]
             result.prims.append(P.text("TEXT", (px, py - i * height_mm * 1.5), text_line, height=height_mm, anchor="tl", owner=f"note:{note['id']}"))
+    for anno in drawing.get("annotations", []):
+        view = on_sheet.get(anno.get("view"))
+        if view is None or view["id"] not in geometries or geometries[view["id"]].error:
+            continue
+        to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
+        result.prims.extend(replace(p, group=view["id"]) for p in anno_prims(anno, to_paper, scale))
     for table in drawing.get("tables", []):
         if table.get("sheet") == sheet["id"]:
             result.prims.extend(_table_prims(drawing, table, source))
+            view = on_sheet.get(table.get("view")) if table.get("kind") == "hole" else None
+            if view is not None and view["id"] in geometries and not geometries[view["id"]].error:
+                to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
+                result.prims.extend(replace(p, group=view["id"]) for p in hole_overlay_prims(drawing, table, view, source, to_paper, scale))
     return result

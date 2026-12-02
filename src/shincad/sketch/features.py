@@ -103,6 +103,17 @@ _ENTITY_PROPERTIES: dict[str, dict] = {
     "minor": _ID,
     "major_axis": {"type": "string"},
     "minor_axis": {"type": "string"},
+    "anchor": _ID,
+    "text": {"type": "string", "minLength": 1},
+    "font": {"type": "string"},
+    "angle": {"type": "number"},
+    "bold": {"type": "boolean"},
+    "italic": {"type": "boolean"},
+    "width_factor": {"type": "number", "exclusiveMinimum": 0},
+    "spacing": {"type": "number", "exclusiveMinimum": 0},
+    "halign": {"type": "string", "enum": ["left", "center", "right"]},
+    "curve": {"type": "string"},
+    "flip": {"type": "boolean"},
 }
 # The keys of each kind: Sketch.from_dict requires all of them (except the optional ones below) and no others.
 _ENTITY_KEYS: dict[str, tuple[str, ...]] = {
@@ -112,6 +123,7 @@ _ENTITY_KEYS: dict[str, tuple[str, ...]] = {
     "arc": ("center", "start", "end", "construction"),
     "spline": ("points",),
     "ellipse": ("center", "major", "minor"),
+    "text": ("anchor", "text"),
 }
 #: Keys a spline / ellipse record may add (older records and the AI can leave them out).
 _ENTITY_OPTIONAL_KEYS: dict[str, dict[str, dict]] = {
@@ -119,6 +131,11 @@ _ENTITY_OPTIONAL_KEYS: dict[str, dict[str, dict]] = {
     "ellipse": {
         "major_axis": _ENTITY_PROPERTIES["major_axis"], "minor_axis": _ENTITY_PROPERTIES["minor_axis"],
         "start": {"type": "string"}, "end": {"type": "string"}, "construction": _ENTITY_PROPERTIES["construction"],
+    },
+    "text": {
+        **{key: _ENTITY_PROPERTIES[key] for key in ("font", "angle", "bold", "italic", "width_factor", "spacing", "halign", "curve", "flip")},
+        "height": {"type": "number", "exclusiveMinimum": 0},
+        "construction": _ENTITY_PROPERTIES["construction"],
     },
 }
 
@@ -143,6 +160,7 @@ def _entity_schema() -> dict:
             **_ENTITY_PROPERTIES,
             "start": {"type": "string"},
             "end": {"type": "string"},
+            "height": {"type": "number", "exclusiveMinimum": 0},
         },
         "required": ["kind", "id"],
         "additionalProperties": False,
@@ -310,6 +328,11 @@ _SKETCH_DATA_SCHEMA = {
                 "ellipse {kind, id, center, major, minor, major_axis?, minor_axis?, start?, end?, construction?}（橢圓：center 是中心點，"
                 "major 是長軸半徑的端點，minor 是短軸半徑的端點，兩條半徑必須垂直；major_axis／minor_axis 選填，是中心到 major／minor 的建構線 id"
                 "（要另外放兩條 construction=true 的 line，這樣才能標長短軸尺寸）；start 與 end 同時給＝部分橢圓，兩個點必須落在橢圓上，從 start 逆時針到 end）。"
+                "text {kind, id, anchor, text, height?, font?, angle?, bold?, italic?, width_factor?, spacing?, halign?, curve?, flip?, construction?}"
+                "（文字：anchor 是放文字起點的 point id（第一行基線的左端，halign=center／right 時是中間／右端）；text 是內容（\\n 換行，支援中文）；"
+                "height 是字高 mm（預設 10）；font 是字型名稱（空字串＝微軟正黑體，沒有的字會自動換成別的字型）；angle 是基線角度（度，從 +X 逆時針）；"
+                "width_factor、spacing 是字寬與字距的百分比（預設 100）；curve 給草圖中某條線／圓／弧／雲形線／橢圓的 id＝文字沿該曲線排列，"
+                "從 anchor 在曲線上最近的點開始，flip=true 反向。文字在伸長／旋轉等特徵中會變成封閉輪廓，所以可以直接雕刻或浮凸）。"
                 "p1/p2/center/start/end 是 point 的 id，同一圖元的兩端點不可是同一個點；"
                 "圖元與約束的 id 在草圖內不可重複。"
                 "construction 一般給 false；true 的圖元是輔助線，不構成輪廓。"
@@ -1089,7 +1112,9 @@ def register_sketch_features() -> None:
     register_feature_type(_EXTRUDE, replace=True)
     register_feature_type(_REVOLVE, replace=True)
     from shincad.sketch.pattern_features import register_curve_pattern_features
+    from shincad.sketch.rib_features import register_rib_features
     from shincad.sketch.sweep_features import register_sweep_features
 
     register_sweep_features()
     register_curve_pattern_features()
+    register_rib_features()

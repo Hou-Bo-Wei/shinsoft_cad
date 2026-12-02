@@ -5,15 +5,49 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject
-from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QMainWindow, QMessageBox
+from PySide6.QtGui import QAction, QFontDatabase, QGuiApplication
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout
 
+from shincad.core.materials import Material, MaterialError
 from shincad.gui.actions import make_action
 from shincad.kernel import measure
 from shincad.kernel.errors import KernelError
 
 
+#: Density (kg/m³) used for the mass of a part without a material (SolidWorks' default is water).
+DEFAULT_DENSITY = 1000.0
+
+
+class MassPropertiesDialog(QDialog):
+    """質量屬性 result: a read-only monospaced report that can be copied."""
+
+    def __init__(self, parent: QMainWindow | None, title: str, text: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setObjectName("mass_properties_dialog")
+        layout = QVBoxLayout(self)
+        self.report = QPlainTextEdit(text, self)
+        self.report.setReadOnly(True)
+        self.report.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.report.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        layout.addWidget(self.report)
+        buttons = QDialogButtonBox(self)
+        buttons.addButton("關閉", QDialogButtonBox.ButtonRole.RejectRole)
+        copy_button = QPushButton("複製", self)
+        copy_button.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.report.toPlainText()))
+        buttons.addButton(copy_button, QDialogButtonBox.ButtonRole.ActionRole)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        width = self.fontMetrics().horizontalAdvance("0") * (max((len(l) for l in text.splitlines()), default=40) + 6)
+        self.resize(min(max(width, 520), 1100), min(max(24 * self.fontMetrics().lineSpacing(), 360), 760))
+
+
 def _show_dialog(window: QMainWindow, title: str, text: str) -> None:
+    if title == "質量屬性":
+        dialog = MassPropertiesDialog(window, title, text)
+        dialog.exec()
+        dialog.deleteLater()
+        return
     box = QMessageBox(QMessageBox.Icon.NoIcon, title, text, QMessageBox.StandardButton.Ok, window)
     box.exec()
     box.deleteLater()
@@ -64,21 +98,24 @@ class EvaluateTools(QObject):
         return True
 
     def mass_properties(self) -> bool:
-        """質量屬性 of the part's solid."""
+        """質量屬性 of the part's solid, with the mass of its material (density 1000 kg/m³ without one)."""
         status = self.window.statusBar()  # type: ignore[attr-defined]
         part = self.window.controller.part  # type: ignore[attr-defined]
         if part is None or part.shape is None:
             status.showMessage("沒有實體可計算質量屬性", 6000)
             return False
+        material = None
+        if part.material is not None:
+            try:
+                material = Material.from_dict(part.material)
+            except MaterialError:
+                material = None
         try:
-            props = measure.mass_properties(part.shape)
+            props = measure.mass_properties(part.shape, material.density if material else DEFAULT_DENSITY)
         except KernelError as exc:
             status.showMessage(str(exc), 6000)
             return False
-        cx, cy, cz = props.center
-        self.last_text = (
-            f"體積：{props.volume:.3f} mm³\n表面積：{props.area:.3f} mm²\n"
-            f"質心：X {cx:.3f}  Y {cy:.3f}  Z {cz:.3f} mm"
-        )
+        self.last_text = measure.mass_report(props, material.name if material else None, part.name)
+        self.last_props = props
         self.show_result("質量屬性", self.last_text)
         return True

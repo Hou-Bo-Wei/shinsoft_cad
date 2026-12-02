@@ -8,6 +8,7 @@ shapes, solves the mates starting from the stored component poses, writes the so
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,11 +16,13 @@ from typing import Any
 import cadquery
 import numpy as np
 
+from shincad.assembly import couplings
 from shincad.assembly import poses as P
-from shincad.assembly.entities import MateReferenceError, entity_from_ref
+from shincad.assembly.entities import MateReferenceError, edge_polyline, entity_from_ref
 from shincad.assembly.library import library
-from shincad.assembly.model import FEATURE_KINDS, MATE_LABELS, Assembly, Component, Mate
+from shincad.assembly.model import FEATURE_KINDS, LIMIT_TYPES, MATE_LABELS, Assembly, Component, Mate
 from shincad.assembly.solver import (
+    EXTENDED_TYPES,
     TANGENT_HELP,
     Body,
     Constraint,
@@ -161,6 +164,8 @@ def _constraint_of(
     mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], bodies: list[Body],
     assembly: Assembly,
 ) -> Constraint | None:
+    if mate.type in EXTENDED_TYPES:
+        return _extended_constraint(mate, index, shapes, bodies, assembly)
     ref_a, ref_b = mate.refs
     a = index[ref_a.component] if ref_a.component else -1
     b = index[ref_b.component] if ref_b.component else -1
@@ -190,9 +195,119 @@ def _constraint_of(
         if reason is not None:
             raise MateReferenceError(reason)
     ref_dir = None if mate.ref_dir is None or mate.type != "angle" else np.array(mate.ref_dir, dtype=float)
+    limits = (mate.limit_min, mate.limit_max) if mate.limited and mate.type in LIMIT_TYPES else None
     return Constraint(
-        mate.id, mate.type, a, b, ea, eb, value=mate.value, flip=mate.flip, aligned=mate.aligned, ref_dir=ref_dir
+        mate.id, mate.type, a, b, ea, eb, value=mate.value, flip=mate.flip, aligned=mate.aligned, ref_dir=ref_dir,
+        limits=limits,
     )
+
+
+def _extended_constraint(
+    mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], bodies: list[Body],
+    assembly: Assembly,
+) -> Constraint:
+    """Constraint of a 寬度 / 對稱 / 路徑 / 齒輪 / 齒條與小齒輪 / 螺旋 mate."""
+    label = MATE_LABELS[mate.type]
+
+    def body_of(ref: Any) -> int:
+        return index[ref.component] if ref.component else -1
+
+    def entity_of(ref: Any) -> Entity:
+        entity = entity_from_ref(ref, shapes.get(ref.component) if ref.component else None, _datums_of(assembly, ref))
+        if entity is None:
+            raise MateReferenceError(f"「{label}」結合需要面、邊、點或基準面，不能選整個零組件")
+        return entity
+
+    refs = mate.refs
+    if mate.type == "path":
+        return _path_constraint(mate, index, shapes, entity_of, body_of)
+    entities = [entity_of(r) for r in refs]
+    owners = [body_of(r) for r in refs]
+    if mate.type == "width":
+        if any(e.kind != "plane" for e in entities):
+            raise MateReferenceError("寬度結合需要四個平面：兩個定義寬度的面（凹槽或夾持面）與兩個凸耳的面")
+        if len(set(owners[:2]) | set(owners[2:])) < 2 or set(owners[:2]) & set(owners[2:]):
+            raise MateReferenceError("寬度結合的凸耳面與寬度面必須屬於不同的零組件")
+        return Constraint(
+            mate.id, "width", owners[0], owners[1], entities[0], entities[1],
+            others=[(owners[2], entities[2]), (owners[3], entities[3])],
+        )
+    if mate.type == "symmetric":
+        first, second, plane = entities
+        if first.kind != second.kind or first.kind not in ("plane", "line", "point"):
+            raise MateReferenceError("對稱結合的兩個實體必須同類（平面、直線或軸線、點）")
+        if plane.kind != "plane":
+            raise MateReferenceError("對稱結合的第三個選取必須是對稱平面（基準面或平面）")
+        if owners[0] == owners[1]:
+            raise MateReferenceError("對稱結合的兩個實體不可屬於同一個零組件")
+        return Constraint(
+            mate.id, "symmetric", owners[0], owners[1], first, second, aligned=mate.aligned,
+            others=[(owners[2], plane)],
+        )
+    # gear / rack_pinion / screw: two axes (cylindrical faces, circular edges, reference axes, straight edges)
+    ea, eb = entities
+    a, b = owners
+    if a < 0 or b < 0 or a == b:
+        raise MateReferenceError(f"「{label}」結合的兩個參考必須屬於不同的零組件")
+    if not mate_is_valid(mate.type, ea.kind, eb.kind):
+        raise MateReferenceError(
+            f"「{label}」結合需要圓柱面、圓形邊或軸線／直線邊（{couplings.TYPE_LABELS_HELP[mate.type]}）"
+        )
+    value = mate.value
+    if value == 0.0:
+        value = _default_coupling_value(mate.type, ea, eb)
+    elif mate.type != "gear" and value < 0:
+        value = abs(value)
+    coupling = couplings.build_coupling(
+        mate.type, ea, eb, bodies[a].pose, bodies[b].pose, value=value, flip=mate.flip, data=mate.data
+    )
+    constraint = Constraint(mate.id, mate.type, a, b, ea, eb, value=value, flip=mate.flip, coupling=coupling)
+    coupling.begin(constraint, [body.pose for body in bodies])
+    return constraint
+
+
+def _default_coupling_value(mate_type: str, ea: Entity, eb: Entity) -> float:
+    if mate_type == "gear":
+        ratio = couplings.default_ratio(ea, eb)
+        if ratio is None:
+            raise MateReferenceError("齒輪結合需要比率（兩個圓柱面／圓形邊的半徑未知，請填入比率）")
+        return ratio
+    if mate_type == "rack_pinion":
+        if not ea.radius:
+            raise MateReferenceError("齒條與小齒輪結合的第一個參考必須是小齒輪的圓柱面或圓形邊（需要半徑），或填入每轉移動的距離")
+        return 2.0 * math.pi * ea.radius
+    raise MateReferenceError("螺旋結合需要螺距（mm／圈）")
+
+
+def _path_constraint(
+    mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], entity_of: Any, body_of: Any,
+) -> Constraint:
+    from shincad.kernel import references as kernel_refs
+    from shincad.kernel.errors import KernelError
+
+    point_ref, edge_refs = mate.refs[0], mate.refs[1:]
+    point = entity_of(point_ref)
+    if point.kind != "point":
+        raise MateReferenceError("路徑結合的第一個選取必須是點（頂點、原點或球面）")
+    owner_ids = {r.component for r in edge_refs}
+    if len(owner_ids) != 1 or None in owner_ids or any(r.kind != "edge" for r in edge_refs):
+        raise MateReferenceError("路徑結合的路徑必須是同一個零組件上的一條或多條邊")
+    owner = next(iter(owner_ids))
+    assert owner is not None
+    shape = shapes.get(owner)
+    if shape is None:
+        raise MateReferenceError("路徑所屬的零組件沒有可用的實體")
+    pieces = []
+    for ref in edge_refs:
+        try:
+            pieces.append(edge_polyline(shape, kernel_refs.resolve_edge_reference(shape, ref.selector)))
+        except (KernelError, IndexError) as exc:
+            raise MateReferenceError(str(exc)) from None
+    curve = couplings.chain_curve(pieces)
+    a, b = body_of(point_ref), index[owner]
+    if a == b:
+        raise MateReferenceError("路徑結合的點與路徑不可屬於同一個零組件")
+    return Constraint(mate.id, "path", a, b, point, Entity("curve", curve[0], path=curve))
 
 
 def _kind_text(entity: Entity) -> str:
@@ -206,6 +321,8 @@ def _kind_text(entity: Entity) -> str:
 def auto_alignment(constraint: Constraint, poses: list[np.ndarray]) -> bool:
     """Alignment that fits the current positions best: same direction when the directions agree."""
     ea, eb = constraint.ea, constraint.eb
+    if constraint.type == "symmetric" and ea is not None and eb is not None and constraint.others:
+        return _mirrored_alignment(constraint, poses)
     if constraint.type == "tangent" and ea is not None and eb is not None and "plane" in (ea.kind, eb.kind):
         return _tangent_side_is_outside(constraint, poses)
     if ea is None or eb is None or ea.direction is None or eb.direction is None:
@@ -213,6 +330,22 @@ def auto_alignment(constraint: Constraint, poses: list[np.ndarray]) -> bool:
     pose_a = np.eye(4) if constraint.a < 0 else poses[constraint.a]
     pose_b = np.eye(4) if constraint.b < 0 else poses[constraint.b]
     return float((pose_a[:3, :3] @ ea.direction) @ (pose_b[:3, :3] @ eb.direction)) >= 0.0
+
+
+def _mirrored_alignment(constraint: Constraint, poses: list[np.ndarray]) -> bool:
+    """對稱 of two planes: aligned when the second normal is the mirror image of the first (the usual case)."""
+    assert constraint.ea is not None and constraint.eb is not None
+    if constraint.ea.kind != "plane":
+        return True
+    ((body, plane),) = constraint.others
+    pose = np.eye(4) if body < 0 else poses[body]
+    pa = np.eye(4) if constraint.a < 0 else poses[constraint.a]
+    pb = np.eye(4) if constraint.b < 0 else poses[constraint.b]
+    assert plane.direction is not None and constraint.ea.direction is not None and constraint.eb.direction is not None
+    n = pose[:3, :3] @ plane.direction
+    d1 = pa[:3, :3] @ constraint.ea.direction
+    d2 = pb[:3, :3] @ constraint.eb.direction
+    return float(d2 @ (d1 - 2.0 * n * float(n @ d1))) >= 0.0
 
 
 def _tangent_side_is_outside(constraint: Constraint, poses: list[np.ndarray]) -> bool:
@@ -267,6 +400,9 @@ def settle_mate(assembly: Assembly, mate: Mate, alignment: str = "auto") -> str 
         mate.relative = P.to_list(constraint.relative)
     if mate.type == "angle" and mate.ref_dir is None:
         mate.ref_dir = reference_axis_for(constraint, [b.pose for b in problem.bodies])
+    if constraint.coupling is not None:
+        mate.data = constraint.coupling.data()  # type: ignore[attr-defined]
+        mate.value = constraint.value
     return None
 
 

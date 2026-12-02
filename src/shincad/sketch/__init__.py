@@ -10,6 +10,7 @@ from .model import (
     Point,
     RectangleIds,
     Sketch,
+    Text,
 )
 from .plane import SketchPlane
 from .solver import SketchSolverError, SolveResult, solve_sketch
@@ -45,6 +46,7 @@ __all__ = [
     "SketchProfileError",
     "SketchSolverError",
     "SolveResult",
+    "Text",
     "find_profiles",
     "profile_to_face",
     "sketch_to_faces",

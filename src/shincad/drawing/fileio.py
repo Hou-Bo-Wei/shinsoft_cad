@@ -29,6 +29,18 @@ def model_kind_of(path: str) -> str:
     return _MODEL_EXTENSIONS.get(Path(path).suffix.lower(), "none")
 
 
+def _part_material_name(model_path: str) -> str:
+    """Material name stored in a part file (read from the archive, nothing is rebuilt); empty when there is none."""
+    if model_kind_of(model_path) != "part":
+        return ""
+    try:
+        parts = read_archive(model_path, ".shcad")["document"]["parts"]
+        material = parts[0].get("material") if parts else None
+        return str(material.get("name", "")) if isinstance(material, dict) else ""
+    except (OSError, KeyError, IndexError, TypeError, AttributeError, FileFormatError):
+        return ""
+
+
 def new_drawing_document(
     model_path: str = "", name: str = DEFAULT_NAME, *, sheet_size: str = "A3", orientation: str = "landscape", projection: str = "first"
 ) -> Document:
@@ -42,6 +54,7 @@ def new_drawing_document(
     title["date"] = date.today().strftime("%Y-%m-%d")
     if model_path:
         title["name"] = Path(model_path).stem
+        title["material"] = _part_material_name(model_path)
     return document
 
 

@@ -21,6 +21,8 @@ from shincad.assembly.solver import SolveResult, solve
 __all__ = ["Frame", "MotionError", "MotionStudy"]
 
 _MAX_SUBDIVISIONS = 5
+#: Largest turn (degrees) of a motor in one solve when gear / rack / screw mates couple the mechanism.
+COUPLED_MAX_STEP = 20.0
 
 
 class MotionError(Exception):
@@ -94,6 +96,7 @@ class MotionStudy:
         constraint = self.problem.constraint_of(mate_id)
         if constraint is None or constraint.type not in ("angle", "distance"):
             raise MotionError("只有「角度」或「距離」結合可以當作動作的驅動")
+        constraint.limits = None  # the driver sets the exact value; 範圍 limits only bound free movement
         self._mate = constraint
         self._extras = []
         self.driver = "mate"
@@ -110,12 +113,24 @@ class MotionStudy:
             body.pose = pose
         return solve(bodies, self.problem.constraints, self._extras, max_iter=60)
 
+    def _segments(self, start: float, value: float) -> list[tuple[float, float, int]]:
+        """The steps from ``start`` to ``value`` (last first, as ``step_to`` pops them).
+
+        A mechanism with gear / rack / screw mates knows angles only modulo a turn, so a turning driver is
+        walked in steps of at most ``COUPLED_MAX_STEP`` degrees: each solve then continues the same branch."""
+        coupled = any(c.coupling is not None for c in self.problem.constraints)
+        if not coupled or self.driver != "motor" or abs(value - start) <= COUPLED_MAX_STEP:
+            return [(start, value, 0)]
+        count = math.ceil(abs(value - start) / COUPLED_MAX_STEP)
+        marks = [start + (value - start) * i / count for i in range(count + 1)]
+        return [(marks[i], marks[i + 1], 0) for i in range(count - 1, -1, -1)]
+
     def step_to(self, value: float) -> Frame:
         """Poses at driver ``value``, reached from the previous frame (halving the step when needed)."""
         if self.driver is None:
             raise MotionError("尚未指定驅動（馬達或結合）")
         start = self._driver_value
-        pending = [(start, value, 0)]
+        pending = self._segments(start, value)
         result: SolveResult | None = None
         while pending:
             a, b, depth = pending.pop()

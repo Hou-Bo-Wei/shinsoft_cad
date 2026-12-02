@@ -216,7 +216,63 @@ class Ellipse:
         return bool(self.start)
 
 
-Entity = Point | Line | Circle | Arc | Spline | Ellipse
+TEXT_HALIGNS = ("left", "center", "right")
+
+
+@dataclass(frozen=True)
+class Text:
+    """Text (文字): a string drawn with a TrueType font, its first baseline starting at the point ``anchor``.
+
+    ``height`` is the font size (mm), ``angle`` the rotation of the baseline in degrees (counterclockwise from +X),
+    ``width_factor`` and ``spacing`` are percentages (100 = the font's own). With ``curve`` (a line, arc, circle,
+    spline or ellipse of the sketch) the text follows that curve and starts at the point of the curve closest to
+    ``anchor``; ``flip`` runs it the other way (and onto the other side). ``halign`` says where ``anchor`` sits on
+    the text (left end, middle or right end). The outlines are computed by :mod:`shincad.sketch.text`.
+    """
+
+    id: str
+    anchor: str
+    text: str
+    height: float = 10.0
+    font: str = ""
+    angle: float = 0.0
+    bold: bool = False
+    italic: bool = False
+    width_factor: float = 100.0
+    spacing: float = 100.0
+    halign: str = "left"
+    curve: str = ""
+    flip: bool = False
+    construction: bool = False
+    kind: ClassVar[str] = "text"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", _check_id(self.id, "Text id"))
+        object.__setattr__(self, "anchor", _check_id(self.anchor, f"文字 {self.id} 的 anchor"))
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise SketchError(f"文字 {self.id} 的內容不可是空白，收到：{_short_repr(self.text)}")
+        height = _check_number(self.height, f"文字 {self.id} 的 height")
+        if height <= 0.0:
+            raise SketchError(f"文字 {self.id} 的高度必須大於 0，收到：{height}")
+        object.__setattr__(self, "height", height)
+        object.__setattr__(self, "angle", _check_number(self.angle, f"文字 {self.id} 的 angle"))
+        for name in ("width_factor", "spacing"):
+            value = _check_number(getattr(self, name), f"文字 {self.id} 的 {name}")
+            if value <= 0.0:
+                raise SketchError(f"文字 {self.id} 的 {name} 必須大於 0，收到：{value}")
+            object.__setattr__(self, name, value)
+        if not isinstance(self.font, str):
+            raise SketchError(f"文字 {self.id} 的 font 必須是字串（預設字型給空字串），收到：{_short_repr(self.font)}")
+        if self.halign not in TEXT_HALIGNS:
+            raise SketchError(f"文字 {self.id} 的 halign 必須是 {'、'.join(TEXT_HALIGNS)} 其中之一，收到：{_short_repr(self.halign)}")
+        if not isinstance(self.curve, str):
+            raise SketchError(f"文字 {self.id} 的 curve 必須是字串（沒有時給空字串），收到：{_short_repr(self.curve)}")
+        for name in ("bold", "italic", "flip", "construction"):
+            if not isinstance(getattr(self, name), bool):
+                raise SketchError(f"文字 {self.id} 的 {name} 必須是 bool，收到：{_short_repr(getattr(self, name))}")
+
+
+Entity = Point | Line | Circle | Arc | Spline | Ellipse | Text
 
 _KIND_FIELDS: dict[str, frozenset[str]] = {
     "point": frozenset({"kind", "id", "x", "y"}),
@@ -225,11 +281,18 @@ _KIND_FIELDS: dict[str, frozenset[str]] = {
     "arc": frozenset({"kind", "id", "center", "start", "end", "construction"}),
     "spline": frozenset({"kind", "id", "points", "closed", "tangents", "construction"}),
     "ellipse": frozenset({"kind", "id", "center", "major", "minor", "major_axis", "minor_axis", "start", "end", "construction"}),
+    "text": frozenset({
+        "kind", "id", "anchor", "text", "height", "font", "angle", "bold", "italic", "width_factor", "spacing",
+        "halign", "curve", "flip", "construction",
+    }),
 }
 #: Keys a record may leave out (the dataclass defaults apply), so sketches saved before they existed still load.
 _OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
     "spline": frozenset({"closed", "tangents", "construction"}),
     "ellipse": frozenset({"major_axis", "minor_axis", "start", "end", "construction"}),
+    "text": frozenset({
+        "height", "font", "angle", "bold", "italic", "width_factor", "spacing", "halign", "curve", "flip", "construction",
+    }),
 }
 
 
@@ -282,6 +345,13 @@ def _entity_from_dict(record: Any, context: str) -> Entity:
                 start=record.get("start", ""),
                 end=record.get("end", ""),
                 construction=record.get("construction", False),
+            )
+        if kind == "text":
+            return Text(
+                id=record["id"],
+                anchor=record["anchor"],
+                text=record["text"],
+                **{key: record[key] for key in _OPTIONAL_FIELDS["text"] if key in record},
             )
         return Arc(
             id=record["id"],
@@ -532,6 +602,8 @@ def _entity_point_refs(entity: Entity) -> tuple[str, ...]:
         return (*entity.points, *(t for t in entity.tangents if t))
     if isinstance(entity, Ellipse):
         return tuple(p for p in (entity.center, entity.major, entity.minor, entity.start, entity.end) if p)
+    if isinstance(entity, Text):
+        return (entity.anchor,)
     return ()
 
 
@@ -632,6 +704,10 @@ class Sketch:
     @property
     def ellipses(self) -> list[Ellipse]:
         return [e for e in self._entities.values() if isinstance(e, Ellipse)]
+
+    @property
+    def texts(self) -> list[Text]:
+        return [e for e in self._entities.values() if isinstance(e, Text)]
 
     def get(self, id: str) -> Entity:
         if not isinstance(id, str) or id not in self._entities:
@@ -982,6 +1058,31 @@ class Sketch:
         except SketchError:
             for pid in created:
                 self._entities.pop(pid, None)
+            self._restore_counters(snapshot)
+            raise
+
+    def add_text(self, anchor: str, text: str, **style: Any) -> str:
+        """Add a ``Text`` anchored at the existing point ``anchor``; ``style`` are the other ``Text`` fields."""
+        self._require_point(anchor, "文字")
+        curve = style.get("curve", "")
+        if curve and (not isinstance(curve, str) or curve not in self._entities
+                      or self._entities[curve].kind not in ("line", "circle", "arc", "spline", "ellipse")):
+            raise SketchError(f"文字所沿的曲線「{curve}」必須是草圖中的線、圓、弧、雲形線或橢圓")
+        snapshot = self._snapshot_counters()
+        try:
+            return self._register(Text(id=self.new_id("text"), anchor=anchor, text=text, **style))
+        except SketchError:
+            self._restore_counters(snapshot)
+            raise
+
+    def add_text_xy(self, x: float, y: float, text: str, **style: Any) -> tuple[str, str]:
+        """Add a point at (x, y) and a ``Text`` anchored there; returns ``(text id, point id)``."""
+        snapshot = self._snapshot_counters()
+        pid = self.add_point(x, y)
+        try:
+            return self.add_text(pid, text, **style), pid
+        except SketchError:
+            self.remove_entity(pid, remove_orphan_points=False)
             self._restore_counters(snapshot)
             raise
 
@@ -1652,6 +1753,11 @@ class Sketch:
             doomed |= grown
         for eid in [e for e in stripped if e in doomed]:
             del stripped[eid]
+        # text that ran along a deleted curve stays, as straight text
+        unattached = [
+            e for e in self._entities.values()
+            if isinstance(e, Text) and e.curve in doomed and e.id not in doomed
+        ]
         removed_constraints: list[str] = []
         for cid, constraint in list(self._constraints.items()):
             if any(ref in doomed for ref in constraint.refs):
@@ -1676,6 +1782,8 @@ class Sketch:
                     continue
                 if pid not in surviving_refs and pid not in surviving_con_refs:
                     orphans.append(pid)
+        for text in unattached:
+            self._entities[text.id] = replace(text, curve="")
         for sid, gone in stripped.items():  # the spline stays, only without those handles (and tangent relations)
             spline = self._entities[sid]
             assert isinstance(spline, Spline)
@@ -1889,6 +1997,16 @@ class Sketch:
                 bx0, by0, bx1, by1 = self.ellipse_geometry(entity).bbox(t0, sweep)
                 include(bx0, by0)
                 include(bx1, by1)
+            elif isinstance(entity, Text):
+                from . import text as text_engine
+
+                try:
+                    box = text_engine.text_bbox(self, entity)
+                except SketchError:
+                    box = None
+                if box is not None:
+                    include(box[0], box[1])
+                    include(box[2], box[3])
         return (xmin, ymin, xmax, ymax)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1925,6 +2043,10 @@ class Sketch:
                 record["start"] = entity.start
                 record["end"] = entity.end
                 record["construction"] = entity.construction
+            elif isinstance(entity, Text):
+                for key in ("anchor", "text", "height", "font", "angle", "bold", "italic", "width_factor", "spacing",
+                            "halign", "curve", "flip", "construction"):
+                    record[key] = getattr(entity, key)
             entities.append(record)
         constraints = []
         for c in self._constraints.values():
@@ -1995,6 +2117,10 @@ class Sketch:
                     raise SketchError(
                         f"entities[{index}]（{entity.id}）的參考「{ref}」必須是 Point，實際是 {target.kind}"
                     )
+            if isinstance(entity, Text) and entity.curve and (
+                entity.curve not in sketch._entities or sketch._entities[entity.curve].kind in ("point", "text")
+            ):
+                raise SketchError(f"entities[{index}]（{entity.id}）所沿的曲線「{entity.curve}」不存在")
             for line_ref in _entity_owned_lines(entity):
                 owned = sketch._entities.get(line_ref)
                 if owned is None or owned.kind != "line":

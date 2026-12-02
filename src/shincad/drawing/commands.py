@@ -30,6 +30,7 @@ from shincad.drawing.model import (
     parse_scale,
     projected_frame,
     resolve_frame,
+    aux_directions,
     section_arrow,
     sheet_dimensions,
     view_scale,
@@ -131,7 +132,7 @@ def _enforce_alignment(drawing: dict[str, Any], view: dict[str, Any]) -> None:
     """Keep a projected / section view aligned with its parent (and follow the parent's moves down the tree)."""
     kind = view.get("kind")
     parent = None
-    if kind in ("projected", "section") and view.get("parent"):
+    if kind in ("projected", "section", "auxiliary") and view.get("parent"):
         parent = _lookup(drawing, "views", view["parent"])
     if parent is not None:
         px, py = parent["position"]
@@ -142,12 +143,28 @@ def _enforce_alignment(drawing: dict[str, Any], view: dict[str, Any]) -> None:
             else:
                 y = py
         else:
-            a = section_arrow(view["section"])
+            a = section_arrow(view["section"]) if kind == "section" else aux_directions(view["aux"])[1]
             t = (x - px) * a[0] + (y - py) * a[1]
             x, y = px + a[0] * t, py + a[1] * t
         view["position"] = [x, y]
     for child in _children(drawing, view["id"]):
         _enforce_alignment(drawing, child)
+
+
+def _recentre_auxiliary(drawing: dict[str, Any], view: dict[str, Any]) -> None:
+    """Put an auxiliary view on the side of its parent that its ``flip`` says (after the user flipped it)."""
+    parent = _lookup(drawing, "views", view["parent"])
+    source = source_for(drawing)
+    p = aux_directions(view["aux"])[1]
+    if source.shape is not None:
+        pw, ph = _extent_paper(drawing, parent, source)
+        aw, ah = _extent_paper(drawing, view, source)
+        reach = abs(p[0]) * (pw / 2 + aw / 2) + abs(p[1]) * (ph / 2 + ah / 2) + GAP
+    else:
+        reach = 60.0
+    px, py = parent["position"]
+    view["position"] = [px + p[0] * reach, py + p[1] * reach]
+    _enforce_alignment(drawing, view)
 
 
 def _remove_views(drawing: dict[str, Any], view_id: str) -> list[str]:
@@ -156,7 +173,7 @@ def _remove_views(drawing: dict[str, Any], view_id: str) -> list[str]:
     for child in _children(drawing, view_id):
         ids.extend(_remove_views(drawing, child["id"]))
     drawing["views"] = [v for v in drawing["views"] if v["id"] != view_id]
-    for key in ("dimensions", "marks", "balloons"):
+    for key in ("dimensions", "marks", "balloons", "annotations", "tables"):
         drawing[key] = [item for item in drawing.get(key, []) if item.get("view") != view_id]
     return ids
 
@@ -186,6 +203,7 @@ def _cmd_drawing_info(document: "Document", params: dict) -> dict:
         ],
         "dimensions": [{"id": d["id"], "view": d["view"], "type": d["type"], "source": d.get("source", "manual")} for d in drawing["dimensions"]],
         "notes": [{"id": n["id"], "text": n["text"]} for n in drawing["notes"]],
+        "annotations": [{"id": a["id"], "view": a.get("view"), "kind": a.get("kind")} for a in drawing.get("annotations", [])],
         "tables": [{"id": t["id"], "kind": t["kind"], "sheet": t["sheet"]} for t in drawing["tables"]],
     }
 
@@ -366,7 +384,7 @@ def _cmd_view_projected_add(document: "Document", params: dict) -> dict:
     return {"view_id": view["id"]}
 
 
-def _section_from(params: dict, flip: bool, key: str = "path") -> dict[str, Any]:
+def _section_from(params: dict, flip: bool, key: str = "path", aligned: bool = False) -> dict[str, Any]:
     """The ``section`` record of ``p1``/``p2`` or of a polyline ``path`` (偏移剖面: cutting segments joined by perpendicular jogs)."""
     from shincad.drawing.model import section_steps
 
@@ -381,6 +399,11 @@ def _section_from(params: dict, flip: bool, key: str = "path") -> dict[str, Any]
         path = [_point(params["p1"], "p1"), _point(params["p2"], "p2")]
     if len(path) == 2 and math.dist(path[0], path[1]) < 1e-6:
         raise CommandError("剖面線的兩個端點不可相同")
+    if aligned:
+        if len(path) != 3:
+            raise CommandError("對齊剖面的剖面線必須是三個點：起點、旋轉中心、終點")
+        section = {"p1": path[0], "p2": path[-1], "flip": flip, "path": path, "aligned": True}
+        return section
     if len(path) > 2:
         try:
             section_steps([(p[0], p[1]) for p in path], flip)
@@ -476,14 +499,22 @@ def _cmd_view_edit(document: "Document", params: dict) -> dict:
             raise CommandError("只有模型視角可以改視角方向")
         view["orientation"] = params["orientation"]
     if params.get("flip") is not None:
-        if view["kind"] != "section":
-            raise CommandError("只有剖面視圖可以反向")
-        view["section"]["flip"] = bool(params["flip"])
+        if view["kind"] == "auxiliary":
+            view["aux"]["flip"] = bool(params["flip"])
+            _recentre_auxiliary(drawing, view)
+        elif view["kind"] != "section":
+            raise CommandError("只有剖面視圖與輔助視圖可以反向")
+        else:
+            view["section"]["flip"] = bool(params["flip"])
     if params.get("section_line") is not None or params.get("section_path") is not None:
         if view["kind"] != "section":
             raise CommandError("只有剖面視圖有剖面線")
         if params.get("section_path") is not None:
-            view["section"] = _section_from({"path": params["section_path"]}, bool(view["section"].get("flip")))
+            view["section"] = _section_from(
+                {"path": params["section_path"]}, bool(view["section"].get("flip")), aligned=bool(view["section"].get("aligned"))
+            )
+        elif view["section"].get("aligned"):
+            raise CommandError("對齊剖面請用 section_path 改三個點（起點、旋轉中心、終點）")
         else:
             view["section"] = _section_from(
                 {"p1": params["section_line"][0], "p2": params["section_line"][1]}, bool(view["section"].get("flip"))
@@ -1219,7 +1250,9 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
 
 def register_commands(registry: CommandRegistry) -> None:
     """Register the drawing commands (idempotent)."""
-    for command in _specs():
+    from shincad.drawing import annotation_commands, view_commands
+
+    for command in [*_specs(), *view_commands.specs(), *annotation_commands.specs()]:
         try:
             registry.register(command)
         except DuplicateCommandError:

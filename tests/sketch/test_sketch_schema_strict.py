@@ -102,8 +102,8 @@ _POINTS = [
     {"kind": "point", "id": "e", "x": 0, "y": 5},
     {"kind": "point", "id": "q", "x": 9, "y": 9},
 ]
-_REFERENCE = {"p1": "s", "p2": "e", "center": "o", "start": "s", "end": "e", "major": "s", "minor": "e"}
-_SAMPLES = {"points": ["o", "s", "e"], "tangents": [], "major_axis": "", "minor_axis": ""}
+_REFERENCE = {"p1": "s", "p2": "e", "center": "o", "start": "s", "end": "e", "major": "s", "minor": "e", "anchor": "o"}
+_SAMPLES = {"points": ["o", "s", "e"], "tangents": [], "major_axis": "", "minor_axis": "", "curve": "", "font": ""}
 
 
 def _value_for(name: str, schema: dict):
@@ -134,10 +134,10 @@ def _kind_of(branch: dict) -> str:
 
 
 def test_there_is_one_entity_branch_per_kind() -> None:
-    assert [_kind_of(b) for b in _entity_branches()] == ["point", "line", "circle", "arc", "spline", "ellipse"]
+    assert [_kind_of(b) for b in _entity_branches()] == ["point", "line", "circle", "arc", "spline", "ellipse", "text"]
 
 
-@pytest.mark.parametrize("kind", ["point", "line", "circle", "arc", "spline", "ellipse"])
+@pytest.mark.parametrize("kind", ["point", "line", "circle", "arc", "spline", "ellipse", "text"])
 def test_an_entity_with_just_the_required_keys_is_accepted(kind: str) -> None:
     branch = next(b for b in _entity_branches() if _kind_of(b) == kind)
     assert branch["additionalProperties"] is False

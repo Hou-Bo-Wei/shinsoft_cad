@@ -13,7 +13,7 @@ from shincad.kernel import references as refs
 from shincad.kernel.errors import KernelError
 from shincad.kernel.topology import list_edges, list_faces
 
-__all__ = ["MateReferenceError", "describe_ref", "entity_from_ref", "make_ref"]
+__all__ = ["MateReferenceError", "describe_ref", "edge_polyline", "entity_from_ref", "make_ref"]
 
 _KIND_TEXT = {"face": "面", "edge": "邊", "vertex": "頂點"}
 
@@ -153,3 +153,17 @@ def describe_ref(ref: MateRef, component_name: str | None = None) -> str:
     if component_name is None and ref.kind == "origin":
         return "組合件原點"
     return f"{owner}{labels[ref.kind]}"
+
+
+def edge_polyline(shape: cadquery.Shape, index: int, step: float = 1.0) -> "np.ndarray":
+    """The edge ``index`` of ``shape`` as a polyline (N, 3) in the part's own coordinates, for the 路徑 mate."""
+    import numpy as np
+
+    edge = shape.Edges()[index]
+    if edge.geomType() == "LINE":
+        ts = [0.0, 1.0]
+    else:
+        samples = min(max(int(edge.Length() / step) + 1, 24), 600)
+        ts = [i / samples for i in range(samples + 1)]
+    points = [edge.positionAt(t) for t in ts]
+    return np.array([[p.x, p.y, p.z] for p in points], dtype=float)
