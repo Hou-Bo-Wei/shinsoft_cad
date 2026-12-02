@@ -23,6 +23,7 @@ from shincad.sketch.curves import (
     Vec2,
 )
 from shincad.sketch.errors import SketchError
+from shincad.sketch import curve_ops, pcurve
 from shincad.sketch import spline as spl
 from shincad.sketch.model import Arc, Circle, Constraint, Ellipse, Line, Point, Sketch, Spline
 
@@ -131,17 +132,31 @@ class _Cut:
     cutter: str
 
 
-def _cutters(sketch: Sketch, entity_id: str, construction: bool) -> list[tuple[str, Curve]]:
-    out: list[tuple[str, Curve]] = []
+def _cutters(sketch: Sketch, entity_id: str, construction: bool) -> list[tuple[str, Curve | pcurve.PCurve]]:
+    """Geometry that can cut ``entity_id``: lines, circles and arcs as plain curves, splines and ellipses as ``PCurve``."""
+    out: list[tuple[str, Curve | pcurve.PCurve]] = []
     for other in sketch.entities.values():
         if isinstance(other, Point) or other.id == entity_id:
             continue
         if other.construction and not construction:
             continue
+        if isinstance(other, (Spline, Ellipse)):
+            try:
+                out.append((other.id, curve_ops.pcurve_of(sketch, other.id)))  # type: ignore[arg-type]
+            except SketchError:
+                pass
+            continue
         curve = curve_of(sketch, other.id)
         if curve is not None:
             out.append((other.id, curve))
     return out
+
+
+def _hits(curve: Curve, other: Curve | pcurve.PCurve, ext: bool = False) -> list[Vec2]:
+    """Crossings of a line / circle / arc with any cutter (``ext`` extends the line or arc)."""
+    if isinstance(other, pcurve.PCurve):
+        return curve_ops.crossings(curve, other, ext)
+    return cv.intersect(curve, other, ext_a=ext)
 
 
 def _cuts_of(sketch: Sketch, entity: Line | Circle | Arc, curve: Curve) -> list[_Cut]:
@@ -150,7 +165,7 @@ def _cuts_of(sketch: Sketch, entity: Line | Circle | Arc, curve: Curve) -> list[
     span = cv.param_span(curve)
     found: list[_Cut] = []
     for cutter_id, other in _cutters(sketch, entity.id, entity.construction):
-        for p in cv.intersect(curve, other):
+        for p in _hits(curve, other):
             t = cv.param_on(curve, p)
             if not isinstance(curve, Circ) and not (tol < t < span - tol):
                 continue
@@ -177,6 +192,8 @@ def _sample(curve: Curve, t0: float, t1: float) -> list[Vec2]:
 def trim_span(sketch: Sketch, entity_id: str, pos: Vec2) -> list[Vec2] | None:
     """The polyline that ``trim_at`` would remove (None when the trim is not possible)."""
     entity = sketch.entities.get(entity_id)
+    if isinstance(entity, (Spline, Ellipse)):
+        return curve_ops.trim_span_curved(sketch, entity_id, pos)
     if not isinstance(entity, (Line, Arc, Circle)):
         return None
     curve = curve_of(sketch, entity_id)
@@ -199,16 +216,32 @@ def trim_span(sketch: Sketch, entity_id: str, pos: Vec2) -> list[Vec2] | None:
     return _sample(curve, t0, t1)
 
 
+def _drop_self_point_on(sketch: Sketch) -> None:
+    """Remove "point on entity" relations whose point is a defining point of that entity (always true: only redundant)."""
+    for c in list(sketch.constraints):
+        if c.type != "point_on":
+            continue
+        target = sketch.entities.get(c.refs[1])
+        if target is not None and c.refs[0] in sketch.point_ids_of(target.id):
+            sketch.remove_constraint(c.id)
+
+
 def trim_at(sketch: Sketch, entity_id: str, pos: Vec2) -> str:
     """Trim the part of the entity near ``pos`` away, between the neighbouring crossings.
 
     Returns a short description ("刪除", "修剪"). An entity nobody crosses is deleted.
     """
+    what = _trim_at(sketch, entity_id, pos)
+    _drop_self_point_on(sketch)
+    return what
+
+
+def _trim_at(sketch: Sketch, entity_id: str, pos: Vec2) -> str:
     entity = sketch.get(entity_id)
     if isinstance(entity, Point):
         raise SketchError("點不能修剪")
     if isinstance(entity, (Spline, Ellipse)):
-        raise SketchError("雲形線與橢圓目前不能修剪（可選取後刪除，或改用點調整形狀）")
+        return curve_ops.trim_curved(sketch, entity_id, pos)
     curve = curve_of(sketch, entity_id)
     assert curve is not None
     cuts = _cuts_of(sketch, entity, curve)
@@ -317,10 +350,8 @@ def _trim_circle(sketch: Sketch, circle: Circle, curve: Circ, cuts: list[_Cut], 
 def extend_target(sketch: Sketch, entity_id: str, pos: Vec2) -> tuple[str, Vec2, str, Curve, bool]:
     """Where ``extend_at`` would take the end near ``pos``: (end point id, new position, cutter id, curve, at_end)."""
     entity = sketch.get(entity_id)
-    if isinstance(entity, (Spline, Ellipse)):
-        raise SketchError("雲形線與橢圓目前不能延伸")
     if not isinstance(entity, (Line, Arc)):
-        raise SketchError("只有直線與圓弧可以延伸")
+        raise SketchError("只有直線、圓弧、雲形線與部分橢圓可以延伸")
     curve = curve_of(sketch, entity_id)
     assert curve is not None
     tc = cv.closest_param(curve, pos)
@@ -332,7 +363,7 @@ def extend_target(sketch: Sketch, entity_id: str, pos: Vec2) -> tuple[str, Vec2,
     tol = cv.param_tolerance(curve)
     best: tuple[float, Vec2, str] | None = None
     for cutter_id, other in _cutters(sketch, entity_id, entity.construction):
-        for p in cv.intersect(curve, other, ext_a=True):
+        for p in _hits(curve, other, ext=True):
             t = cv.param_on(curve, p)
             if isinstance(curve, Seg):
                 gap = (t - 1.0) if at_end else -t
@@ -351,6 +382,8 @@ def extend_target(sketch: Sketch, entity_id: str, pos: Vec2) -> tuple[str, Vec2,
 
 def extend_span(sketch: Sketch, entity_id: str, pos: Vec2) -> list[Vec2] | None:
     """The stretch ``extend_at`` would add (None when nothing can be extended)."""
+    if isinstance(sketch.entities.get(entity_id), (Spline, Ellipse)):
+        return curve_ops.extend_span_curved(sketch, entity_id, pos)
     try:
         pid, target, _cutter, curve, at_end = extend_target(sketch, entity_id, pos)
     except SketchError:
@@ -368,6 +401,8 @@ def extend_span(sketch: Sketch, entity_id: str, pos: Vec2) -> list[Vec2] | None:
 def extend_at(sketch: Sketch, entity_id: str, pos: Vec2) -> str:
     """Extend the end of a line or arc nearest to ``pos`` to the first geometry it would meet."""
     entity = sketch.get(entity_id)
+    if isinstance(entity, (Spline, Ellipse)):
+        return curve_ops.extend_curved(sketch, entity_id, pos)
     pid, target, cutter_id, _curve, _at_end = extend_target(sketch, entity_id, pos)
     for c in list(sketch.constraints):
         if pid in c.refs and c.type != "horizontal" and c.type != "vertical":
@@ -552,11 +587,16 @@ def offset_entities(
     if distance <= 0.0:
         raise SketchError("偏移距離必須大於 0")
     members = [i for i in ids if isinstance(sketch.entities.get(i), (Line, Arc, Circle))]
-    if not members:
-        if any(isinstance(sketch.entities.get(i), (Spline, Ellipse)) for i in ids):
-            raise SketchError("雲形線與橢圓目前不支援偏移")
-        raise SketchError("請先選取要偏移的線、弧或圓")
+    curved = [i for i in ids if isinstance(sketch.entities.get(i), (Spline, Ellipse))]
+    if not members and not curved:
+        raise SketchError("請先選取要偏移的線、弧、圓、雲形線或橢圓")
     created: list[str] = []
+    if curved:
+        created.extend(
+            curve_ops.offset_curved(
+                sketch, curved, distance, side, reverse=reverse, bidirectional=bidirectional, construction=construction
+            )
+        )
     circles = [i for i in members if isinstance(sketch.get(i), Circle)]
     for circle_id in circles:
         circle = sketch.get(circle_id)

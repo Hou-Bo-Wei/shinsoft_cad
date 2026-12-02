@@ -21,7 +21,9 @@ Source records (all JSON-safe; ``type`` selects the kind):
 ``{"type": "sketch_entity", "feature": id, "entity": id}``  an entity of an earlier sketch
 
 Geometry is projected onto the sketch plane. ``("point", p)``, ``("line", a, b)``,
-``("circle", c, r)`` and ``("arc", c, s, e)`` (counterclockwise) are the 2D results.
+``("circle", c, r)`` and ``("arc", c, s, e)`` (counterclockwise) are the 2D results; a converted edge may also
+give ``("ellipse", centre, major end, minor end[, start, end])`` (an elliptical edge, or a circle seen at an
+angle) and ``("spline", points, closed)`` (a B-spline edge sampled at ``SPLINE_SAMPLES`` points).
 Planes and axes are infinite, so they become a long segment (``INFINITE_HALF_LENGTH``).
 """
 
@@ -39,7 +41,8 @@ from shincad.kernel.errors import KernelError
 from shincad.kernel.projection import project_edge
 from shincad.kernel.topology import list_edges
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
+from shincad.sketch import spline as spl
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
 from shincad.sketch.plane import SketchPlane
 
 Vec2 = tuple[float, float]
@@ -49,6 +52,8 @@ Geometry = tuple
 #: Planes and axes are drawn and measured as a segment this long on each side of the point nearest the origin.
 INFINITE_HALF_LENGTH = 500.0
 _PARALLEL_TOL = 1e-9
+#: Intervals a B-spline edge is sampled in when it becomes a linked spline.
+SPLINE_SAMPLES = 16
 _LEN_TOL = 1e-7
 _SAME_POINT_TOL = 1e-6
 _AXIS_DIRS: dict[str, Vec3] = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
@@ -126,7 +131,77 @@ def _shape_edge(env: ExternalEnv, spec: object) -> tuple[int, cadquery.Edge]:
     return index, env.shape.Edges()[index]  # type: ignore[union-attr]
 
 
-def _edge_geometry(plane: SketchPlane, edge: cadquery.Edge) -> Geometry:
+def _curved_edge_geometry(plane: SketchPlane, edge: cadquery.Edge) -> Geometry | None:
+    """An ellipse (also a tilted circle) or spline edge as ``("ellipse", ...)`` / ``("spline", ...)``; None when it is neither."""
+    kind = edge.geomType()
+    s3, e3 = edge.startPoint(), edge.endPoint()
+    start, end = plane.to_2d((s3.x, s3.y, s3.z)), plane.to_2d((e3.x, e3.y, e3.z))
+    is_full = math.dist(start, end) <= _LEN_TOL
+    if kind in ("ELLIPSE", "CIRCLE"):
+        adaptor = edge._geomAdaptor()
+        conic = adaptor.Ellipse() if kind == "ELLIPSE" else adaptor.Circle()
+        ra = float(conic.MajorRadius() if kind == "ELLIPSE" else conic.Radius())
+        rb = float(conic.MinorRadius() if kind == "ELLIPSE" else conic.Radius())
+        pos = conic.Position()
+        loc, xd, yd = conic.Location(), pos.XDirection(), pos.YDirection()
+        c3 = (loc.X(), loc.Y(), loc.Z())
+        c2 = plane.to_2d(c3)
+        a_vec = cv_sub(plane.to_2d((c3[0] + ra * xd.X(), c3[1] + ra * xd.Y(), c3[2] + ra * xd.Z())), c2)
+        b_vec = cv_sub(plane.to_2d((c3[0] + rb * yd.X(), c3[1] + rb * yd.Y(), c3[2] + rb * yd.Z())), c2)
+        t0 = 0.5 * math.atan2(2.0 * (a_vec[0] * b_vec[0] + a_vec[1] * b_vec[1]), a_vec[0] ** 2 + a_vec[1] ** 2 - b_vec[0] ** 2 - b_vec[1] ** 2)
+        ct, st = math.cos(t0), math.sin(t0)
+        major = (a_vec[0] * ct + b_vec[0] * st, a_vec[1] * ct + b_vec[1] * st)
+        minor = (-a_vec[0] * st + b_vec[0] * ct, -a_vec[1] * st + b_vec[1] * ct)
+        if math.hypot(*minor) > math.hypot(*major):
+            major, minor = minor, (-major[0], -major[1])
+        a, b = math.hypot(*major), math.hypot(*minor)
+        if a < _LEN_TOL or b < 1e-6 * a:
+            return None  # seen edge-on: it is a line
+        normal = (-major[1] / a, major[0] / a)
+        major_pt = (c2[0] + major[0], c2[1] + major[1])
+        minor_pt = (c2[0] + normal[0] * b, c2[1] + normal[1] * b)
+        if abs(a - b) <= 1e-9 * a:
+            return ("circle", c2, a) if is_full else _circle_arc_geometry(plane, edge, c2, start, end)
+        if is_full:
+            return ("ellipse", c2, major_pt, minor_pt)
+        geom = spl.EllipseGeom(c2, major_pt, minor_pt)
+        m3 = edge.positionAt(0.5)
+        mid = plane.to_2d((m3.x, m3.y, m3.z))
+        ts, tm, te = geom.param(start), geom.param(mid), geom.param(end)
+        if (tm - ts) % spl.TWO_PI > (te - ts) % spl.TWO_PI:  # runs clockwise: the partial ellipse counts counterclockwise
+            start, end = end, start
+        return ("ellipse", c2, major_pt, minor_pt, geom.point(geom.param(start)), geom.point(geom.param(end)))
+    if kind == "LINE":
+        return None
+    points: list[Vec2] = []
+    for k in range(SPLINE_SAMPLES + 1):
+        p3 = edge.positionAt(k / SPLINE_SAMPLES)
+        points.append(plane.to_2d((p3.x, p3.y, p3.z)))
+    if is_full:
+        points = points[:-1]
+    if any(math.dist(a, b) < _LEN_TOL for a, b in zip(points, points[1:])):
+        return None
+    ax, ay = points[0]
+    bx, by = points[-1] if not is_full else points[len(points) // 2]
+    length = math.hypot(bx - ax, by - ay)
+    if length > _LEN_TOL and all(abs((bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax)) / length < 1e-7 for p in points):
+        return None  # projects onto a straight line
+    return ("spline", tuple(points), is_full)
+
+
+def _circle_arc_geometry(plane: SketchPlane, edge: cadquery.Edge, centre: Vec2, start: Vec2, end: Vec2) -> Geometry:
+    m3 = edge.positionAt(0.5)
+    mid = plane.to_2d((m3.x, m3.y, m3.z))
+    cross = (start[0] - centre[0]) * (mid[1] - centre[1]) - (start[1] - centre[1]) * (mid[0] - centre[0])
+    return ("arc", centre, start, end) if cross > 0.0 else ("arc", centre, end, start)
+
+
+def cv_sub(a: Vec2, b: Vec2) -> Vec2:
+    return (a[0] - b[0], a[1] - b[1])
+
+
+def _edge_geometry(plane: SketchPlane, edge: cadquery.Edge, curved: bool = False) -> Geometry:
+    """The projected edge; ``curved`` also allows an ellipse / spline result (only converted entities take those)."""
     try:
         curves = project_edge(edge, plane)
     except KernelError as exc:
@@ -137,6 +212,10 @@ def _edge_geometry(plane: SketchPlane, edge: cadquery.Edge) -> Geometry:
         s3 = edge.startPoint()
         return ("point", plane.to_2d((s3.x, s3.y, s3.z)))
     if not exact:
+        if curved:
+            geometry = _curved_edge_geometry(plane, edge)
+            if geometry is not None:
+                return geometry
         raise ExternalReferenceError("這條邊線投影到草圖平面後不是直線、圓或圓弧，無法當作參照（可改選它的端點或圓心）")
     curve = curves[0]
     if curve[0] == "line":
@@ -218,7 +297,7 @@ def resolve_source(source: dict, plane: SketchPlane, env: ExternalEnv) -> Geomet
             _, origin, direction = env.ref_axis(source.get("feature"))
             return _segment_of_line(plane, origin, direction)
         if kind == "edge":
-            return _edge_geometry(plane, _shape_edge(env, source.get("ref"))[1])
+            return _edge_geometry(plane, _shape_edge(env, source.get("ref"))[1], curved=True)
         if kind == "vertex":
             near = source.get("near")
             _, edge = _shape_edge(env, source.get("edge"))
@@ -250,6 +329,11 @@ def entity_geometry(sketch: Sketch, entity_id: str) -> Geometry:
         return ("line", xy(entity.p1), xy(entity.p2))
     if isinstance(entity, Circle):
         return ("circle", xy(entity.center), entity.radius)
+    if isinstance(entity, Ellipse):
+        base = ("ellipse", xy(entity.center), xy(entity.major), xy(entity.minor))
+        return (*base, xy(entity.start), xy(entity.end)) if entity.partial else base
+    if isinstance(entity, Spline):
+        return ("spline", tuple(xy(p) for p in entity.points), entity.closed)
     assert isinstance(entity, Arc)
     return ("arc", xy(entity.center), xy(entity.start), xy(entity.end))
 
@@ -294,6 +378,19 @@ def refresh_externals(sketch: Sketch, env: ExternalEnv) -> list[str]:
         elif isinstance(entity, Circle):
             points[entity.center] = geometry[1]
             radii[eid] = geometry[2]
+        elif isinstance(entity, Ellipse):
+            if entity.partial != (len(geometry) > 4):
+                raise ExternalReferenceError(
+                    f"轉換圖元的來源「{label}」的形狀已改變（橢圓與部分橢圓互換），請刪除後重新轉換"
+                )
+            points[entity.center], points[entity.major], points[entity.minor] = geometry[1], geometry[2], geometry[3]
+            if entity.partial:
+                points[entity.start], points[entity.end] = geometry[4], geometry[5]
+        elif isinstance(entity, Spline):
+            if len(geometry[1]) != len(entity.points) or geometry[2] != entity.closed:
+                raise ExternalReferenceError(f"轉換圖元的來源「{label}」的形狀已改變（雲形線的取樣點數不同），請刪除後重新轉換")
+            for pid, pos in zip(entity.points, geometry[1]):
+                points[pid] = pos
         else:
             assert isinstance(entity, Arc)
             points[entity.center], points[entity.start], points[entity.end] = geometry[1], geometry[2], geometry[3]
@@ -326,12 +423,18 @@ def orient_line_for_point(sketch: Sketch, line_id: str, point_id: str) -> bool:
     return True
 
 
-_KIND_LABELS = {"point": "點", "line": "直線", "circle": "圓", "arc": "圓弧"}
+_KIND_LABELS = {"point": "點", "line": "直線", "circle": "圓", "arc": "圓弧", "ellipse": "橢圓", "spline": "雲形線"}
+
+
+def _flat(geometry: object) -> list[float]:
+    if isinstance(geometry, (tuple, list)):
+        return [c for item in geometry for c in _flat(item)]
+    return [float(geometry)] if not isinstance(geometry, str) else []
 
 
 def _same_geometry(a: Geometry, b: Geometry) -> bool:
-    flat = lambda g: [c for item in g[1:] for c in (item if isinstance(item, tuple) else (item,))]  # noqa: E731
-    return a[0] == b[0] and all(abs(x - y) < 1e-9 for x, y in zip(flat(a), flat(b)))
+    fa, fb = _flat(a[1:]), _flat(b[1:])
+    return a[0] == b[0] and len(fa) == len(fb) and all(abs(x - y) < 1e-9 for x, y in zip(fa, fb))
 
 
 # -- what the model offers to pick -------------------------------------------------------------------
@@ -521,13 +624,16 @@ def convert_sources_for_edge(shape: cadquery.Shape, plane: SketchPlane, index: i
     """Pair the projected ``curves`` of model edge ``index`` with the persistent source that keeps them linked.
 
     An edge that projects to exactly one line, circle or arc gets the ``edge`` source (and the geometry the
-    rebuild will find again); anything else (an ellipse seen at an angle, a spline) stays a plain copy.
+    rebuild will find again); an elliptical edge (or a circle seen at an angle) becomes a linked ellipse, a
+    B-spline edge a linked spline. Anything else stays a plain copy of line segments.
     """
-    if len(curves) == 1 and curves[0][0] in ("line", "circle", "arc"):
-        try:
-            geometry = _edge_geometry(plane, shape.Edges()[index])
-            if geometry[0] == curves[0][0]:
-                return [(geometry, _edge_source(shape, index))]
-        except (ExternalReferenceError, IndexError, KernelError, refs.StaleReferenceError):
-            pass
+    try:
+        geometry = _edge_geometry(plane, shape.Edges()[index], curved=True)
+    except (ExternalReferenceError, IndexError, KernelError, refs.StaleReferenceError):
+        return [(curve, None) for curve in curves]
+    try:
+        if geometry[0] in ("ellipse", "spline") or (len(curves) == 1 and geometry[0] == curves[0][0] in ("line", "circle", "arc")):
+            return [(geometry, _edge_source(shape, index))]
+    except (KernelError, refs.StaleReferenceError):
+        pass
     return [(curve, None) for curve in curves]

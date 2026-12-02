@@ -9,6 +9,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
+    QHeaderView,
     QSizePolicy,
     QToolButton,
     QComboBox,
@@ -21,13 +22,20 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from shincad.gui.icons import icon
 from shincad.gui.sketch.tools import Option, Tool
+from shincad.gui.sketch.relations import relation_label_for
 from shincad.gui.sketch.workspace import relation_label
+from shincad.sketch.model import Sketch
+
+#: Columns of the spline table: (row key, header). Weight and angle are the tangent handle (切線控制點) of the point.
+SPLINE_COLUMNS = (("x", "X"), ("y", "Y"), ("weight", "力度"), ("angle", "角度"))
 
 HINT_NO_SELECTION = "選取圖元後，可在下方加入限制條件。按住 Ctrl 可連續選取多個（含模型邊線、頂點、其他草圖）。"
 
@@ -38,6 +46,10 @@ FORM_FIELDS = {
     "circle": (("radius", "半徑", "mm"),),
     "arc": (("radius", "半徑", "mm"),),
     "point": (("x", "X", "mm"), ("y", "Y", "mm")),
+    "ellipse": (
+        ("cx", "中心 X", "mm"), ("cy", "中心 Y", "mm"), ("major", "長軸半徑", "mm"), ("minor", "短軸半徑", "mm"),
+        ("angle", "長軸角度", "度"),
+    ),
 }
 FORM_TITLES = {
     "line": "直線",
@@ -45,6 +57,7 @@ FORM_TITLES = {
     "circle": "圓",
     "arc": "圓弧",
     "point": "點",
+    "ellipse": "橢圓",
 }
 
 
@@ -63,6 +76,10 @@ class SketchPanel(QWidget):
     option_changed = Signal(str, object)
     #: A tool button was pressed: its key.
     action_invoked = Signal(str)
+    #: A cell of the spline table was edited: (spline id, point index, column key, new value).
+    spline_edited = Signal(str, int, str, float)
+    #: The 封閉 box of the spline form was toggled: (spline id, closed).
+    spline_closed_toggled = Signal(str, bool)
     #: The ✓ / ✗ at the top of the property manager.
     confirm_requested = Signal()
     cancel_requested = Signal()
@@ -113,6 +130,27 @@ class SketchPanel(QWidget):
         self._form_key: object = None
         self.fields: dict[str, QLineEdit] = {}
         self._evaluate: Callable[[str], float] = float
+
+        # the spline form: a table of its points (with the tangent weight and angle where it has a handle)
+        self.spline_box = QGroupBox("雲形線參數")
+        spline_layout = QVBoxLayout(self.spline_box)
+        self.spline_closed = QCheckBox("封閉的雲形線")
+        self.spline_closed.toggled.connect(self._on_spline_closed)
+        spline_layout.addWidget(self.spline_closed)
+        self.spline_table = QTableWidget(0, len(SPLINE_COLUMNS))
+        self.spline_table.setHorizontalHeaderLabels([label for _key, label in SPLINE_COLUMNS])
+        self.spline_table.setToolTip("X / Y（mm）移動通過點；力度與角度（度）屬於切線控制點（空白的格子輸入數字會自動加入控制點）")
+        self.spline_table.setMinimumHeight(140)
+        self.spline_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.spline_table.itemChanged.connect(self._on_spline_cell)
+        spline_layout.addWidget(self.spline_table)
+        self.spline_box.setVisible(False)
+        layout.addWidget(self.spline_box)
+        self._spline_key: object = None
+        self._spline_rows: list[dict] = []
+        self._filling_spline = False
+        #: The sketch whose entities the constraint list is about (lets 點在圖元上 be named after its target).
+        self.sketch_provider: Callable[[], Sketch | None] = lambda: None
 
         self.title_label = QLabel("加入限制條件")
         layout.addWidget(self.title_label)
@@ -277,6 +315,59 @@ class SketchPanel(QWidget):
             if name in values and not edit.hasFocus():
                 edit.setText(_number_text(values[name]))
 
+    # -- spline table ------------------------------------------------------------------------
+
+    def set_spline(self, spline_id: str | None, rows: list[dict], closed: bool = False) -> None:
+        """Show the table of a spline's points (None hides it); a cell being edited is left alone."""
+        if spline_id is None:
+            if self._spline_key is not None:
+                self._spline_key = None
+                self._spline_rows = []
+            self.spline_box.setVisible(False)
+            return
+        rebuild = spline_id != self._spline_key or len(rows) != self.spline_table.rowCount()
+        if not rebuild and rows == self._spline_rows and closed == self.spline_closed.isChecked():
+            self.spline_box.setVisible(True)
+            return
+        if not rebuild and self.spline_table.state() == QTableWidget.State.EditingState:
+            return
+        self._filling_spline = True
+        try:
+            self._spline_key = spline_id
+            self._spline_rows = [dict(row) for row in rows]
+            self.spline_closed.blockSignals(True)
+            self.spline_closed.setChecked(closed)
+            self.spline_closed.blockSignals(False)
+            if rebuild:
+                self.spline_table.setRowCount(len(rows))
+                self.spline_table.setVerticalHeaderLabels([str(i + 1) for i in range(len(rows))])
+            for r, row in enumerate(rows):
+                for c, (key, _label) in enumerate(SPLINE_COLUMNS):
+                    value = row.get(key)
+                    item = self.spline_table.item(r, c)
+                    if item is None:
+                        item = QTableWidgetItem()
+                        self.spline_table.setItem(r, c, item)
+                    item.setText("" if value is None else _number_text(float(value)))
+            self.spline_box.setVisible(True)
+        finally:
+            self._filling_spline = False
+
+    def _on_spline_cell(self, item: QTableWidgetItem) -> None:
+        if self._filling_spline or self._spline_key is None:
+            return
+        key = SPLINE_COLUMNS[item.column()][0]
+        try:
+            value = self._evaluate(item.text())
+        except ValueError as exc:
+            self.set_status(str(exc), problem=True)
+            return
+        self.spline_edited.emit(str(self._spline_key), item.row(), key, float(value))
+
+    def _on_spline_closed(self, checked: bool) -> None:
+        if self._spline_key is not None and not self._filling_spline:
+            self.spline_closed_toggled.emit(str(self._spline_key), checked)
+
     def _clear_form(self) -> None:
         while self.form_layout.rowCount():
             self.form_layout.removeRow(0)
@@ -303,8 +394,10 @@ class SketchPanel(QWidget):
 
     def set_constraints(self, items: list[tuple[str, tuple[str, ...]]], selected: int) -> None:
         self.list.clear()
+        sketch = self.sketch_provider()
         for name, refs in items:
-            item = QListWidgetItem(icon(name), relation_label(name))
+            label = relation_label_for(sketch, name, refs) if sketch is not None else relation_label(name)
+            item = QListWidgetItem(icon(name), label)
             item.setData(Qt.ItemDataRole.UserRole, (name, refs))
             self.list.addItem(item)
         if items:

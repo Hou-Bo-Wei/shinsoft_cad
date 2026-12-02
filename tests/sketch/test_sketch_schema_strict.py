@@ -233,10 +233,11 @@ _CONSTRAINT_ENTITIES = _POINTS + [
     {"kind": "arc", "id": "arc2", "center": "o", "start": "e", "end": "s", "construction": False},
     {"kind": "spline", "id": "spline1", "points": ["o", "s", "e"]},
     {"kind": "spline", "id": "spline2", "points": ["o", "q"]},
+    {"kind": "ellipse", "id": "ellipse1", "center": "o", "major": "s", "minor": "e"},
 ]
 _IDS = {
     kind: [e["id"] for e in _CONSTRAINT_ENTITIES if e["kind"] == kind]
-    for kind in ("point", "line", "circle", "arc", "spline")
+    for kind in ("point", "line", "circle", "arc", "spline", "ellipse")
 }
 
 

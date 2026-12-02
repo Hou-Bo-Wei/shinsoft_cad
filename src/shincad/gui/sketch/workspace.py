@@ -667,6 +667,119 @@ class SketchWorkspace:
             axis = self._x_axis_line()
             return self._set_dimension_in_place("angle", (line_id, axis), stored, None, False)
 
+    # -- splines and ellipses in the property manager ----------------------------------------
+
+    def spline_rows(self, spline_id: str) -> list[dict[str, float | None]]:
+        """The points of a spline for its table: x, y and (where it has a tangent handle) the weight and angle (度)."""
+        sketch = self.sketch
+        spline = sketch.get(spline_id)
+        assert isinstance(spline, Spline)
+        pts = [self._xy(p) for p in spline.points]
+        rows: list[dict[str, float | None]] = []
+        for index, point in enumerate(pts):
+            row: dict[str, float | None] = {"x": point[0], "y": point[1], "weight": None, "angle": None}
+            handle = spline.handle_of(index)
+            if handle:
+                h = self._xy(handle)
+                vec = (h[0] - point[0], h[1] - point[1])
+                try:
+                    scale = spl.handle_scale(pts, spline.closed, index)
+                except spl.SplineError:
+                    scale = 1.0
+                row["weight"] = math.hypot(*vec) / scale
+                row["angle"] = math.degrees(math.atan2(vec[1], vec[0])) % 360.0
+            rows.append(row)
+        return rows
+
+    def set_spline_value(self, spline_id: str, index: int, key: str, value: float) -> None:
+        """Type a value into the spline table: ``x`` / ``y`` of a point, or its tangent ``weight`` / ``angle``."""
+        spline = self.sketch.get(spline_id)
+        if not isinstance(spline, Spline):
+            raise SketchError(f"「{spline_id}」不是雲形線")
+        if key in ("x", "y"):
+            current = self._xy(spline.points[index])
+            self._reject_external([spline.points[index]])
+            self.move_point(spline.points[index], value if key == "x" else current[0], value if key == "y" else current[1])
+            return
+        if key not in ("weight", "angle"):
+            raise SketchError(f"雲形線表格沒有「{key}」欄")
+        if key == "weight" and value <= 0.0:
+            raise SketchError("切線力度必須大於 0")
+        self._reject_external([spline.points[index]])
+        if not spline.handle_of(index):
+            self.add_tangent_handle(spline_id, index)
+        spline = self.sketch.get(spline_id)
+        assert isinstance(spline, Spline)
+        handle = spline.handle_of(index)
+        pts = [self._xy(p) for p in spline.points]
+        base = pts[index]
+        h = self._xy(handle)
+        vec = (h[0] - base[0], h[1] - base[1])
+        scale = spl.handle_scale(pts, spline.closed, index)
+        weight = value if key == "weight" else math.hypot(*vec) / scale
+        angle = math.radians(value) if key == "angle" else math.atan2(vec[1], vec[0])
+        target = (base[0] + weight * scale * math.cos(angle), base[1] + weight * scale * math.sin(angle))
+        self.move_point(handle, target[0], target[1])
+
+    def set_spline_closed(self, spline_id: str, closed: bool) -> None:
+        with self.transaction(apply=False):
+            self.sketch.set_spline_closed(spline_id, closed)
+        self._forget_missing()
+
+    def ellipse_values(self, ellipse_id: str) -> dict[str, float]:
+        """Centre, radii and the angle of the major axis (度) of an ellipse, for its form."""
+        ellipse = self.sketch.get(ellipse_id)
+        assert isinstance(ellipse, Ellipse)
+        geom = self.sketch.ellipse_geometry(ellipse)
+        return {
+            "cx": geom.cx, "cy": geom.cy, "major": geom.a, "minor": geom.b,
+            "angle": math.degrees(math.atan2(geom.uy, geom.ux)) % 360.0,
+        }
+
+    def set_ellipse_value(
+        self, ellipse_id: str, key: str, value: float, ask_reference: Callable[[], bool] | None = None
+    ) -> None:
+        """Type a value into the ellipse form: centre ``cx`` / ``cy`` (moves the whole ellipse), ``major`` / ``minor`` radius or axis ``angle``."""
+        ellipse = self.sketch.get(ellipse_id)
+        assert isinstance(ellipse, Ellipse)
+        own = [ellipse.center, ellipse.major, ellipse.minor, *(p for p in (ellipse.start, ellipse.end) if p)]
+        self._reject_external(own)
+        values = self.ellipse_values(ellipse_id)
+        if key in ("cx", "cy"):
+            dx = value - values["cx"] if key == "cx" else 0.0
+            dy = value - values["cy"] if key == "cy" else 0.0
+            with self.transaction(anchor=ellipse.center):
+                self.sketch.set_geometry(points={pid: (self._xy(pid)[0] + dx, self._xy(pid)[1] + dy) for pid in own})
+            return
+        axis = ellipse.major_axis if key in ("major", "angle") else ellipse.minor_axis
+        if key in ("major", "minor"):
+            if value <= 0.0:
+                raise SketchError("橢圓的半徑必須大於 0")
+            if axis and isinstance(self.sketch.entities.get(axis), Line):
+                self.set_line_length(axis, value, ask_reference)
+                return
+            end = ellipse.major if key == "major" else ellipse.minor
+            c = self._xy(ellipse.center)
+            e = self._xy(end)
+            d = dist(c, e)
+            with self.transaction(anchor=ellipse.center):
+                self.sketch.set_geometry(points={end: (c[0] + (e[0] - c[0]) * value / d, c[1] + (e[1] - c[1]) * value / d)})
+            return
+        if key != "angle":
+            raise SketchError(f"橢圓表單沒有「{key}」欄")
+        if axis and isinstance(self.sketch.entities.get(axis), Line):
+            self.set_line_angle(axis, value)
+            return
+        c = self._xy(ellipse.center)
+        turn = math.radians(value - values["angle"])
+        ca, sa = math.cos(turn), math.sin(turn)
+        rotated = {}
+        for pid in own:
+            x, y = self._xy(pid)
+            rotated[pid] = (c[0] + (x - c[0]) * ca - (y - c[1]) * sa, c[1] + (x - c[0]) * sa + (y - c[1]) * ca)
+        with self.transaction(anchor=ellipse.center):
+            self.sketch.set_geometry(points=rotated)
+
     def _line_to_horizontal(self, line: Line, degrees: float) -> str:
         """An angle of 0 or 180 degrees from +X is not a dimension for the solver: it is 水平."""
         start = self._xy(line.p1)
@@ -908,7 +1021,7 @@ class SketchWorkspace:
                 ) <= tol:
                     target: str | None = entity_id
                 else:
-                    target = pick(self.sketch, pos, tol, ("line", "circle", "arc"))
+                    target = pick(self.sketch, pos, tol, ("line", "circle", "arc", "spline", "ellipse"))
                 if target is None:
                     continue
                 try:

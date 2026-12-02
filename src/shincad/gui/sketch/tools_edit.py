@@ -20,9 +20,9 @@ from shincad.gui.sketch.workspace import SketchWorkspace
 from shincad.sketch import curves as cv
 from shincad.sketch import ops
 from shincad.sketch.errors import SketchError
-from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
 
-CURVE_KINDS = ("line", "circle", "arc")
+CURVE_KINDS = ("line", "circle", "arc", "spline", "ellipse")
 
 
 def trial_polylines(ws: SketchWorkspace, fn: Callable[[Sketch], list[str] | None]) -> list[list[Vec2]]:
@@ -211,10 +211,10 @@ class ExtendTool(Tool):
 
     @property
     def prompt(self) -> str:
-        return "點選要延伸的直線或圓弧（靠近要延伸的那一端）"
+        return "點選要延伸的直線、圓弧、雲形線或部分橢圓（靠近要延伸的那一端）"
 
     def move(self, p: Pointer) -> None:
-        target = pick(self.ws.sketch, p.pos, p.tol, ("line", "arc"))
+        target = pick(self.ws.sketch, p.pos, p.tol, ("line", "arc", "spline", "ellipse"))
         self.ws.hover = target
         self._span = ops.extend_span(self.ws.sketch, target, p.pos) if target else None
 
@@ -228,7 +228,7 @@ class ExtendTool(Tool):
 
     def click(self, p: Pointer) -> None:
         self.message = ""
-        target = pick(self.ws.sketch, p.pos, p.tol, ("line", "arc"))
+        target = pick(self.ws.sketch, p.pos, p.tol, ("line", "arc", "spline", "ellipse"))
         if target is None:
             return
         try:
@@ -394,7 +394,7 @@ class OffsetTool(Tool):
         return "點選要偏移的圖元" if not self.source else "移動滑鼠決定偏移的方向，再點一下完成"
 
     def begin(self) -> None:
-        chosen = [i for i in self.ws.selection if isinstance(self.ws.sketch.entities.get(i), (Line, Arc, Circle))]
+        chosen = [i for i in self.ws.selection if isinstance(self.ws.sketch.entities.get(i), (Line, Arc, Circle, Spline, Ellipse))]
         if chosen:
             self.ws.selection = []
             self._set_source(chosen)
@@ -434,7 +434,7 @@ class OffsetTool(Tool):
     def move(self, p: Pointer) -> None:
         self.cursor = p.pos
         if not self.source:
-            self.ws.hover = pick(self.ws.sketch, p.pos, p.tol, ("line", "circle", "arc"))
+            self.ws.hover = pick(self.ws.sketch, p.pos, p.tol, CURVE_KINDS)
 
     def preview(self) -> list[list[Vec2]]:
         if not self.source or self.cursor is None:
@@ -445,7 +445,7 @@ class OffsetTool(Tool):
     def click(self, p: Pointer) -> None:
         self.message = ""
         if not self.source:
-            target = pick(self.ws.sketch, p.pos, p.tol, ("line", "circle", "arc"))
+            target = pick(self.ws.sketch, p.pos, p.tol, CURVE_KINDS)
             if target is not None:
                 self._set_source([target])
             return
@@ -892,7 +892,7 @@ class ConvertTool(Tool):
 
     @property
     def prompt(self) -> str:
-        return "點選要轉換的模型邊線（可多個），再按「轉換」；轉換出的直線／圓／圓弧會連動模型（在邊線上），可在右鍵選單「中斷連結」"
+        return "點選要轉換的模型邊線（可多個），再按「轉換」；轉換出的直線／圓／圓弧／橢圓／雲形線會連動模型（在邊線上），可在右鍵選單「中斷連結」"
 
     def actions(self) -> list[tuple[str, str]]:
         buttons: list[tuple[str, str]] = []

@@ -469,7 +469,11 @@ def test_distance_point_line():
     sk.add_constraint("distance", (dp, dl), 8.0)
     r = solve_sketch(sk)
     check_ok(sk, r, [("distance_pl", (dp, dl), 8.0, TOL)])
-    assert r.points[dp] == pytest.approx((5.0, -8.0))
+    assert r.points[dp] == pytest.approx((5.0, 8.0))  # stays on the side it was on (above the line)
+    below = sk.add_point(5.0, -3.0)
+    sk.add_constraint("distance", (below, dl), 8.0)
+    r = solve_sketch(sk)
+    assert r.status == "ok" and r.points[below] == pytest.approx((5.0, -8.0))
 
 
 # ---------------------------------------------------------------- angle

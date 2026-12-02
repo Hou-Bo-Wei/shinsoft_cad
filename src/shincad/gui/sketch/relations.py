@@ -28,9 +28,23 @@ _TOL = 1e-6
 _ZERO = 1e-9
 
 
+#: 「點在圖元上」 for a spline / an ellipse target.
+POINT_ON_LABELS = {"spline": "點在雲形線上", "ellipse": "點在橢圓上"}
+
+
 def relation_label(name: str) -> str:
     """The user-facing name of a constraint type or composite relation."""
     return COMPOSITE_RELATIONS.get(name) or CONSTRAINT_SPECS[name].label
+
+
+def relation_label_for(sketch: Sketch, name: str, refs: Iterable[str]) -> str:
+    """Like :func:`relation_label`, but a point on a spline / ellipse says so (點在雲形線上 / 點在橢圓上)."""
+    refs = list(refs)
+    if name == "point_on" and len(refs) == 2:
+        target = sketch.entities.get(refs[1])
+        if target is not None and target.kind in POINT_ON_LABELS:
+            return POINT_ON_LABELS[target.kind]
+    return relation_label(name)
 
 
 # -- typed values ------------------------------------------------------------------------------------

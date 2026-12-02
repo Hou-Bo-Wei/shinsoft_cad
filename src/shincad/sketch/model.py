@@ -363,7 +363,7 @@ CONSTRAINT_SPECS: Mapping[str, ConstraintSpec] = MappingProxyType({
     "coincident": _specs("重合", (("point", "point"),)),
     "point_on": _specs(
         "點在圖元上",
-        (("point", "line"), ("point", "circle"), ("point", "arc")),
+        (("point", "line"), ("point", "circle"), ("point", "arc"), ("point", "spline"), ("point", "ellipse")),
     ),
     "midpoint": _specs("中點", (("point", "line"),)),
     "horizontal": _specs("水平", (("line",), ("point", "point"))),
@@ -387,6 +387,9 @@ CONSTRAINT_SPECS: Mapping[str, ConstraintSpec] = MappingProxyType({
             ("spline", "arc"),
             ("arc", "spline"),
             ("spline", "spline"),
+            # ... or one that ends anywhere on a circle / arc / line (the end point must lie on it)
+            ("spline", "circle"),
+            ("circle", "spline"),
         ),
     ),
     "equal": _specs(
@@ -760,21 +763,22 @@ class Sketch:
         point = self._entities[pid]
         return (point.x, point.y)  # type: ignore[union-attr]
 
-    def spline_segments(self, spline: "Spline | str") -> list[spl.Bezier]:
-        """The cubic Bezier segments of a spline at its current point positions."""
+    def spline_segments(self, spline: "Spline | str", coords: Mapping[str, tuple[float, float]] | None = None) -> list[spl.Bezier]:
+        """The cubic Bezier segments of a spline at its current point positions (or at ``coords``, id -> (x, y))."""
         entity = self.get(spline) if isinstance(spline, str) else spline
         assert isinstance(entity, Spline)
+        xy_of = self._xy_of if coords is None else coords.__getitem__
         explicit = None
         if entity.tangents:
             explicit = []
             for pid, handle in zip(entity.points, entity.tangents):
                 if handle:
-                    p, h = self._xy_of(pid), self._xy_of(handle)
+                    p, h = xy_of(pid), xy_of(handle)
                     explicit.append((h[0] - p[0], h[1] - p[1]))
                 else:
                     explicit.append(None)
         try:
-            return spl.bezier_segments([self._xy_of(p) for p in entity.points], entity.closed, explicit)
+            return spl.bezier_segments([xy_of(p) for p in entity.points], entity.closed, explicit)
         except spl.SplineError as exc:
             raise SketchError(f"雲形線 {entity.id}：{exc}") from exc
 
@@ -873,6 +877,37 @@ class Sketch:
             self._restore_counters(snapshot)
             raise
         return handle
+
+    def set_spline_closed(self, spline_id: str, closed: bool) -> None:
+        """Open or close a spline (the last point joins the first one). Tangent relations at ends that stop being ends go."""
+        spline = self.get(spline_id)
+        if not isinstance(spline, Spline):
+            raise SketchError(f"「{spline_id}」不是雲形線")
+        if spline.closed == closed:
+            return
+        if closed and len(spline.points) < 3:
+            raise SketchError("封閉的雲形線至少要三個點")
+        if self.is_external(spline_id):
+            raise SketchError("連動的轉換圖元不能改成封閉／開放，請先中斷連結")
+        updated = replace(spline, closed=closed)
+        previous = self._entities[spline_id]
+        self._entities[spline_id] = updated
+        try:
+            self.spline_segments(updated)
+        except SketchError:
+            self._entities[spline_id] = previous
+            raise
+        if closed:
+            for cid, c in list(self._constraints.items()):
+                if c.type == "tangent" and spline_id in c.refs:
+                    del self._constraints[cid]
+        else:
+            for cid, c in list(self._constraints.items()):  # the closing segment is gone: relations still need their end
+                if c.type == "tangent" and spline_id in c.refs:
+                    try:
+                        self.spline_tangent_contacts(c.refs[0], c.refs[1])
+                    except SketchError:
+                        del self._constraints[cid]
 
     def add_ellipse(
         self, center: str, major: str, minor: str, *, start: str = "", end: str = "", axes: bool = True,
@@ -1240,7 +1275,9 @@ class Sketch:
 
         Returns ``(spline id, index of the touching through-point, other entity's touching point id)``
         for each spline of the pair; raises a Chinese ``SketchError`` when the spline end does not touch
-        an end of the other entity (a spline is only tangent at an end it shares).
+        the other entity. A spline end touches a line, an arc or a circle where it lies on it (a
+        "點在圖元上" relation or the same position); against another spline, or at the end of a line or
+        arc, it must share the end point.
         """
         out: list[tuple[str, int, str]] = []
         entities = [self._entities[first], self._entities[second]]
@@ -1259,8 +1296,10 @@ class Sketch:
                 if other.closed:
                     raise SketchError(f"封閉的雲形線 {other.id} 沒有端點，不能加相切")
                 candidates = [other.points[0], other.points[-1]]
+            elif isinstance(other, Circle):
+                candidates = []
             else:
-                raise SketchError(f"雲形線只能和直線、圓弧、雲形線相切，收到 {other.kind}")
+                raise SketchError(f"雲形線只能和直線、圓弧、圓、雲形線相切，收到 {other.kind}")
             found: tuple[int, str] | None = None
             for end in ends:
                 for cand in candidates:
@@ -1269,12 +1308,113 @@ class Sketch:
                         break
                 if found is not None:
                     break
+            if found is None and isinstance(other, (Line, Arc, Circle)):
+                for end in ends:  # the end lies somewhere on the other curve
+                    if self._point_on_entity(entity.points[end], other):
+                        found = (end, entity.points[end])
+                        break
             if found is None:
+                if isinstance(other, (Line, Arc, Circle)):
+                    raise SketchError(
+                        f"雲形線 {entity.id} 的端點要先落在 {other.id} 上（加上「點在圖元上」或「重合」限制條件），才能加入相切"
+                    )
                 raise SketchError(
                     f"雲形線 {entity.id} 的端點要先與 {other.id} 的端點重合（加上「重合」限制條件），才能加入相切"
                 )
             out.append((entity.id, found[0], found[1]))
         return out
+
+    def _point_on_entity(self, pid: str, entity: Entity) -> bool:
+        """Whether point ``pid`` lies on the line / arc / circle (geometrically, or through a point_on relation)."""
+        if any(c.type == "point_on" and c.refs == (pid, entity.id) for c in self._constraints.values()):
+            return True
+        px, py = self._xy_of(pid)
+        if isinstance(entity, Line):
+            ax, ay = self._xy_of(entity.p1)
+            bx, by = self._xy_of(entity.p2)
+            length = math.hypot(bx - ax, by - ay)
+            if length <= 0 or abs((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / length > 1e-6:
+                return False
+            along = ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / (length * length)
+            return -1e-9 <= along <= 1.0 + 1e-9
+        if isinstance(entity, (Circle, Arc)):
+            cx, cy = self._xy_of(entity.center)
+            if isinstance(entity, Circle):
+                radius = entity.radius
+            else:
+                sx, sy = self._xy_of(entity.start)
+                radius = math.hypot(sx - cx, sy - cy)
+            if abs(math.hypot(px - cx, py - cy) - radius) > 1e-6:
+                return False
+            if isinstance(entity, Circle):
+                return True
+            ex, ey = self._xy_of(entity.end)
+            a0 = math.atan2(sy - cy, sx - cx)
+            sweep = (math.atan2(ey - cy, ex - cx) - a0) % _TWO_PI
+            return (math.atan2(py - cy, px - cx) - a0) % _TWO_PI <= sweep + 1e-9
+        return False
+
+    def folded_tangent_handles(
+        self, first: str, second: str, coords: Mapping[str, tuple[float, float]] | None = None
+    ) -> list[tuple[str, str]]:
+        """Tangent handles of a spline tangent relation that point the wrong way: ``(handle id, through-point id)``.
+
+        Tangent means continuing in the same direction: at a joint the spline leaves in the direction the
+        other curve arrives from. Parallel / perpendicular handle lines do not know the direction, so a
+        solver result can put the handle on the far side and make the curve fold back (a cusp). Mirroring
+        such a handle through its through-point repairs it without breaking the relation.
+        """
+        xy_of = self._xy_of if coords is None else coords.__getitem__
+        try:
+            contacts = self.spline_tangent_contacts(first, second)
+        except SketchError:
+            return []
+
+        def outward(spline: Spline, index: int) -> tuple[float, float] | None:
+            """Direction pointing out of the spline's body at its end ``index`` (0 = first point)."""
+            handle = spline.handle_of(index)
+            if not handle:
+                return None
+            p, h = xy_of(spline.points[index]), xy_of(handle)
+            vec = (h[0] - p[0], h[1] - p[1])
+            return (-vec[0], -vec[1]) if index == 0 else vec
+
+        entities = {first: self._entities[first], second: self._entities[second]}
+        bad: list[tuple[str, str]] = []
+        if isinstance(entities[first], Spline) and isinstance(entities[second], Spline):
+            (id_a, end_a, _pa), (id_b, end_b, _pb) = contacts
+            ua, ub = outward(entities[id_a], end_a), outward(entities[id_b], end_b)  # type: ignore[arg-type]
+            if ua is not None and ub is not None and ua[0] * ub[0] + ua[1] * ub[1] > 1e-12:
+                sp = entities[second]
+                assert isinstance(sp, Spline)
+                end = end_b if id_b == second else end_a
+                bad.append((sp.handle_of(end), sp.points[end]))
+            return bad
+        spline_id, end, _other_point = contacts[0]
+        spline = entities[spline_id]
+        other = entities[second if spline_id == first else first]
+        assert isinstance(spline, Spline)
+        u = outward(spline, end)
+        if u is None:
+            return []
+        p = xy_of(spline.points[end])
+        away: tuple[float, float] | None = None  # direction pointing out of the other curve's body at the joint
+        if isinstance(other, Line):
+            a, b = xy_of(other.p1), xy_of(other.p2)
+            if self._points_touch(spline.points[end], other.p1):
+                away = (a[0] - b[0], a[1] - b[1])
+            elif self._points_touch(spline.points[end], other.p2):
+                away = (b[0] - a[0], b[1] - a[1])
+        elif isinstance(other, Arc):
+            c = xy_of(other.center)
+            radial = (p[0] - c[0], p[1] - c[1])
+            if self._points_touch(spline.points[end], other.start):
+                away = (radial[1], -radial[0])
+            elif self._points_touch(spline.points[end], other.end):
+                away = (-radial[1], radial[0])
+        if away is not None and u[0] * away[0] + u[1] * away[1] > 1e-12:
+            bad.append((spline.handle_of(end), spline.points[end]))
+        return bad
 
     def _points_touch(self, a: str, b: str) -> bool:
         if a == b:
@@ -1291,6 +1431,9 @@ class Sketch:
             return
         for spline_id, index, _other in self.spline_tangent_contacts(refs[0], refs[1]):
             self.add_tangent_handle(spline_id, index)
+        for handle, through in self.folded_tangent_handles(refs[0], refs[1]):  # start on the side the curve must leave
+            p, h = self._xy_of(through), self._xy_of(handle)
+            self.move_point(handle, 2.0 * p[0] - h[0], 2.0 * p[1] - h[1])
 
     def _register_constraint(self, constraint: Constraint) -> str:
         if constraint.id in self._entities or constraint.id in self._constraints:
@@ -1626,8 +1769,9 @@ class Sketch:
     def add_external(self, geometry: tuple, source: Mapping[str, Any], convert: bool = False) -> str:
         """Add a linked external reference and return the id of its entity.
 
-        ``geometry`` is ``("point", (x, y))``, ``("line", a, b)``, ``("circle", centre, r)`` or
-        ``("arc", centre, start, end)`` in sketch coordinates; the entity is a construction one,
+        ``geometry`` is ``("point", (x, y))``, ``("line", a, b)``, ``("circle", centre, r)``,
+        ``("arc", centre, start, end)``, ``("ellipse", centre, major end, minor end[, start, end])`` or
+        ``("spline", points, closed)`` in sketch coordinates; the entity is a construction one,
         fixed for the solver, and ``source`` (a JSON-safe dict, see ``sketch.external``) is how
         its position is found again at every rebuild. The same source gives the same entity.
 
@@ -1660,6 +1804,17 @@ class Sketch:
                 end = self.add_point(*geometry[3])
                 eid = self.add_arc(center, start, end, construction=construction)
                 added += [eid, center, start, end]
+            elif kind == "ellipse":
+                ids = [self.add_point(*xy) for xy in geometry[1:]]
+                added += ids
+                eid = self.add_ellipse(
+                    *ids[:3], start=ids[3] if len(ids) > 3 else "", end=ids[4] if len(ids) > 3 else "",
+                    axes=False, construction=construction,
+                )
+                added.append(eid)
+            elif kind == "spline":
+                eid, point_ids = self.add_spline_xy(geometry[1], bool(geometry[2]), construction)
+                added += [eid, *point_ids]
             else:
                 raise SketchError(f"未知的外部參考幾何：{_short_repr(kind)}")
         except SketchError:

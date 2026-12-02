@@ -33,13 +33,14 @@ from shincad.gui.sketch.render import SketchRenderer
 from shincad.gui.sketch.panel import FORM_TITLES, SketchPanel
 from shincad.gui.sketch.tools import LineTool, Pointer, SelectTool, Tool, edit_dimension, make_tool
 from shincad.gui.sketch.tools_edit import ConvertContext, ConvertItem
+from shincad.gui.sketch.relations import relation_label_for
 from shincad.gui.sketch.workspace import SketchWorkspace, relation_label
 from shincad.kernel import projection
 from shincad.kernel import references as refs
 from shincad.sketch import external, ops
 from shincad.sketch.errors import SketchError
 from shincad.sketch.features import effective_sketch_data, external_env_for_part
-from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
+from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Sketch, Spline
 from shincad.sketch.plane import SketchPlane
 
 #: Pixels within which the pointer snaps to / hits an entity.
@@ -221,6 +222,9 @@ class SketchEditor(QObject):
         self.panel = SketchPanel()
         self.panel.constraint_chosen.connect(self._add_constraint)
         self.panel.property_entered.connect(self._on_property_entered)
+        self.panel.spline_edited.connect(self._on_spline_edited)
+        self.panel.spline_closed_toggled.connect(self._on_spline_closed)
+        self.panel.sketch_provider = lambda: self.ws.sketch if self.ws is not None else None
         self.panel.set_evaluator(self._evaluate_number)
         self.panel.option_changed.connect(self._on_tool_option)
         self.panel.action_invoked.connect(self._on_tool_action)
@@ -806,7 +810,7 @@ class SketchEditor(QObject):
             found = ws.applicable_constraints(entities)
             for name, refs in found:
                 constraints.addAction(
-                    icon(name), relation_label(name), lambda n=name, r=refs: self._add_constraint(n, r)
+                    icon(name), relation_label_for(ws.sketch, name, refs), lambda n=name, r=refs: self._add_constraint(n, r)
                 )
             constraints.setEnabled(bool(found))
             menu.addAction(self.construction_action)
@@ -1098,14 +1102,27 @@ class SketchEditor(QObject):
         if isinstance(tool, LineTool) and tool.busy:
             live = tool.live()
             if live is not None:
+                self.panel.set_spline(None, [])
                 self.panel.set_properties("drawing_line", "drawing", {"length": live[0], "angle": live[1]})
                 return
         selected_constraints = [i for i in ws.selection if i not in ws.sketch.entities]
         if len(entities) != 1 or selected_constraints:
+            self.panel.set_spline(None, [])
             self.panel.set_properties(None, None, {})
             return
         entity = ws.sketch.get(entities[0])
         sketch = ws.sketch
+        if isinstance(entity, Spline):
+            self.panel.set_properties(None, None, {})
+            self.panel.set_spline(entity.id, ws.spline_rows(entity.id), entity.closed)
+            return
+        self.panel.set_spline(None, [])
+        if isinstance(entity, Ellipse):
+            try:
+                self.panel.set_properties("ellipse", entity.id, ws.ellipse_values(entity.id))
+            except SketchError:
+                self.panel.set_properties(None, None, {})
+            return
         if isinstance(entity, Line):
             a, b = sketch.get(entity.p1), sketch.get(entity.p2)
             values = {
@@ -1128,9 +1145,13 @@ class SketchEditor(QObject):
             self.panel.set_title(
                 TOOL_INFO[tool.name][0] if tool.name in TOOL_INFO else tool.label, tool.name if tool.name in self.tool_actions else "sketch"
             )
-        elif self.panel.form_mode in ("line", "circle", "arc", "point"):
+        elif self.panel.form_mode in ("line", "circle", "arc", "point", "ellipse"):
             mode = self.panel.form_mode
-            self.panel.set_title(FORM_TITLES[mode], {"line": "line", "circle": "circle", "arc": "arc", "point": "point"}[mode])
+            self.panel.set_title(
+                FORM_TITLES[mode], {"line": "line", "circle": "circle", "arc": "arc", "point": "point", "ellipse": "ellipse"}[mode]
+            )
+        elif self.panel.spline_box.isVisible():
+            self.panel.set_title("雲形線", "spline")
         elif len(entities) >= 2:
             self.panel.set_title("加入限制條件", "add_constraint")
         else:
@@ -1173,6 +1194,32 @@ class SketchEditor(QObject):
                     self._message("已取消：此尺寸會使草圖過度定義")
             elif mode == "point":
                 ws.move_point(target, values["x"], values["y"])
+            elif mode == "ellipse":
+                ws.set_ellipse_value(target, key, values[key], lambda: self.ask_reference())
+                if ws.message:
+                    self._message(ws.message)
+        except SketchError as exc:
+            self._message(str(exc))
+        self._panel_key = None
+        self.refresh()
+
+    def _on_spline_edited(self, spline_id: str, index: int, key: str, value: float) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            ws.set_spline_value(spline_id, index, key, value)
+        except SketchError as exc:
+            self._message(str(exc))
+        self._panel_key = None
+        self.refresh()
+
+    def _on_spline_closed(self, spline_id: str, closed: bool) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            ws.set_spline_closed(spline_id, closed)
         except SketchError as exc:
             self._message(str(exc))
         self._panel_key = None

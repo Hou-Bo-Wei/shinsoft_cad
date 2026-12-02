@@ -231,18 +231,17 @@ def test_ellipse_roundtrip_and_copy_and_mirror():
     assert any(isinstance(sketch.get(i), Ellipse) for i in mirrored)
 
 
-def test_trim_extend_offset_say_why_instead_of_crashing():
+def test_trim_extend_offset_of_splines_and_ellipses_work_since_wave_s_and_still_explain_failures():
     sketch = _top()
     sid, _ = sketch.add_spline_xy([(0, 0), (10, 5), (20, 0)])
     eid = sketch.add_ellipse_xy((0, 30), (20, 30), (0, 40))
-    for call in (
-        lambda: ops.trim_at(sketch, sid, (10, 5)),
-        lambda: ops.trim_at(sketch, eid, (20, 30)),
-        lambda: ops.extend_at(sketch, sid, (0, 0)),
-        lambda: ops.offset_entities(sketch, [sid], 2.0, (10, 8)),
-    ):
-        with pytest.raises(SketchError, match="雲形線與橢圓"):
-            call()
+    with pytest.raises(SketchError, match="沒有可以接觸"):  # nothing to extend to
+        ops.extend_at(sketch, sid, (0, 0))
+    with pytest.raises(SketchError, match="沒有端點"):  # a whole ellipse has no ends
+        ops.extend_at(sketch, eid, (20, 30))
+    assert len(ops.offset_entities(sketch, [sid], 2.0, (10, 8))) == 1
+    assert ops.trim_at(sketch, sid, (10, 5)) == "刪除"  # nobody crosses it: it goes whole
+    assert ops.trim_at(sketch, eid, (20, 30)) == "刪除"
 
 
 # -- profiles and features -----------------------------------------------------------------------

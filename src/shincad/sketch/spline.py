@@ -207,6 +207,11 @@ def closest_on_polyline(poly: Sequence[Vec2], pos: Vec2) -> tuple[float, Vec2]:
     return best
 
 
+def handle_scale(points: Sequence[Vec2], closed: bool, index: int) -> float:
+    """What a handle vector at ``index`` is measured against: a handle of exactly this length is "weight 1"."""
+    return _reference_length(_chords(points, closed), index, closed)
+
+
 def natural_handle(points: Sequence[Vec2], closed: bool, index: int) -> Vec2:
     """A handle vector (point -> handle) that reproduces the automatic tangent at ``index``."""
     tangent = spline_tangents(points, closed)[index]
