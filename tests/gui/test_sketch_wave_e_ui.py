@@ -149,7 +149,10 @@ def test_feature_tab_follows_the_solidworks_order_with_drop_downs(window):
     assert fillet is not None and fillet.actions == (window.fillet_action, window.chamfer_action)
     assert manager.button_for(window.chamfer_action) is manager.button_for(window.fillet_action)
     pattern = manager.group_of(window.linear_pattern_action)
-    assert pattern.actions == (window.linear_pattern_action, window.circular_pattern_action, window.mirror_action)
+    assert pattern.actions == (
+        window.linear_pattern_action, window.circular_pattern_action, window.curve_pattern_action,
+        window.sketch_pattern_action, window.mirror_action,
+    )
     # 參考幾何 is a button of its own with a drop-down of 基準面 and 基準軸
     reference = manager.button_for(window.ref_plane_action)
     assert reference.text() == "參考幾何" and reference.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup
@@ -167,7 +170,7 @@ def test_feature_tab_follows_the_solidworks_order_with_drop_downs(window):
     assert len(texts) == len(set(texts))
     expected = [
         "伸長填料/基材", "旋轉填料/基材", "掃出填料/基材", "疊層拉伸填料/基材", "伸長除料", "異型孔精靈",
-        "旋轉除料", "掃出除料", "疊層拉伸除料", "圓角", "倒角", "直線複製排列", "環狀複製排列", "鏡射", "拔模", "薄殼",
+        "旋轉除料", "掃出除料", "疊層拉伸除料", "圓角", "倒角", "直線複製排列", "環狀複製排列", "曲線導出複製排列", "草圖導出複製排列", "鏡射", "拔模", "薄殼",
         "基準面", "基準軸",
     ]
     assert texts == expected
