@@ -47,10 +47,11 @@ def test_command_flags_default_off_and_feature_add_offers_variants() -> None:
     assert spec.touches_files is False and spec.feature_type_variants is False
     registry = default_registry()
     assert registry.get("feature_add").feature_type_variants
-    # the routing import/export commands read and write files, so the assistant never sees them
+    # routing import/export and drawing DXF export read and write files, so the assistant never sees them
     file_commands = {s.name for s in registry.specs() if s.touches_files}
     assert file_commands <= {
         "wire_fromto_import_file", "wire_fromto_export", "wire_list_export", "harness_flatten_export",
+        "drawing_export_dxf",
     }
 
 
