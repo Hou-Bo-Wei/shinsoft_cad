@@ -113,7 +113,7 @@
 | M4-3 | 圓角、倒角 | 完成（Wave C） |
 | M4-4 | 孔（直／柱／錐孔）、薄殼、拔模 | 完成（Wave C） |
 | M4-5 | 線性／環狀複製排列、鏡射 | 完成（Wave D） |
-| M4-6 | 掃出、疊層拉伸 | 完成（Wave D；無引導線／相切） |
+| M4-6 | 掃出、疊層拉伸 | 完成（Wave D；引導線、扭轉、相切、薄壁於 Wave T） |
 | M4-7 | 參考幾何（基準面、基準軸） | 完成（Wave A） |
 | M5-1～5-3 | Claude 連線層、金鑰加密、對話建模迴圈 | 完成（未用真 API 驗證） |
 | M5-4a | AI 助手設定視窗 | 完成 |
@@ -123,10 +123,21 @@
 | Wave L | 組合件 AI 面板、草圖圓弧條件尺寸、電氣佈線（連接點／佈線點、電線庫、佈線、電線指派、從／至清單、電線清單與攤平佈線輸出） | 完成（見 Wave L 備忘的限制） |
 | Wave O | 草圖：雲形線、橢圓／部分橢圓、連動的轉換圖元（在邊線上、中斷連結）、AI 草圖 schema 加入 spline／ellipse | 完成（見 Wave O 備忘） |
 | Wave P | 佈線即時跟隨（拖曳零組件／經過點）、自動佈線避開零組件、從清單選連接點 | 完成（見 Wave P 備忘） |
+| Wave T | 零件特徵缺口：掃出／疊層拉伸引導線與端點相切、掃出扭轉與開放輪廓薄壁、曲線導出／草圖導出複製排列、圓角（變動半徑／面圓角／完整圓角）、開放輪廓薄壁伸長／旋轉、斜向穿透切除、圓柱面上的孔、旋轉軸可選草圖中任一直線 | 完成（見 Wave T 備忘） |
 | M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；Wave R 加上邊線錨點、DXF DIMENSION 實體、AI 面板、偏移剖面、自動排開標註；見備忘的限制） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave T 實作備忘（零件特徵缺口）
+- **掃出**（`sketch/sweep_features.py`、`kernel/sweep.py`）：新參數 `orientation`（follow_path／keep_normal／twist）、`twist_angle`、`guides`（最多 2 條草圖）、薄壁（開放輪廓＝帶狀）。有引導線或扭轉時走 `sweep_sections`（沿路徑取 12～90 個截面，旋轉最小化座標系，1 條引導線＝相似變換、2 條＝線性映射，再疊層拉伸）；路徑需 G1 平滑。
+- **疊層拉伸**（`kernel/loft.py`，新）：`guides`、`start/end_tangency`（none／normal／direction／face）＋`*_direction`／`*_faces`／`*_length`（≤2.5）。引導線時輪廓先取樣並配對（循環位移／反向）；邊數不同只有在沒有引導線時可行。
+- **複製排列**（`sketch/pattern_features.py`，新）：`curve_pattern`（草圖或邊、count、equal_spacing／spacing、align_to_source／follow_curve、reverse、skip）與 `sketch_pattern`（草圖點與圓／弧／橢圓圓心，reference＝centroid／origin／point）；原件在曲線離種子最近的端點。
+- **圓角**（`kernel/solid_ops.py`）：`fillet_type` constant／variable（`radii` 每個頂點一個，順序＝字典序較小端點先，`reverse` 反轉）／face（`faces`＋`faces2`）／full（兩側面＋`center_face`，半徑＝間距/2×(1−1e-6)）。變動圓角中間的半徑律不是嚴格線性（與線性解析值差約 2%）。
+- **伸長／旋轉／孔**：開放輪廓薄壁（inside／outside／mid）、斜向穿透（`extrude_faces(inclined=True)`，沿方向量長度）、孔可放在圓柱面（`points` 為 [x,y,z] 世界座標，投影到曲面沿內法線鑽）、旋轉軸 `{"kind":"sketch_line","line":id}`（屬性面板在軸欄位下有草圖直線下拉）。
+- GUI：屬性面板條件式欄位、`radii`／方向數值欄、特徵樹圖示、指令列兩顆新鈕（與直線複製排列同組）、引導／排列草圖不再另外畫線。
+- 測試：`tests/kernel/test_wave_t_solid_ops.py`（16）、`tests/core/test_wave_t_features.py`（29）、`tests/gui/test_wave_t_ui.py`（10，真實 Qt）；`tests/llm/test_assistant_tools.py` 的 selector 白名單加入 curve_pattern、loft。探測 `build/probe_wave_t.py`，截圖 `build/waveT_*.png`。
+- **沒做／限制**：中心線疊層拉伸；面圓角只支援相鄰面組（不橋接間隙）；完整圓角只支援平行平面側面；疊層拉伸引導線需邊數相同；面相切用每個取樣點的方向、轉角處取平均；旋轉軸只能從表單清單選（不能在 3D 直接點草圖線）；曲線／草圖導出複製排列與既有複製排列一樣重播特徵增減的材料。
 
 ### Wave N 實作備忘（工程圖尺寸升級）
 - **模型項目**（`drawing/feature_dims.py`，由 `model_items.model_dimensions` 呼叫）：用 `Part.traces`（特徵前後形狀）找出特徵做了什麼——孔取「移除的實體」的重心當孔中心（所以孔排列／鏡射的副本也算，`4X` 前綴＝實例數），圓角找新出現的圓柱面、倒角找新出現的平面（只認平面倒角）、薄殼找開口面的環形面、拔模找拔模後的平面。新增尺寸型別 `callout`（引線＋多行文字；`annotate._callout`），`DIM_TYPES`／`dimension_add` 的 enum 不變（AI 只能經 `dimension_import_model` 產生）。每個特徵只放在**第一個**同時「看得到真實大小」且「在 HLR 可見線裡找得到對應圓／弧／線」的視圖（`once=True`；草圖尺寸與拉伸深度維持舊行為：每個符合平面的視圖都放）。旋轉角度只處理單向、<180°、軸為草圖線；`edge_distance` 轉成對齊／水平／垂直尺寸（圓用最近／最遠邊或圓心）。

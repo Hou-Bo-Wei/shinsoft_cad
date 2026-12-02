@@ -27,6 +27,8 @@ __all__ = [
     "apply_copies",
     "circular_placements",
     "copy_bodies",
+    "curve_placements",
+    "point_placements",
     "face_owner",
     "feature_delta",
     "linear_placements",
@@ -208,6 +210,102 @@ def circular_placements(
         placements.append(
             Placement(f"第 {i} 個副本", lambda s, a=step * i: rotated(s, point, unit, a))  # type: ignore[arg-type]
         )
+    return placements
+
+
+def _turn_between(a: Vec3, b: Vec3) -> tuple[Vec3, float] | None:
+    """(axis, degrees) of the smallest rotation taking unit ``a`` onto unit ``b``; None when they agree."""
+    axis = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    sine = math.sqrt(sum(c * c for c in axis))
+    cosine = sum(x * y for x, y in zip(a, b))
+    if sine < 1e-9:
+        if cosine > 0.0:
+            return None
+        helper = (1.0, 0.0, 0.0) if abs(a[0]) < 0.9 else (0.0, 1.0, 0.0)
+        axis = (a[1] * helper[2] - a[2] * helper[1], a[2] * helper[0] - a[0] * helper[2], a[0] * helper[1] - a[1] * helper[0])
+        return _unit(axis, "旋轉軸"), 180.0
+    return (axis[0] / sine, axis[1] / sine, axis[2] / sine), math.degrees(math.atan2(sine, cosine))
+
+
+def curve_placements(
+    curve: cadquery.Wire,
+    count: int,
+    *,
+    equal_spacing: bool = True,
+    spacing: float = 0.0,
+    follow_curve: bool = False,
+    reverse: bool = False,
+    skip: Sequence[int] = (),
+) -> list[Placement]:
+    """Copies along a curve; the original counts as sitting at the curve's start.
+
+    ``equal_spacing``: ``count`` instances spread over the whole length (both ends of an open curve
+    included, a closed curve evenly all round); otherwise ``spacing`` mm of curve length apart.
+    ``follow_curve`` turns each copy with the curve's tangent, otherwise copies keep the original's
+    orientation (aligned to the source). ``reverse`` runs the curve the other way.
+    """
+    from shincad.kernel.sweep import _Curve  # the sampler of wires used by the sweeps
+
+    if count < 2:
+        raise KernelError("實例總數至少要 2 個（原件加至少一個副本）")
+    if count > MAX_INSTANCES:
+        raise KernelError(f"副本總數 {count} 超過上限 {MAX_INSTANCES}")
+    wire = cadquery.Wire(curve.wrapped.Reversed()) if reverse else curve
+    sampler = _Curve(wire)
+    length = sampler.length
+    if length < 1e-9:
+        raise KernelError("曲線長度為零，無法沿它複製排列")
+    closed = wire.IsClosed()
+    if equal_spacing:
+        fractions = [i / count if closed else i / (count - 1) for i in range(count)]
+    else:
+        if not spacing > 0.0:
+            raise KernelError("間距必須是正數")
+        fractions = [i * spacing / length for i in range(count)]
+        limit = 1.0 - 1e-9 if closed else 1.0 + 1e-9
+        if fractions[-1] > limit:
+            fit = int(math.floor(length / spacing + 1e-9)) + (0 if closed else 1)
+            raise KernelError(f"曲線長 {length:.4g} mm，間距 {spacing:g} mm 最多只放得下 {fit} 個實例（含原件），請減少實例數或間距")
+    skipped = set()
+    for i in skip:
+        if isinstance(i, (list, tuple)):
+            i = i[0]
+        if i == 0:
+            raise KernelError("原件不能跳過（序號 0 是原件本身）")
+        if not 0 < i < count:
+            raise KernelError(f"要跳過的副本序號 {i} 超出範圍（1～{count - 1}）")
+        skipped.add(i)
+    start, start_tangent = sampler.at(0.0)
+    placements: list[Placement] = []
+    for i in range(1, count):
+        if i in skipped:
+            continue
+        position, tangent = sampler.at(min(fractions[i], 1.0))
+        turn = _turn_between(start_tangent, tangent) if follow_curve else None
+
+        def move(shape: cadquery.Shape, p=position, t=turn) -> cadquery.Shape:  # type: ignore[no-untyped-def]
+            moved = shape.translate(cadquery.Vector(-start[0], -start[1], -start[2]))
+            if t is not None:
+                moved = rotated(moved, (0.0, 0.0, 0.0), t[0], t[1])
+            return moved.translate(cadquery.Vector(*p))
+
+        placements.append(Placement(f"第 {i} 個副本", move))
+    return placements
+
+
+def point_placements(points: Sequence[Vec3], reference: Vec3, tolerance: float = 1e-6) -> list[Placement]:
+    """One copy per point: the shape moves so that ``reference`` lands on the point.
+
+    A point on top of ``reference`` is where the original already is and is left out.
+    """
+    placements: list[Placement] = []
+    for index, point in enumerate(points, start=1):
+        offset = (point[0] - reference[0], point[1] - reference[1], point[2] - reference[2])
+        if math.sqrt(sum(c * c for c in offset)) <= tolerance:
+            continue
+        placements.append(Placement(f"第 {index} 個點的副本", lambda s, o=offset: translated(s, o)))  # type: ignore[arg-type]
+    if len(placements) > MAX_INSTANCES:
+        raise KernelError(f"副本總數 {len(placements)} 超過上限 {MAX_INSTANCES}")
     return placements
 
 

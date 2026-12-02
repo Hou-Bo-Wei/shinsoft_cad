@@ -61,6 +61,8 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
     return {
         "linear_pattern": "pattern_linear",
         "circular_pattern": "pattern_circular",
+        "curve_pattern": "pattern_curve",
+        "sketch_pattern": "pattern_sketch",
         "mirror": "mirror",
         "sketch": "sketch",
         "ref_plane": "ref_plane",

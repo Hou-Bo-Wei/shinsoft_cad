@@ -32,6 +32,8 @@ PARAM_SPECS: dict[str, tuple[tuple[str, str, str, bool], ...]] = {
     "hole": (("diameter", "Ø", "mm", False), ("depth", "", "mm", False)),
     "linear_pattern": (("spacing", "", "mm", False), ("count", "×", "", True), ("spacing2", "", "mm", False)),
     "circular_pattern": (("angle", "", "度", False), ("count", "×", "", True)),
+    "curve_pattern": (("spacing", "", "mm", False), ("count", "×", "", True)),
+    "sweep": (("twist_angle", "", "度", False), ("thin_thickness", "", "mm", False)),
     "ref_plane": (("offset", "", "mm", False), ("angle", "", "度", False)),
 }
 

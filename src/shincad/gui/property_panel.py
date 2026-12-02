@@ -32,6 +32,8 @@ from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import feature_icon_name, type_label
 from shincad.gui.icons import icon
 from shincad.gui.selection import Pick, SelectionModel, reference_from_pick
+from shincad.sketch.features import effective_sketch_data
+from shincad.sketch.model import Sketch
 
 _UNSET = object()
 
@@ -107,6 +109,20 @@ KEY_LABELS = {
     "pins": "腳位（逗號分隔）",
     "stub": "出線直行長度 (mm)",
     "inner_diameter": "線夾內徑 (mm)",
+    "fillet_type": "圓角種類",
+    "radii": "各頂點半徑 (mm，逗號分隔)",
+    "faces2": "第二組面",
+    "center_face": "中間面",
+    "twist_angle": "扭轉角度 (°)",
+    "guides": "引導曲線",
+    "start_direction": "起始方向向量 (x, y, z)",
+    "end_direction": "結束方向向量 (x, y, z)",
+    "start_faces": "起始相切的面",
+    "end_faces": "結束相切的面",
+    "start_length": "起始相切長度",
+    "end_length": "結束相切長度",
+    "reference": "參考點",
+    "reference_point": "參考點座標 (x, y, z)",
 }
 #: Labels that differ from ``KEY_LABELS`` for one feature type.
 LABEL_OVERRIDES = {
@@ -114,8 +130,8 @@ LABEL_OVERRIDES = {
     ("revolve", "axis"): "旋轉軸",
     ("revolve", "angle"): "旋轉角度 (°)",
     ("fillet", "radius"): "圓角半徑 (mm)",
-    ("hole", "face"): "孔所在的平面",
-    ("hole", "points"): "孔位置 (u, v)",
+    ("hole", "face"): "孔所在的面",
+    ("hole", "points"): "孔位置（平面 u, v；曲面 x, y, z）",
     ("hole", "depth"): "孔深 (mm)",
     ("chamfer", "angle"): "角度 (°)",
     ("chamfer", "flip"): "改量另一面",
@@ -125,6 +141,14 @@ LABEL_OVERRIDES = {
     ("circular_pattern", "axis"): "旋轉軸",
     ("circular_pattern", "angle"): "角度 (°)",
     ("circular_pattern", "reverse"): "反轉方向",
+    ("curve_pattern", "sketch"): "曲線草圖",
+    ("curve_pattern", "edges"): "曲線（模型的邊）",
+    ("curve_pattern", "orientation"): "實例方向",
+    ("curve_pattern", "reverse"): "從另一端開始",
+    ("curve_pattern", "equal_spacing"): "等距（平均分佈）",
+    ("sketch_pattern", "sketch"): "含點的草圖",
+    ("fillet", "reverse"): "反轉頂點順序",
+    ("fillet", "faces"): "面（依種類）",
 }
 VALUE_LABELS = {
     "mode": {
@@ -149,10 +173,18 @@ VALUE_LABELS = {
     "hole_type": {"simple": "直孔", "counterbore": "柱孔", "countersink": "錐孔"},
     "thin_side": {"inside": "向內", "outside": "向外", "mid": "中間"},
     "target": {"features": "特徵", "bodies": "實體"},
-    "orientation": {"follow_path": "隨路徑轉向", "keep_normal": "保持法線不變"},
+    "orientation": {
+        "follow_path": "沿路徑",
+        "keep_normal": "保持法線不變",
+        "twist": "指定扭轉角",
+        "align_to_source": "對齊到來源",
+        "follow_curve": "曲線方向",
+    },
+    "fillet_type": {"constant": "固定半徑", "variable": "可變半徑", "face": "面圓角", "full": "完全圓角"},
+    "reference": {"centroid": "來源的重心", "origin": "世界原點", "point": "指定座標"},
     "transition": {"right": "尖角", "round": "圓角"},
-    "start_tangency": {"none": "無"},
-    "end_tangency": {"none": "無"},
+    "start_tangency": {"none": "無", "normal": "垂直於輪廓", "direction": "方向向量", "face": "與面相切"},
+    "end_tangency": {"none": "無", "normal": "垂直於輪廓", "direction": "方向向量", "face": "與面相切"},
 }
 VALUE_LABELS["mode"].update({"distance": "距離–距離", "angle_distance": "角度–距離"})
 # Fields that only matter for some value of another field: type -> [(controlling key,
@@ -171,6 +203,36 @@ CONDITIONAL_FIELDS: dict[str, list[tuple[str, dict[Any, set[str]]]]] = {
         ("thin", {True: {"thin_thickness", "thin_side"}, False: set()}),
     ],
     "chamfer": [("mode", {"distance": {"distance2"}, "angle_distance": {"angle"}})],
+    "fillet": [
+        ("fillet_type", {
+            "constant": {"edges", "faces", "radius", "tangent_propagation"},
+            "variable": {"edges", "radii", "reverse"},
+            "face": {"faces", "faces2", "radius"},
+            "full": {"faces", "center_face"},
+        }),
+    ],
+    "sweep": [
+        ("orientation", {"follow_path": set(), "keep_normal": set(), "twist": {"twist_angle"}}),
+        ("thin", {True: {"thin_thickness", "thin_side"}, False: set()}),
+    ],
+    "loft": [
+        ("start_tangency", {
+            "none": set(), "normal": {"start_length"}, "direction": {"start_direction", "start_length"},
+            "face": {"start_faces", "start_length"},
+        }),
+        ("end_tangency", {
+            "none": set(), "normal": {"end_length"}, "direction": {"end_direction", "end_length"},
+            "face": {"end_faces", "end_length"},
+        }),
+    ],
+    "curve_pattern": [
+        ("target", {"features": {"features"}, "bodies": {"merge"}}),
+        ("equal_spacing", {True: set(), False: {"spacing"}}),
+    ],
+    "sketch_pattern": [
+        ("target", {"features": {"features"}, "bodies": {"merge"}}),
+        ("reference", {"centroid": set(), "origin": set(), "point": {"reference_point"}}),
+    ],
     "linear_pattern": [("target", {"features": {"features"}, "bodies": {"merge"}})],
     "circular_pattern": [("target", {"features": {"features"}, "bodies": {"merge"}})],
     "mirror": [("target", {"features": {"features"}, "bodies": {"merge"}})],
@@ -192,6 +254,7 @@ MODE_FIELDS = {
 AUTO_ACTIVATE_TYPES = (
     "fillet", "chamfer", "hole", "shell", "draft", "revolve",
     "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",
+    "curve_pattern", "sketch_pattern",
 )
 
 
@@ -218,14 +281,18 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("ref_axis", "face"): RefSpec(("face",), hint="選取圓柱面或圓錐面"),
     ("ref_axis", "planes"): RefSpec(_PLANE_KINDS, count=2, hint="選取兩個平面"),
     ("fillet", "edges"): RefSpec(("edge",), multi=True, hint="點選要圓角的邊（可連續點選多條）"),
-    ("fillet", "faces"): RefSpec(("face",), multi=True, hint="選填：圓角這些面的所有邊"),
+    ("fillet", "faces"): RefSpec(("face",), multi=True, hint="面（依圓角種類：所有邊／第一組面／兩個側面）"),
+    ("fillet", "faces2"): RefSpec(("face",), multi=True, hint="面圓角的第二組面"),
+    ("fillet", "center_face"): RefSpec(("face",), hint="完全圓角夾在兩個側面中間的面"),
     ("chamfer", "edges"): RefSpec(("edge",), multi=True, hint="點選要倒角的邊（可連續點選多條）"),
     ("chamfer", "faces"): RefSpec(("face",), multi=True, hint="選填：倒角這些面的所有邊"),
-    ("hole", "face"): RefSpec(("face",), hint="點選要打孔的平面"),
+    ("hole", "face"): RefSpec(("face",), hint="點選要打孔的面（平面或圓柱面等曲面）"),
     ("shell", "faces"): RefSpec(("face",), multi=True, hint="點選要移除（開口）的面"),
     ("draft", "neutral"): RefSpec(_PLANE_KINDS, hint="選取中立面（基準面或平面）"),
     ("draft", "faces"): RefSpec(("face",), multi=True, hint="點選要拔模的面"),
-    ("revolve", "axis"): RefSpec(("edge", "axis_feature"), hint="選填：直線邊或基準軸（省略＝草圖中的建構線）"),
+    ("revolve", "axis"): RefSpec(
+        ("edge", "axis_feature", "sketch_line"), hint="選填：直線邊、基準軸或下方選草圖中的線（省略＝草圖中唯一的建構線）"
+    ),
     ("linear_pattern", "features"): RefSpec(
         ("feature", "face"), multi=True, id_kind="feature", hint="在特徵樹點選特徵，或在 3D 點選特徵產生的面"
     ),
@@ -250,6 +317,23 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("loft", "profiles"): RefSpec(
         ("sketch",), multi=True, id_kind="sketch", hint="依序選取兩個以上的輪廓草圖（先選的在前）"
     ),
+    ("sweep", "guides"): RefSpec(
+        ("sketch",), multi=True, id_kind="sketch", hint="選填：引導曲線草圖（最多兩個，可連續點選）"
+    ),
+    ("loft", "guides"): RefSpec(
+        ("sketch",), multi=True, id_kind="sketch", hint="選填：引導曲線草圖（最多兩個，須貫穿每個輪廓）"
+    ),
+    ("loft", "start_faces"): RefSpec(("face",), multi=True, hint="與起始輪廓相接、要相切的面"),
+    ("loft", "end_faces"): RefSpec(("face",), multi=True, hint="與結束輪廓相接、要相切的面"),
+    ("curve_pattern", "features"): RefSpec(
+        ("feature", "face"), multi=True, id_kind="feature", hint="在特徵樹點選特徵，或在 3D 點選特徵產生的面"
+    ),
+    ("curve_pattern", "sketch"): RefSpec(("sketch",), id_kind="sketch", hint="選取曲線草圖（與下面的「模型的邊」擇一）"),
+    ("curve_pattern", "edges"): RefSpec(("edge",), multi=True, hint="或選取連成一條鏈的模型邊"),
+    ("sketch_pattern", "features"): RefSpec(
+        ("feature", "face"), multi=True, id_kind="feature", hint="在特徵樹點選特徵，或在 3D 點選特徵產生的面"
+    ),
+    ("sketch_pattern", "sketch"): RefSpec(("sketch",), id_kind="sketch", hint="選取含點的草圖"),
     ("cpoint", "source"): RefSpec(("face", "edge", "vertex"), hint="選取連接器的出線面、圓形邊或頂點"),
     ("rpoint", "source"): RefSpec(("face", "edge", "vertex"), hint="選取線夾的環孔面、圓形邊或頂點"),
     ("cpoint", "direction"): RefSpec(
@@ -428,7 +512,7 @@ class PointsEdit(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.edit = QPlainTextEdit()
-        self.edit.setPlaceholderText("每行一個孔：u, v（mm）")
+        self.edit.setPlaceholderText("每行一個孔：平面 u, v；曲面 x, y, z（mm）")
         self.edit.setFixedHeight(76)
         self.edit.textChanged.connect(self.changed)
         layout.addWidget(self.edit)
@@ -447,9 +531,9 @@ class PointsEdit(QWidget):
                 continue
             parts = [p for p in text.replace(",", " ").split() if p]
             try:
-                if len(parts) != 2:
+                if len(parts) not in (2, 3):
                     raise ValueError
-                points.append([float(parts[0]), float(parts[1])])
+                points.append([float(p) for p in parts])
             except ValueError:
                 points.append(line.strip())
         return points if points else _UNSET
@@ -457,13 +541,14 @@ class PointsEdit(QWidget):
     def set_value(self, value: Any) -> None:
         lines = []
         for point in value if isinstance(value, list) else []:
-            if isinstance(point, (list, tuple)) and len(point) == 2:
-                lines.append(f"{_format_number(round(float(point[0]), 4))}, {_format_number(round(float(point[1]), 4))}")
+            if isinstance(point, (list, tuple)) and len(point) in (2, 3):
+                lines.append(", ".join(_format_number(round(float(c), 4)) for c in point))
         self.edit.setPlainText(chr(10).join(lines))
 
-    def append(self, u: float, v: float) -> None:
+    def append(self, *coordinates: float) -> None:
+        """Add a hole position: ``u, v`` on a plane, ``x, y, z`` on a curved face."""
         text = self.edit.toPlainText().rstrip()
-        line = f"{_format_number(round(u, 3))}, {_format_number(round(v, 3))}"
+        line = ", ".join(_format_number(round(c, 3)) for c in coordinates)
         self.edit.setPlainText(f"{text}{chr(10)}{line}" if text else line)
 
 
@@ -650,7 +735,7 @@ class PropertyPanel(QWidget):
         if type_name == "hole":
             self._apply_hole_size(only_empty=True)
         if type_name != "draft":  # the neutral plane and the faces to draft are picked one after the other
-            self._fill_from_selection(first_only=type_name == "sweep")  # profile first, then the path
+            self._fill_from_selection(first_only=type_name in ("sweep", "loft"))  # profile first, then the path
         if type_name in AUTO_ACTIVATE_TYPES:
             boxes = [f.widget for f in self._fields.values() if isinstance(f.widget, ReferenceBox)]
             first = next((b for b in boxes if b.value() is None or b.spec.multi), boxes[0] if boxes else None)
@@ -752,7 +837,65 @@ class PropertyPanel(QWidget):
             label = LABEL_OVERRIDES.get((type_name, key)) or KEY_LABELS.get(key, key)
             label += " *" if key in required else ""
             self._add_row(key, label, field.widget, field, prop.get("description", ""))
+        if type_name == "revolve" and "axis" in self._fields and "sketch" in self._fields:
+            self._add_axis_line_chooser()
         self._update_visibility()
+
+    def _sketch_lines(self) -> list:
+        """The lines of the sketch chosen in the revolve form's 草圖 field."""
+        part = self.controller.part
+        sketch_id = self._fields["sketch"].read()
+        if part is None or not isinstance(sketch_id, str):
+            return []
+        try:
+            record = part.find(sketch_id)
+            data = effective_sketch_data(record.params, part.resolved.get(sketch_id))
+            return list(Sketch.from_dict(data).lines)
+        except Exception:  # noqa: BLE001  (a missing or unreadable sketch just has no lines to offer)
+            return []
+
+    def _add_axis_line_chooser(self) -> None:
+        """A list of the lines inside the sketch under the axis box: picking one makes it the revolve axis."""
+        combo = QComboBox()
+        combo.setToolTip("選取草圖裡的一條線當旋轉軸（建構線或一般的線都可以）；選第一項＝自動使用草圖中唯一的建構線")
+        box = self.reference_box("axis")
+
+        def refill() -> None:
+            current = box.value()
+            chosen = current.get("line") if isinstance(current, dict) and current.get("kind") == "sketch_line" else None
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("（自動：草圖中唯一的建構線）", None)
+            sketch_id = self._fields["sketch"].read()
+            part = self.controller.part
+            lines = self._sketch_lines()
+            sketch = None
+            if part is not None and isinstance(sketch_id, str) and lines:
+                sketch = Sketch.from_dict(effective_sketch_data(part.find(sketch_id).params, part.resolved.get(sketch_id)))
+            for line in lines:
+                a, b = sketch.get(line.p1), sketch.get(line.p2)  # type: ignore[union-attr]
+                tag = "（建構線）" if line.construction else ""
+                combo.addItem(f"{line.id}：({a.x:g}, {a.y:g}) → ({b.x:g}, {b.y:g}){tag}", line.id)
+            combo.setCurrentIndex(max(0, combo.findData(chosen)) if chosen else 0)
+            combo.blockSignals(False)
+
+        def picked(index: int) -> None:
+            line = combo.itemData(index)
+            if line is None:
+                current = box.value()
+                if isinstance(current, dict) and current.get("kind") == "sketch_line":
+                    box.set_value(None)
+            else:
+                box.set_value({"kind": "sketch_line", "line": line})
+
+        field = _Field("__axis_line__", combo, lambda: _UNSET, lambda _v: None, summary=True)
+        self._add_row("__axis_line__", "草圖中的線", combo, field)
+        combo.activated.connect(picked)
+        box.value_changed.connect(refill)
+        sketch_widget = self._fields["sketch"].widget
+        if isinstance(sketch_widget, QComboBox):
+            sketch_widget.currentIndexChanged.connect(lambda *_: refill())
+        refill()
 
     def _add_row(self, key: str, label: str, widget: QWidget, field: _Field, tip: str = "") -> None:
         if tip:
@@ -781,8 +924,12 @@ class PropertyPanel(QWidget):
             return self._reference_box_field(key, spec, value)
         if type_name == "hole" and key == "points":
             return self._points_field(key, value)
-        if key == "skip" and type_name in ("linear_pattern", "circular_pattern"):
+        if key == "skip" and type_name in ("linear_pattern", "circular_pattern", "curve_pattern"):
             return self._skip_field(type_name, key, value)
+        if key == "radii" and type_name == "fillet":
+            return self._number_list_field(key, value, "例如 1, 2.5, 3（邊鏈上每個頂點一個）")
+        if key in ("start_direction", "end_direction", "reference_point"):
+            return self._number_list_field(key, value, "x, y, z（mm 或無單位向量）", size=3)
         if key == "pins" and type_name == "cpoint":
             return self._pins_field(key, value)
         if key == "sketch" and "string" in types:
@@ -883,6 +1030,28 @@ class PropertyPanel(QWidget):
             write(value)
         return _Field(key, edit, read, write)
 
+    def _number_list_field(self, key: str, value: Any, placeholder: str, size: int | None = None) -> _Field:
+        """A list of numbers typed as ``1, 2, 3`` (an item that is not a number, e.g. a parameter name, stays text)."""
+        edit = QLineEdit()
+        edit.setPlaceholderText(placeholder)
+
+        def write(v: Any) -> None:
+            edit.setText(", ".join(_format_number(i) for i in v) if isinstance(v, list) else "")
+
+        def read() -> Any:
+            text = edit.text().replace("，", ",").replace("；", ";").strip()
+            if not text:
+                return _UNSET
+            items = [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
+            parsed = [_parse_text(item) for item in items]
+            if size is not None and len(parsed) != size:
+                return [text]  # reported by the schema check
+            return parsed
+
+        if value is not _UNSET:
+            write(value)
+        return _Field(key, edit, read, write)
+
     def _points_field(self, key: str, value: Any) -> _Field:
         editor = PointsEdit()
         if value is not _UNSET:
@@ -900,7 +1069,9 @@ class PropertyPanel(QWidget):
 
     def _fill_from_selection(self, *, first_only: bool = False) -> None:
         """New features start with the current selection in their first fitting boxes."""
-        for field in self._fields.values():
+        for key, field in self._fields.items():
+            if key in self._hidden:
+                continue
             if isinstance(field.widget, ReferenceBox) and field.widget.value() is None:
                 self._take_selection(field.widget)
                 if first_only:
@@ -1032,8 +1203,13 @@ class PropertyPanel(QWidget):
             if picked != face_index:
                 self.error_label.setText("請點在所選的面上（或先清除「孔所在的平面」）")
                 return False
+            if shape.Faces()[face_index].geomType() != "PLANE":
+                # a curved face takes world positions; the build projects them onto the surface
+                field.widget.append(*point)
+                self.error_label.setText("")
+                return True
             frame = kernel_refs.face_plane_frame(shape, face_index)
-        except Exception as exc:  # noqa: BLE001  (a non-planar face or stale reference)
+        except Exception as exc:  # noqa: BLE001  (a stale reference)
             self.error_label.setText(f"無法在這個面上放置孔：{exc}")
             return False
         delta = [point[i] - frame.origin[i] for i in range(3)]

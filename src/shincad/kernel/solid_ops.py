@@ -11,13 +11,17 @@ from __future__ import annotations
 import math
 
 import cadquery
+from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
-from OCP.BRepOffsetAPI import BRepOffsetAPI_DraftAngle, BRepOffsetAPI_MakeThickSolid
+from OCP.BRepGProp import BRepGProp_Face
+from OCP.BRepOffsetAPI import BRepOffsetAPI_DraftAngle, BRepOffsetAPI_MakeOffset, BRepOffsetAPI_MakeThickSolid
+from OCP.GeomAbs import GeomAbs_JoinType
+from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
 from OCP.TopAbs import TopAbs_IN, TopAbs_ON
 from OCP.TopTools import TopTools_ListOfShape
-from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Pnt2d, gp_Vec
 
 from shincad.kernel.errors import KernelError
 from shincad.kernel.volume import measure_volume
@@ -25,7 +29,13 @@ from shincad.kernel.volume import measure_volume
 __all__ = [
     "chamfer_edges",
     "draft_faces",
+    "face_edges_between",
     "fillet_edges",
+    "fillet_full_round",
+    "fillet_variable",
+    "order_edge_chain",
+    "project_to_face",
+    "thin_open_face",
     "halfspace",
     "hole_tool",
     "point_in_face",
@@ -432,3 +442,279 @@ def thin_faces(faces: list[cadquery.Face], thickness: float, side: str) -> list[
             raise KernelError("薄件輪廓計算後沒有面積")
         rings.extend(pieces)
     return rings
+
+
+# ---------------------------------------------------------------------------
+# open thin profiles
+# ---------------------------------------------------------------------------
+
+
+def _side_of(wire: cadquery.Wire, other: cadquery.Wire, normal: Vec3) -> float:
+    """Positive when ``other`` lies to the right of the travel direction of ``wire`` (seen from the tip of ``normal``)."""
+    mid = other.positionAt(0.5)
+    best = None
+    for k in range(65):
+        p = wire.positionAt(k / 64.0)
+        gap = (mid - p).Length
+        if best is None or gap < best[0]:
+            best = (gap, p, wire.tangentAt(k / 64.0))
+    _, nearest, tangent = best
+    right = tangent.cross(cadquery.Vector(*normal))
+    return (mid - nearest).dot(right)
+
+
+def _offset_open_wire(wire: cadquery.Wire, plane_origin: Vec3, plane_normal: Vec3, distance: float) -> cadquery.Wire:
+    """One-sided offset of an open ``wire`` lying in the plane: positive goes to the right of the travel
+    direction when seen from the tip of ``plane_normal``, negative to the left."""
+    unit = _unit(plane_normal)
+    edges = wire.Edges()
+    if len(edges) == 1 and edges[0].geomType() == "LINE":  # a lone straight line has no plane for the kernel to find
+        tangent = wire.tangentAt(0.0)
+        shift = tangent.cross(cadquery.Vector(*unit)).normalized() * distance
+        return cadquery.Wire.assembleEdges([cadquery.Edge.makeLine(edges[0].startPoint() + shift, edges[0].endPoint() + shift)])
+    result = None
+    for attempt in (distance, -distance):
+        try:
+            maker = BRepOffsetAPI_MakeOffset()
+            maker.Init(GeomAbs_JoinType.GeomAbs_Intersection, True)
+            maker.AddWire(wire.wrapped)
+            maker.Perform(attempt)
+            shape = cadquery.Shape.cast(maker.Shape())
+        except Exception as exc:  # noqa: BLE001
+            raise KernelError(f"開放輪廓無法偏移成薄件（{type(exc).__name__}）：壁厚可能太大或輪廓太短") from None
+        wires = shape.Wires()
+        if len(wires) != 1:
+            raise KernelError("開放輪廓偏移後沒有得到一條連續的線，請縮小壁厚")
+        # the kernel decides which side a positive distance means from its own plane normal; check it
+        if (_side_of(wire, wires[0], unit) > 0.0) == (distance > 0.0):
+            return wires[0]
+        result = wires[0]
+        if attempt == -distance:
+            break
+    assert result is not None
+    return result
+
+
+def thin_open_face(
+    wire: cadquery.Wire, thickness: float, side: str, plane_origin: Vec3, plane_normal: Vec3
+) -> cadquery.Face:
+    """The strip of width ``thickness`` along an open ``wire`` (a closed face with flat ends).
+
+    ``side`` ``inside`` puts the strip on the left of the travel direction (seen from the tip of the
+    plane normal), ``outside`` on the right, ``mid`` centres it on the wire.
+    """
+    if side not in THIN_SIDES:
+        raise KernelError(f"薄件方向必須是 {'、'.join(THIN_SIDES)} 之一，目前為 {side!r}")
+    if not (math.isfinite(thickness) and thickness > 0.0):
+        raise KernelError(f"薄件厚度必須是有限的正數，目前為 {thickness!r}")
+    if side == "mid":
+        first = _offset_open_wire(wire, plane_origin, plane_normal, thickness / 2.0)
+        second = _offset_open_wire(wire, plane_origin, plane_normal, -thickness / 2.0)
+    elif side == "outside":
+        first, second = wire, _offset_open_wire(wire, plane_origin, plane_normal, thickness)
+    else:
+        first, second = wire, _offset_open_wire(wire, plane_origin, plane_normal, -thickness)
+    try:
+        a0, a1 = first.startPoint(), first.endPoint()
+        if (second.startPoint() - a0).Length > (second.endPoint() - a0).Length:
+            second = cadquery.Wire(second.wrapped.Reversed())
+        b0, b1 = second.startPoint(), second.endPoint()
+        edges = list(first.Edges())
+        edges.append(cadquery.Edge.makeLine(a1, b1))
+        edges.extend(cadquery.Wire(second.wrapped.Reversed()).Edges())
+        edges.append(cadquery.Edge.makeLine(b0, a0))
+        outline = cadquery.Wire.assembleEdges(edges)
+        face = cadquery.Face.makeFromWires(outline)
+    except Exception as exc:  # noqa: BLE001
+        raise KernelError(f"薄件輪廓計算失敗：{exc}") from None
+    if not face.isValid() or face.Area() <= 1e-9:
+        raise KernelError(f"薄件厚度 {thickness:g} mm 讓輪廓自我相交或沒有面積，請縮小厚度")
+    return face
+
+
+# ---------------------------------------------------------------------------
+# faces: projection of a point
+# ---------------------------------------------------------------------------
+
+
+def project_to_face(face: cadquery.Face, point: Vec3, tol: float = 1e-6) -> tuple[Vec3, Vec3, bool]:
+    """Closest point of the face's surface to ``point``: ``(point, outward normal, inside the face)``."""
+    surface = BRep_Tool.Surface_s(face.wrapped)
+    try:
+        projector = GeomAPI_ProjectPointOnSurf(gp_Pnt(*point), surface)
+        if projector.NbPoints() < 1:
+            raise KernelError("點無法投影到所選的面上")
+        u, v = projector.LowerDistanceParameters()
+    except KernelError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise KernelError(f"點無法投影到所選的面上（{type(exc).__name__}）") from None
+    position, normal = gp_Pnt(), gp_Vec()
+    BRepGProp_Face(face.wrapped).Normal(u, v, position, normal)
+    if normal.Magnitude() < 1e-12:
+        raise KernelError("所選的面在這個位置沒有法向（奇異點）")
+    normal.Normalize()
+    classifier = BRepClass_FaceClassifier()
+    try:
+        classifier.Perform(face.wrapped, gp_Pnt2d(u, v), max(tol, 1e-7))
+        inside = classifier.State() in (TopAbs_IN, TopAbs_ON)
+    except Exception:  # noqa: BLE001
+        inside = False
+    return (position.X(), position.Y(), position.Z()), (normal.X(), normal.Y(), normal.Z()), inside
+
+
+# ---------------------------------------------------------------------------
+# variable-radius, face and full-round fillets
+# ---------------------------------------------------------------------------
+
+_CHAIN_TOL = 1e-5
+
+
+def _endpoints(edge: cadquery.Edge) -> tuple[Vec3, Vec3]:
+    a, b = edge.startPoint(), edge.endPoint()
+    return (a.x, a.y, a.z), (b.x, b.y, b.z)
+
+
+def _key(point: Vec3) -> tuple[int, int, int]:
+    return (round(point[0] / _CHAIN_TOL), round(point[1] / _CHAIN_TOL), round(point[2] / _CHAIN_TOL))
+
+
+def order_edge_chain(
+    edges: list[cadquery.Edge], reverse: bool = False
+) -> tuple[list[cadquery.Edge], list[Vec3], bool]:
+    """Put connected ``edges`` in travel order: ``(edges, vertex positions, closed)``.
+
+    An open chain starts at the end whose position is smaller (x, then y, then z), a closed one at its
+    smallest vertex and goes towards the smaller neighbour; ``reverse`` travels the other way. The
+    positions list has one more entry than there are edges for an open chain, and as many for a closed one.
+    """
+    if not edges:
+        raise KernelError("沒有選取任何邊")
+    ends = [_endpoints(e) for e in edges]
+    at: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+    for index, pair in enumerate(ends):
+        for slot, point in enumerate(pair):
+            at.setdefault(_key(point), []).append((index, slot))
+    if any(len(v) > 2 for v in at.values()):
+        raise KernelError("所選的邊在某個頂點分岔，可變半徑圓角需要一條不分岔的邊鏈")
+    singles = [k for k, v in at.items() if len(v) == 1]
+    if len(singles) not in (0, 2):
+        raise KernelError("所選的邊沒有連成一條連續的鏈（有缺口或分成多段）")
+    closed = not singles
+    position_of = {_key(p): p for pair in ends for p in pair}
+    start_key = min(singles if singles else list(at), key=lambda k: position_of[k])
+    ordered: list[cadquery.Edge] = []
+    points: list[Vec3] = [position_of[start_key]]
+    used: set[int] = set()
+    here = start_key
+    while len(used) < len(edges):
+        options = [(i, s) for i, s in at[here] if i not in used]
+        if not options:
+            raise KernelError("所選的邊沒有連成一條連續的鏈（有缺口或分成多段）")
+        if len(options) > 1:  # closed chain start: both neighbours are open, go towards the smaller one
+            options.sort(key=lambda o: position_of[_key(ends[o[0]][1 - o[1]])], reverse=reverse)
+        index, slot = options[0]
+        used.add(index)
+        ordered.append(edges[index])
+        here = _key(ends[index][1 - slot])
+        points.append(position_of[here])
+    if closed:
+        points.pop()
+    if reverse and not closed:
+        ordered.reverse()
+        points.reverse()
+    return ordered, points, closed
+
+
+def _run_variable(shape: cadquery.Shape, ordered: list[cadquery.Edge], radius_at: dict, scale: float):
+    builder = BRepFilletAPI_MakeFillet(shape.wrapped)
+    try:
+        for edge in ordered:
+            if builder.Contour(edge.wrapped) == 0:
+                builder.Add(edge.wrapped)
+        for contour in range(1, builder.NbContours() + 1):
+            for position in range(1, builder.NbEdges(contour) + 1):
+                edge = cadquery.Edge(builder.Edge(contour, position))
+                for vertex in edge.Vertices():
+                    radius = radius_at.get(_key((vertex.X, vertex.Y, vertex.Z)))
+                    if radius is None:
+                        raise KernelError(
+                            "所選的邊與相切的鄰邊連成更長的邊鏈，圓角會延伸到沒選的邊；請把整條相切的鏈都選起來"
+                        )
+                    builder.SetRadius(radius * scale, contour, vertex.wrapped)
+        builder.Build()
+    except KernelError:
+        raise
+    except Exception:  # noqa: BLE001
+        return None
+    if not builder.IsDone():
+        return None
+    result = cadquery.Shape.cast(builder.Shape())
+    return result if result.isValid() and result.Solids() else None
+
+
+def fillet_variable(
+    shape: cadquery.Shape, edges: list[cadquery.Edge], radii: list[float], reverse: bool = False
+) -> cadquery.Shape:
+    """Fillet along a chain of ``edges`` with the radius ``radii[i]`` at the i-th vertex of the chain.
+
+    The chain order is the one :func:`order_edge_chain` gives. Between vertices the radius changes smoothly.
+    """
+    ordered, points, closed = order_edge_chain(edges, reverse)
+    if len(radii) != len(points):
+        listing = "、".join("(" + ", ".join(f"{c:.4g}" for c in p) + ")" for p in points)
+        raise KernelError(
+            f"可變半徑圓角需要 {len(points)} 個半徑（邊鏈上每個頂點一個），目前給了 {len(radii)} 個；頂點順序：{listing}"
+        )
+    for value in radii:
+        if not (math.isfinite(value) and value > 0.0):
+            raise KernelError(f"圓角半徑必須是有限的正數，目前為 {value!r}")
+    radius_at = {_key(p): r for p, r in zip(points, radii)}
+    result = _run_variable(shape, ordered, radius_at, 1.0)
+    if result is None:
+        scale = 1.0
+        for _ in range(7):
+            scale /= 2.0
+            if _run_variable(shape, ordered, radius_at, scale) is not None:
+                raise KernelError(
+                    f"可變半徑圓角失敗：半徑過大，全部縮小到 {scale:.3g} 倍（最大半徑約 {max(radii) * scale:.3g} mm）以下才做得出來"
+                )
+        raise KernelError("所選的邊鏈無法做可變半徑圓角：邊太短、相鄰面不相容，或與其他圓角衝突")
+    return _check_result(shape, result, "可變半徑圓角")
+
+
+def face_edges_between(
+    shape: cadquery.Shape, faces_a: list[cadquery.Face], faces_b: list[cadquery.Face]
+) -> list[cadquery.Edge]:
+    """Edges of ``shape`` shared by a face of ``faces_a`` and a face of ``faces_b`` (no duplicates)."""
+    found: list[cadquery.Edge] = []
+    for edge in shape.Edges():
+        in_a = any(edge.isSame(e) for f in faces_a for e in f.Edges())
+        in_b = any(edge.isSame(e) for f in faces_b for e in f.Edges())
+        if in_a and in_b and not any(edge.isSame(x) for x in found):
+            found.append(edge)
+    return found
+
+
+def fillet_full_round(
+    shape: cadquery.Shape, side_a: cadquery.Face, center: cadquery.Face, side_b: cadquery.Face
+) -> cadquery.Shape:
+    """Replace ``center`` by a half round that is tangent to ``side_a`` and ``side_b`` (parallel planes).
+
+    The radius is half the distance between the two side faces; it is taken a millionth smaller because
+    the kernel fails when the two fillets meet exactly, which leaves a sliver face a few nanometres wide.
+    """
+    for face in (side_a, side_b):
+        if face.geomType() != "PLANE":
+            raise KernelError("完全圓角的兩個側面目前必須是平面")
+    na, nb = side_a.normalAt(), side_b.normalAt()
+    if abs(na.dot(nb)) < 1.0 - 1e-6:
+        raise KernelError("完全圓角的兩個側面必須互相平行（半徑才是固定的）")
+    gap = abs((side_b.Center() - side_a.Center()).dot(na))
+    if gap < 1e-6:
+        raise KernelError("完全圓角的兩個側面在同一個平面上")
+    edges_a = face_edges_between(shape, [side_a], [center])
+    edges_b = face_edges_between(shape, [side_b], [center])
+    if not edges_a or not edges_b:
+        raise KernelError("中間面必須同時與兩個側面各共用一條邊（三個面要依序相鄰）")
+    return fillet_edges(shape, edges_a + edges_b, gap / 2.0 * (1.0 - 1e-6))

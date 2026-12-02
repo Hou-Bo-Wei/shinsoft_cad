@@ -111,7 +111,7 @@ def _check_faces(faces: object) -> list[cadquery.Face]:
 def _check_faces_coplanar(
     faces: list[cadquery.Face], unit: tuple[float, float, float]
 ) -> None:
-    """through_all sizes every prism from one plane perpendicular to ``unit``.
+    """through_all sizes every prism from one plane (normal ``unit``).
 
     Each profile must lie wholly on that plane (through the first face's
     centre): a tilted face centred on it would still stop short of the target.
@@ -122,10 +122,18 @@ def _check_faces_coplanar(
         offset = max(hi, -lo)
         if offset > _M1_TOL:
             raise KernelError(
-                f"through_all 的第 {index + 1} 個輪廓不在垂直於拉伸方向的共面上"
-                f"（沿拉伸方向偏移 {offset:.3g} mm）：所有輪廓必須與第一個輪廓共面"
-                "且垂直於拉伸方向，請拆成多個特徵"
+                f"through_all 的第 {index + 1} 個輪廓不在同一個平面上"
+                f"（沿平面法向偏移 {offset:.3g} mm）：所有輪廓必須與第一個輪廓共面，請拆成多個特徵"
             )
+
+
+def _profile_normal(face: cadquery.Face, unit: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Unit normal of the profile plane, turned to the side ``unit`` points to."""
+    n = face.normalAt()
+    normal = (n.x, n.y, n.z)
+    if sum(a * b for a, b in zip(normal, unit)) < 0.0:
+        normal = (-normal[0], -normal[1], -normal[2])
+    return normal
 
 
 def _extrude_face(
@@ -276,6 +284,7 @@ def extrude_faces(
     reverse: bool = False,
     target: cadquery.Shape | None = None,
     through_clearance: float = 0.0,
+    inclined: bool = False,
 ) -> cadquery.Shape:
     """Extrude closed planar faces into a shape along ``direction``.
 
@@ -291,6 +300,10 @@ def extrude_faces(
 
     ``reverse`` flips the extrusion sense. Multiple faces may overlap; the
     result is always a single fused shape.
+
+    The through-all ends normally need ``direction`` perpendicular to the
+    profile plane; with ``inclined=True`` any direction that is not parallel
+    to the plane is accepted and the length is measured along it.
     """
     if not isinstance(end, str) or end not in _ENDS:
         shown = end if isinstance(end, str) else _show(end)
@@ -325,9 +338,15 @@ def extrude_faces(
     if not target_checked.Solids():
         raise KernelError("end 為 through_all 時的目標必須是實體")
     clearance = _check_through_clearance(through_clearance)
-    _check_faces_coplanar(checked_faces, unit)
+    # An inclined direction reaches a point at height h above the profile plane after h / slope along it.
+    normal = _profile_normal(checked_faces[0], unit) if inclined else unit
+    slope = sum(a * b for a, b in zip(normal, unit))
+    if slope < 1e-6:
+        raise KernelError(f"end 為 {end} 時，拉伸方向與輪廓所在的平面平行，拉伸不會碰到目標")
+    _check_faces_coplanar(checked_faces, normal)
     anchor = checked_faces[0].Center()
-    lo, hi = _target_range(target_checked, anchor, unit)
+    lo, hi = _target_range(target_checked, anchor, normal)
+    lo, hi = lo / slope, hi / slope
 
     if end == "through_all":
         if hi <= _M1_TOL:

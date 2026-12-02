@@ -303,7 +303,7 @@ class MainWindow(QMainWindow):
         )
         insert_menu.addSeparator()
         self.fillet_action = self._add_enabled(
-            insert_menu, "圓角", self.insert_fillet, "fillet", "對選取的邊或面做固定半徑圓角"
+            insert_menu, "圓角", self.insert_fillet, "fillet", "圓角：固定半徑、可變半徑、面圓角、完全圓角（在表單選種類）"
         )
         self.chamfer_action = self._add_enabled(
             insert_menu, "倒角", self.insert_chamfer, "chamfer", "對選取的邊或面倒角"
@@ -335,6 +335,12 @@ class MainWindow(QMainWindow):
         )
         self.circular_pattern_action = self._add_enabled(
             insert_menu, "環狀複製排列", self.insert_circular_pattern, "pattern_circular", "繞一條軸複製排列特徵或實體"
+        )
+        self.curve_pattern_action = self._add_enabled(
+            insert_menu, "曲線導出複製排列", self.insert_curve_pattern, "pattern_curve", "沿一條草圖曲線或模型邊鏈複製排列特徵或實體"
+        )
+        self.sketch_pattern_action = self._add_enabled(
+            insert_menu, "草圖導出複製排列", self.insert_sketch_pattern, "pattern_sketch", "把特徵或實體複製到草圖的每個點上"
         )
         self.mirror_action = self._add_enabled(
             insert_menu, "鏡射", self.insert_mirror, "mirror", "把特徵或實體對一個平面鏡射"
@@ -399,7 +405,10 @@ class MainWindow(QMainWindow):
                 CommandStack(self.revolve_cut_action, self.sweep_cut_action, self.loft_cut_action),
                 None,
                 CommandGroup(self.fillet_action, self.chamfer_action),
-                CommandGroup(self.linear_pattern_action, self.circular_pattern_action, self.mirror_action),
+                CommandGroup(
+                    self.linear_pattern_action, self.circular_pattern_action, self.curve_pattern_action,
+                    self.sketch_pattern_action, self.mirror_action,
+                ),
                 CommandStack(self.draft_action, self.shell_action),
                 None,
                 CommandMenu(
@@ -658,6 +667,7 @@ class MainWindow(QMainWindow):
         return (
             self.fillet_action, self.chamfer_action, self.hole_action, self.shell_action, self.draft_action,
             self.linear_pattern_action, self.circular_pattern_action, self.mirror_action,
+            self.curve_pattern_action, self.sketch_pattern_action,
         )
 
     def _show_rebuild_errors(self) -> None:
@@ -734,6 +744,12 @@ class MainWindow(QMainWindow):
 
     def insert_circular_pattern(self) -> bool:
         return self._open_new_feature("circular_pattern", {"count": DEFAULT_CIRCULAR_COUNT, "angle": 360})
+
+    def insert_curve_pattern(self) -> bool:
+        return self._open_new_feature("curve_pattern", {"count": DEFAULT_PATTERN_COUNT})
+
+    def insert_sketch_pattern(self) -> bool:
+        return self._open_new_feature("sketch_pattern", {})
 
     def insert_mirror(self) -> bool:
         return self._open_new_feature("mirror", {})

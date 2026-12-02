@@ -325,6 +325,8 @@ def describe_reference(ref: object, feature_name: Callable[[str], str] | None = 
         return f"{str(ref.get('name')).upper()} 軸"
     if kind in ("plane_feature", "axis_feature", "sketch", "feature"):
         return name_of(str(ref.get("feature")))
+    if kind == "sketch_line":
+        return f"草圖中的線 {ref.get('line')}"
     if kind in ("face", "edge"):
         label = "面" if kind == "face" else "邊"
         selector = ref.get("selector")

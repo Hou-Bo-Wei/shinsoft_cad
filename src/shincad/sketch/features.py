@@ -39,7 +39,7 @@ from shincad.sketch.external import (
 )
 from shincad.sketch.model import CONSTRAINT_SPECS, Sketch
 from shincad.sketch.plane import SketchPlane
-from shincad.sketch.profiles import sketch_to_faces
+from shincad.sketch.profiles import sketch_to_faces, sketch_to_wire
 from shincad.sketch.solver import solve_sketch
 
 __all__ = ["register_sketch_features"]
@@ -366,14 +366,20 @@ _THIN_PROPERTIES: dict = {
     "thin": {
         "type": "boolean",
         "default": False,
-        "description": "薄件特徵：把封閉輪廓變成壁厚 thin_thickness 的環（只長出牆，不填滿）",
+        "description": (
+            "薄件特徵：把封閉輪廓變成壁厚 thin_thickness 的環（只長出牆，不填滿）；"
+            "草圖只有開放的線／弧串（沒有封閉輪廓）時，沿著它長出壁厚 thin_thickness 的薄板"
+        ),
     },
     "thin_thickness": {"description": "thin=true 時的壁厚（mm）；" + _DEPTH_TEXT},
     "thin_side": {
         "type": "string",
         "enum": list(_THIN_SIDES),
         "default": "inside",
-        "description": "壁相對輪廓的位置：inside＝向內（輪廓是外緣）、outside＝向外（輪廓是內緣）、mid＝以輪廓為中線",
+        "description": (
+            "壁相對輪廓的位置：inside＝向內（輪廓是外緣）、outside＝向外（輪廓是內緣）、mid＝以輪廓為中線；"
+            "開放輪廓時 inside＝壁在畫線前進方向的左側（從草圖法向的正側往下看）、outside＝右側"
+        ),
     },
 }
 
@@ -395,7 +401,7 @@ _EXTRUDE_SCHEMA = {
                 "終止條件：blind＝從草圖平面沿法向拉 depth；symmetric＝總長 depth、平面兩側各一半；"
                 "two_sided＝法向 depth、反向 depth2；through_all＝沿法向貫穿整個既有實體；"
                 "through_all_both＝往兩側都貫穿（打通孔最穩）；up_to＝成形至 up_to 指定的面或基準面（尾端會被該平面修剪）。"
-                "through_all* 需要先有實體，且方向要垂直於草圖平面。"
+                "through_all* 需要先有實體；方向可以不垂直於草圖平面（例如 direction_ref 指定斜向），長度沿該方向量測。"
             ),
         },
         # depth/depth2 are unconstrained at schema level because unused
@@ -587,6 +593,37 @@ def _thin_profile(ctx: BuildContext, faces: list[cadquery.Face]) -> list[cadquer
         raise FeatureError(f"特徵 {ctx.feature.name!r}：{exc}") from None
 
 
+def _open_thin_faces(ctx: BuildContext, record, closed_error: FeatureError) -> list[cadquery.Face]:
+    """The strip along the open chain of a sketch that has no closed profile (thin features only)."""
+    thickness, side = _thin_params(ctx) or (0.0, "inside")
+    try:
+        sketch = _upstream_sketch_model(ctx, record)
+        wire = sketch_to_wire(sketch)
+    except Exception:  # noqa: BLE001  (no usable chain either: the closed-profile message is the useful one)
+        raise closed_error from None
+    if wire.IsClosed():
+        raise closed_error
+    try:
+        return [solid_ops.thin_open_face(wire, thickness, side, sketch.plane.origin, sketch.plane.normal)]
+    except KernelError as exc:
+        raise FeatureError(f"特徵 {ctx.feature.name!r}：{exc}") from None
+
+
+def _thin_profile_faces(ctx: BuildContext, record) -> list[cadquery.Face]:
+    """Profile faces of the sketch, as wall rings when the feature is thin.
+
+    A thin feature also accepts a sketch with only an open chain of lines and arcs: the profile is
+    then the strip of width ``thin_thickness`` along it (``thin_side`` picks the side).
+    """
+    if _thin_params(ctx) is None:
+        return _profile_faces(ctx, record)
+    try:
+        faces = _profile_faces(ctx, record)
+    except FeatureError as exc:
+        return _open_thin_faces(ctx, record, exc)
+    return _thin_profile(ctx, faces)
+
+
 _PLANE_REF_KINDS = ("datum", "face", "plane_feature")
 
 
@@ -689,7 +726,7 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
         raise FeatureError(f"特徵 {name!r} 的 end 為 {end} 需要先有實體")
 
     sketch_record = _upstream_sketch(ctx)
-    faces = _thin_profile(ctx, _profile_faces(ctx, sketch_record))
+    faces = _thin_profile_faces(ctx, sketch_record)
 
     try:
         normal = _upstream_sketch_model(ctx, sketch_record).plane.normal
@@ -701,8 +738,6 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
         ) from None
     direction = _extrude_direction(ctx, normal)
     alignment = abs(sum(a * b for a, b in zip(direction, normal)))
-    if end in _THROUGH_ENDS and alignment < 1.0 - 1e-6:
-        raise FeatureError(f"特徵 {name!r} 的 end 為 {end} 時，拉伸方向必須垂直於草圖平面")
     if alignment < 1e-6:
         raise FeatureError(f"特徵 {name!r} 的拉伸方向與草圖平面平行，無法拉伸")
 
@@ -719,6 +754,7 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
                 reverse=params["reverse"],
                 target=ctx.shape if (mode == "cut" or end in _THROUGH_ENDS) else None,
                 through_clearance=_CUT_THROUGH_CLEARANCE if mode == "cut" else 0.0,
+                inclined=alignment < 1.0 - 1e-6,
             )
         except (KernelError, ValueError) as exc:
             raise FeatureError(f"特徵 {name!r} 拉伸失敗：{exc}") from None
@@ -865,7 +901,7 @@ def _build_revolve(ctx: BuildContext) -> cadquery.Shape:
     point, axis_dir = _sketch_axis(ctx, sketch)
     if params["reverse"]:
         axis_dir = tuple(-c for c in axis_dir)  # type: ignore[assignment]
-    faces = _thin_profile(ctx, _profile_faces(ctx, sketch_record))
+    faces = _thin_profile_faces(ctx, sketch_record)
     _check_not_crossing(ctx, faces, sketch.plane.normal, point, axis_dir)
     try:
         piece = solid_ops.revolve_faces(faces, point, axis_dir, forward, back)
@@ -1052,6 +1088,8 @@ def register_sketch_features() -> None:
     register_feature_type(_SKETCH, replace=True)
     register_feature_type(_EXTRUDE, replace=True)
     register_feature_type(_REVOLVE, replace=True)
+    from shincad.sketch.pattern_features import register_curve_pattern_features
     from shincad.sketch.sweep_features import register_sweep_features
 
     register_sweep_features()
+    register_curve_pattern_features()

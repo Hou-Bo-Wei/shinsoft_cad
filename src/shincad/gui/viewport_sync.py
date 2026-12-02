@@ -77,6 +77,10 @@ class ViewportSync:
                 consumed.update((f.params.get("profile"), f.params.get("path")))
             elif f.type == "loft" and isinstance(f.params.get("profiles"), list):
                 consumed.update(f.params["profiles"])
+            if f.type in ("sweep", "loft") and isinstance(f.params.get("guides"), list):
+                consumed.update(f.params["guides"])
+            elif f.type in ("curve_pattern", "sketch_pattern"):
+                consumed.add(f.params.get("sketch"))
         entries = []
         for feature in part.features:
             if feature.type != "sketch" or feature.suppressed or feature.id == self._hidden_sketch:

@@ -25,6 +25,7 @@ from shincad.kernel.topology import get_edge, get_face, list_edges, list_faces
 from shincad.kernel.volume import measure_volume
 
 __all__ = [
+    "FILLET_TYPES",
     "HOLE_SIZES",
     "HoleSize",
     "register_solid_features",
@@ -114,12 +115,44 @@ def _apply_kernel(ctx: BuildContext, action, what: str):  # type: ignore[no-unty
 # fillet
 # ---------------------------------------------------------------------------
 
+FILLET_TYPES = ("constant", "variable", "face", "full")
+
 _FILLET_SCHEMA: dict = {
     "type": "object",
     "properties": {
-        "edges": _ref_array("要做圓角的邊。" + EDGE_LIST_TEXT, min_items=0),
-        "faces": _ref_array("對這些面的所有邊做圓角（可與 edges 並用）。" + FACE_LIST_TEXT, min_items=0),
-        "radius": {**_NUMBER, "description": "圓角半徑（mm），正數；" + _NUMBER_TEXT},
+        "fillet_type": {
+            "type": "string",
+            "enum": list(FILLET_TYPES),
+            "default": "constant",
+            "description": (
+                "圓角種類：constant＝固定半徑（edges 的邊或 faces 的所有邊，需 radius）；"
+                "variable＝可變半徑（edges 是連成一條的邊鏈，radii 給鏈上每個頂點的半徑）；"
+                "face＝面圓角（faces 與 faces2 兩組面相接的邊，需 radius）；"
+                "full＝完全圓角（faces 是兩個互相平行的側面，center_face 是夾在中間的面，被一個半圓取代，半徑自動＝兩側面距離的一半）"
+            ),
+        },
+        "edges": _ref_array("constant／variable 要做圓角的邊。" + EDGE_LIST_TEXT, min_items=0),
+        "faces": _ref_array(
+            "constant＝對這些面的所有邊做圓角（可與 edges 並用）；face＝第一組面；full＝兩個側面。" + FACE_LIST_TEXT,
+            min_items=0,
+        ),
+        "faces2": _ref_array("fillet_type=face 的第二組面。" + FACE_LIST_TEXT, min_items=0),
+        "center_face": {
+            "type": "object",
+            "description": "fillet_type=full 的中間面：{\"kind\": \"face\", \"selector\": <面選取器>}，必須與兩個側面各共用一條邊",
+        },
+        "radius": {**_NUMBER, "description": "constant／face 的圓角半徑（mm），正數；" + _NUMBER_TEXT},
+        "radii": {
+            "type": "array",
+            "items": _NUMBER,
+            "minItems": 2,
+            "description": (
+                "fillet_type=variable 的半徑清單（mm）：依邊鏈的頂點順序每個頂點一個（開放的鏈＝邊數＋1 個，封閉的鏈＝邊數個）。"
+                "順序：開放的鏈從座標較小的一端（先比 x、再 y、再 z）開始，reverse=true 則反過來；頂點之間半徑平滑變化。"
+                "每個值可為數值或引用零件參數的運算式字串"
+            ),
+        },
+        "reverse": {"type": "boolean", "default": False, "description": "fillet_type=variable：反轉半徑的頂點順序"},
         "tangent_propagation": {
             "type": "boolean",
             "default": True,
@@ -129,15 +162,55 @@ _FILLET_SCHEMA: dict = {
             ),
         },
     },
-    "required": ["radius"],
+    "required": [],
     "additionalProperties": False,
 }
 
 
+def _face_set(ctx: BuildContext, key: str, shape: cadquery.Shape) -> list[cadquery.Face]:
+    return [get_face(shape, i) for i in _resolve_refs(ctx, key, "face")]
+
+
 def _build_fillet(ctx: BuildContext) -> cadquery.Shape:
     ctx = _build_context(ctx, _FILLET_SCHEMA)
-    radius = ctx.positive("radius")
+    params = ctx.feature.params
+    kind = ctx.choice("fillet_type", FILLET_TYPES, "constant")
     shape = _need_solid(ctx)
+    if kind == "variable":
+        if "radii" not in params:
+            raise _fail(ctx, "fillet_type 為 variable 時必須提供 radii（邊鏈上每個頂點的半徑）")
+        radii = [ctx.table.evaluate(r) if isinstance(r, str) else float(r) for r in params["radii"]]
+        edge_ids = _resolve_refs(ctx, "edges", "edge")
+        if not edge_ids:
+            raise _fail(ctx, "可變半徑圓角請選取組成邊鏈的邊")
+        edges = [get_edge(shape, i) for i in edge_ids]
+        return _apply_kernel(
+            ctx, lambda: solid_ops.fillet_variable(shape, edges, radii, bool(params["reverse"])), "可變半徑圓角"
+        )
+    if kind == "face":
+        radius = ctx.positive("radius")
+        first, second = _face_set(ctx, "faces", shape), _face_set(ctx, "faces2", shape)
+        if not first or not second:
+            raise _fail(ctx, "面圓角需要兩組面：faces 與 faces2 各至少選一個面")
+        edges = solid_ops.face_edges_between(shape, first, second)
+        if not edges:
+            raise _fail(ctx, "兩組面之間沒有共用的邊（面圓角目前只支援相接的面；相隔的面請改用完全圓角或加填料）")
+        return _apply_kernel(ctx, lambda: solid_ops.fillet_edges(shape, edges, radius), "面圓角")
+    if kind == "full":
+        sides = _face_set(ctx, "faces", shape)
+        if len(sides) != 2:
+            raise _fail(ctx, f"完全圓角需要剛好兩個側面（faces），目前選了 {len(sides)} 個")
+        ref = params.get("center_face")
+        if not isinstance(ref, dict) or ref.get("kind") != "face":
+            raise _fail(ctx, "完全圓角需要 center_face（夾在兩個側面之間的面）")
+        try:
+            center = get_face(shape, refs.resolve_face_reference(shape, ref.get("selector")))
+        except StaleReferenceError as exc:
+            raise _fail(ctx, f"參數 'center_face' 失效：{exc}") from None
+        return _apply_kernel(
+            ctx, lambda: solid_ops.fillet_full_round(shape, sides[0], center, sides[1]), "完全圓角"
+        )
+    radius = ctx.positive("radius")
     targets = _edge_targets(ctx)
     edges = [get_edge(shape, index) for index in targets]
     return _apply_kernel(ctx, lambda: solid_ops.fillet_edges(shape, edges, radius), "圓角")
@@ -245,15 +318,19 @@ _HOLE_SCHEMA: dict = {
     "properties": {
         "face": {
             "type": "object",
-            "description": "要打孔的平面：{\"kind\": \"face\", \"selector\": <面選取器>}（本特徵之前的實體上的平面）；孔朝實體內部鑽",
+            "description": (
+                "要打孔的面：{\"kind\": \"face\", \"selector\": <面選取器>}（本特徵之前的實體上的面）；孔朝實體內部鑽。"
+                "平面用 [u, v] 平面座標指定孔位；圓柱面等曲面用 [x, y, z] 世界座標（會投影到面上，孔軸沿該點的面法向）"
+            ),
         },
         "points": {
             "type": "array",
             "minItems": 1,
-            "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+            "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3},
             "description": (
-                "孔中心清單，每筆 [u, v]（mm），座標在該面的平面座標系：原點是世界原點在該面上的投影，"
+                "孔中心清單。平面：每筆 [u, v]（mm），座標在該面的平面座標系：原點是世界原點在該面上的投影，"
                 "水平面 u＝世界 +X、v＝世界 +Y；垂直面 u 沿水平方向、v 朝上（世界 +Z）。"
+                "曲面（圓柱面、圓錐面、球面…）：每筆 [x, y, z] 世界座標，會投影到最近的面上，孔軸垂直於該點的面（沿面法向往實體內鑽）。"
             ),
         },
         "hole_type": {
@@ -320,12 +397,16 @@ def _build_hole(ctx: BuildContext) -> cadquery.Shape:
         raise _fail(ctx, f"參數 'face' 必須是 face 參照，目前為 {ref!r}")
     try:
         face_index = refs.resolve_face_reference(shape, ref.get("selector"))
-        frame = refs.face_plane_frame(shape, face_index)
     except StaleReferenceError as exc:
         raise _fail(ctx, f"參數 'face' 失效：{exc}") from None
     face = get_face(shape, face_index)
-    normal = frame.normal
-    inward = (-normal[0], -normal[1], -normal[2])
+    curved = face.geomType() != "PLANE"
+    frame = None
+    if not curved:
+        try:
+            frame = refs.face_plane_frame(shape, face_index)
+        except StaleReferenceError as exc:
+            raise _fail(ctx, f"參數 'face' 失效：{exc}") from None
 
     if end == "blind":
         depth = ctx.positive("depth") if "depth" in params else None
@@ -340,21 +421,34 @@ def _build_hole(ctx: BuildContext) -> cadquery.Shape:
     widest = max(v for v in (diameter, cbore_d, csk_d) if v is not None) / 2.0
     result = shape
     for position, point in enumerate(params["points"]):
-        u, v = float(point[0]), float(point[1])
-        origin = tuple(
-            frame.origin[i] + u * frame.x_dir[i] + v * frame.y_dir[i] for i in range(3)
-        )
-        label = f"第 {position + 1} 個孔（u={u:g}, v={v:g}）"
-        if not solid_ops.point_in_face(face, origin):
-            raise _fail(ctx, f"{label}的中心不在所選的面上")
-        for k in range(_HOLE_CIRCLE_SAMPLES):
-            angle = 2.0 * math.pi * k / _HOLE_CIRCLE_SAMPLES
-            sample = tuple(
-                origin[i] + widest * (math.cos(angle) * frame.x_dir[i] + math.sin(angle) * frame.y_dir[i])
-                for i in range(3)
-            )
-            if not solid_ops.point_in_face(face, sample):
-                raise _fail(ctx, f"{label}超出所選面的邊界（或與其他孔、邊重疊）；請移動位置或縮小孔徑")
+        label = f"第 {position + 1} 個孔（{', '.join(f'{float(c):g}' for c in point)}）"
+        if curved:
+            if len(point) != 3:
+                raise _fail(ctx, f"{label}：曲面上的孔位要用 [x, y, z] 世界座標（會投影到面上）")
+            try:
+                origin, outward, inside = solid_ops.project_to_face(face, tuple(float(c) for c in point))
+            except KernelError as exc:
+                raise _fail(ctx, f"{label}：{exc}") from None
+            if not inside:
+                raise _fail(ctx, f"{label}投影後不在所選的面上；請把孔位移到面內")
+            inward = (-outward[0], -outward[1], -outward[2])
+        else:
+            assert frame is not None
+            if len(point) != 2:
+                raise _fail(ctx, f"{label}：平面上的孔位要用 [u, v]")
+            u, v = float(point[0]), float(point[1])
+            origin = tuple(frame.origin[i] + u * frame.x_dir[i] + v * frame.y_dir[i] for i in range(3))
+            inward = (-frame.normal[0], -frame.normal[1], -frame.normal[2])
+            if not solid_ops.point_in_face(face, origin):
+                raise _fail(ctx, f"{label}的中心不在所選的面上")
+            for k in range(_HOLE_CIRCLE_SAMPLES):
+                angle = 2.0 * math.pi * k / _HOLE_CIRCLE_SAMPLES
+                sample = tuple(
+                    origin[i] + widest * (math.cos(angle) * frame.x_dir[i] + math.sin(angle) * frame.y_dir[i])
+                    for i in range(3)
+                )
+                if not solid_ops.point_in_face(face, sample):
+                    raise _fail(ctx, f"{label}超出所選面的邊界（或與其他孔、邊重疊）；請移動位置或縮小孔徑")
         tool = solid_ops.hole_tool(
             origin,
             inward,
@@ -463,8 +557,10 @@ _TYPES = (
         schema=_FILLET_SCHEMA,
         build=_build_fillet,
         description=(
-            "固定半徑圓角：對 edges 列出的邊（或 faces 列出的面的所有邊）倒圓角，"
-            "預設沿相切的邊連續延伸。半徑過大時會回報最大可行值。需要先有實體。"
+            "圓角，fillet_type 選種類：constant（預設，固定半徑：edges 的邊或 faces 的所有邊，預設沿相切的邊延伸，"
+            "半徑過大時回報最大可行值）、variable（可變半徑：edges 是一條連續的邊鏈，radii 依頂點順序給半徑）、"
+            "face（面圓角：faces 與 faces2 兩組面相接的邊）、full（完全圓角：faces 兩個平行側面、center_face 中間面，"
+            "中間面被半圓取代）。需要先有實體。"
         ),
     ),
     FeatureType(
@@ -483,7 +579,7 @@ _TYPES = (
         schema=_HOLE_SCHEMA,
         build=_build_hole,
         description=(
-            "異型孔：在實體的一個平面上依 points 的位置鑽孔（朝實體內）。"
+            "異型孔：在實體的一個面上依 points 的位置鑽孔（朝實體內）；平面用 [u, v]，圓柱面等曲面用 [x, y, z] 世界座標，孔軸垂直於面。"
             "hole_type 可為 simple（直孔）、counterbore（柱孔）、countersink（錐孔）；"
             "end=blind 用 depth，end=through_all 完全貫穿；size 填 M3～M12 可補上常用孔徑。"
         ),
