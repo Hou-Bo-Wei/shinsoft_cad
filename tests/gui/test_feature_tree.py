@@ -178,4 +178,6 @@ def test_delete_via_menu_and_delete_key(setup, qapp):
 def test_context_menu_for_datum_items_only_offers_hide_and_show(setup):
     _, tree, *_ = setup
     actions = tree.build_context_menu(tree.topLevelItem(0).child(1)).actions()
-    assert [a.text() for a in actions] == ["隱藏"]
+    assert [a.text() for a in actions] == ["草圖", "隱藏"]  # Wave BA: a plane also starts a sketch
+    origin = tree.build_context_menu(tree.topLevelItem(0).child(0)).actions()
+    assert [a.text() for a in origin] == ["隱藏"]

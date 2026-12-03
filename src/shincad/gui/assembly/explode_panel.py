@@ -193,6 +193,7 @@ class ExplodePanel(QWidget):
         """Show the form; ``step_id`` selects that step for editing."""
         self.mode = "open"
         self._executed = 0
+        before = [p for p in self.selection.items() if p.kind in ("component", "face", "edge", "vertex")]
         self._busy = True
         self._reset_form()
         self._busy = False
@@ -201,6 +202,8 @@ class ExplodePanel(QWidget):
             self.select_step(step_id)
         else:
             self._refresh()
+            if before:  # components picked before the command are the first step's components
+                self.selection.set(before)
 
     def accept(self) -> bool:
         """✓: a pending step (components chosen, not yet added) is added first."""

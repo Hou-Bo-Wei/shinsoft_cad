@@ -33,6 +33,8 @@ class ModelPicker(QObject):
         self.scene = PickScene()
         self.scene.cut_provider = self._section_planes  # what a 剖面視角 cuts away cannot be picked
         self.enabled = True
+        #: Choosing a sketch plane: only faces and (all three standard) planes can be picked, planes by their inside.
+        self.plane_mode = False
         #: While set, a left click on a face calls ``point_placer(face_index, world_point)``
         #: instead of changing the selection (hole placement).
         self.point_placer = None
@@ -52,6 +54,12 @@ class ModelPicker(QObject):
         self.on_context_pick = None
         #: Called when the selection is cleared by a click on empty space or Esc.
         self.on_clear: list = []
+        #: Wave BB: ``hover_filter(pick) -> bool`` limits the orange pre-highlight to what an open selection box takes;
+        #: ``click_hooks`` get ``(pick, ctrl)`` first and return True when they used the click (no selection change);
+        #: ``escape_hooks`` get Esc first and return True when they used it (the selection stays).
+        self.hover_filter = None
+        self.click_hooks: list = []
+        self.escape_hooks: list = []
         self._style = style
         self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), viewport)
         self._escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -83,7 +91,7 @@ class ModelPicker(QObject):
         datum = scene.datum
         planes: dict[Pick, list] = {}
         for name in STANDARD_PLANES:
-            if not document.is_hidden(name):
+            if self.plane_mode or not document.is_hidden(name):
                 planes[Pick("datum_plane", key=name)] = datum.plane_corners(name)
         axes: dict[Pick, tuple] = {}
         for feature_id, corners in scene.reference.planes.items():
@@ -112,6 +120,8 @@ class ModelPicker(QObject):
         """The item under pixel (x, y) counted from the top-left of the 3D view."""
         renderer = self.viewport.scene.renderer
         view = View(renderer)
+        if self.plane_mode:
+            return self.scene.pick_plane_or_face(view, x, view.height - 1 - y_top)
         return self.scene.pick(view, x, view.height - 1 - y_top)
 
     def _on_hover(self, x: float, y_top: float) -> None:
@@ -134,6 +144,8 @@ class ModelPicker(QObject):
         """Orange highlight of the item under the cursor (not when it is selected already)."""
         target = self._hover_target
         shown = target if target is not None and target not in self.selection else None
+        if shown is not None and self.hover_filter is not None and not self.hover_filter(shown):
+            shown = None
         self._hover = shown
         self._hover_layer.set_geometry([] if shown is None else [self.scene.geometry(shown)])
         self.viewport.render()
@@ -182,6 +194,8 @@ class ModelPicker(QObject):
 
     def click(self, pick: Pick | None, *, ctrl: bool = False) -> None:
         """Apply a click on ``pick`` (None = empty space) to the selection."""
+        if pick is not None and any(hook(pick, ctrl) for hook in list(self.click_hooks)):
+            return
         if pick is None:
             if not ctrl:
                 self.selection.clear()
@@ -192,6 +206,8 @@ class ModelPicker(QObject):
             self.selection.set([pick])
 
     def _on_escape(self) -> None:
+        if self.enabled and any(hook() for hook in list(self.escape_hooks)):
+            return
         if self.enabled:
             self.selection.clear()
             self._announce_clear()
@@ -210,13 +226,22 @@ class ModelPicker(QObject):
         """Turn picking off while a sketch is edited (and clear the hover)."""
         self.enabled = enabled
         # an enabled Esc shortcut would clash with the sketch editor's Esc action
-        self._escape.setEnabled(enabled)
+        self._escape.setEnabled(enabled and not self.plane_mode)
         if not enabled:
             self.set_hover(None)
         self._select_layer.set_geometry(
             [self.scene.geometry(p) for p in self.selection.items()] if enabled else []
         )
         self.viewport.render()
+
+    def set_plane_mode(self, flag: bool) -> None:
+        """Start or end choosing a sketch plane (the Esc key is then the chooser's, not the picker's)."""
+        if flag == self.plane_mode:
+            return
+        self.plane_mode = flag
+        self._escape.setEnabled(self.enabled and not flag)
+        self.refresh()
+        self.set_hover(None)
 
     def hover(self) -> Pick | None:
         return self._hover

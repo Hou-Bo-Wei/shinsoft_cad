@@ -728,6 +728,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
     placement_changed = Signal(bool)
     #: The result shape of the form as it stands now (None: no preview).
     preview_changed = Signal(object)
+    #: Wave BB: what the selection boxes hold (or which box is active) changed: ``feature_highlight`` redraws.
+    highlights_changed = Signal()
 
     #: Milliseconds after the last form change before the preview is rebuilt.
     PREVIEW_DELAY_MS = 350
@@ -749,10 +751,13 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         self._active_box: ReferenceBox | None = None
         self._reselecting = False
         self.preview_error = ""
+        #: Wave BB: ``feature_highlight`` builds the previews (``run_now(request)`` -> (shape, message) and
+        #: ``start(request)``, which ends in ``finish_preview``); without it the controller does it synchronously.
+        self.preview_runner = None
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(self.PREVIEW_DELAY_MS)
-        self._preview_timer.timeout.connect(self.refresh_preview)
+        self._preview_timer.timeout.connect(self._preview_timer_fired)
 
         layout = QVBoxLayout(self)
         # PropertyManager header: feature icon, title, and the ✓ / ✗ buttons.
@@ -854,6 +859,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         self.edit_sketch_button.setVisible(False)
         self.apply_button.setVisible(False)
         self.cancel_button.setVisible(False)
+        self.highlights_changed.emit()
         self.mode_changed.emit()
 
     def edit_feature(self, feature_id: str) -> bool:
@@ -868,6 +874,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             self.clear()
             self.error_label.setText(f"找不到特徵型別 '{feature.type}'，無法編輯")
             return False
+        self._preview_timer.stop()
+        self.preview_changed.emit(None)  # no preview of an earlier form (or of the values just applied) stays
         self._mode = "edit"
         self._feature_id = feature_id
         # the model is shown as it was just before this feature, like SolidWorks does while editing
@@ -884,12 +892,15 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         self._show_buttons(is_sketch=feature.type == "sketch")
         status = part.statuses.get(feature_id)
         self.error_label.setText(status.message if status is not None and status.state == "error" else "")
+        self.highlights_changed.emit()
         return True
 
     def new_feature(self, type_name: str, initial: dict | None = None) -> bool:
         """Show an empty form for a feature to be added; ``initial`` overrides defaults."""
         if self.controller.part is None or not self._known_type(type_name):
             return False
+        self._preview_timer.stop()
+        self.preview_changed.emit(None)
         self._mode = "new"
         self._feature_id = None
         self.controller.set_edit_context(None)
@@ -912,6 +923,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         self.apply_button.setText("確定")
         self._show_buttons(is_sketch=False)
         self.error_label.setText("")
+        self.highlights_changed.emit()
         return True
 
     def _show_icon(self, type_name: str, params: dict) -> None:
@@ -1163,6 +1175,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
     def _reference_box_field(self, key: str, spec: RefSpec, value: Any) -> _Field:
         box = ReferenceBox(spec, self._describe)
         box.activated.connect(self._activate_box)
+        box.value_changed.connect(self.highlights_changed)
         if spec.id_kind:
             # the parameter holds feature ids; the box shows them as references
             def write(v: Any) -> None:
@@ -1232,6 +1245,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         )
         box = ReferenceBox(spec, self._describe)
         box.activated.connect(self._activate_box)
+        box.value_changed.connect(self.highlights_changed)
         pool: dict[str, list[dict]] = {}
 
         def write_groups(v: Any) -> None:
@@ -1392,6 +1406,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             self._active_box.set_active(False)
         self._active_box = box
         box.set_active(True)
+        self.highlights_changed.emit()
         # whatever is selected right now already counts
         self._on_selection_changed()
 
@@ -1405,6 +1420,29 @@ class PropertyPanel(KindSwitchMixin, QWidget):
                 if first_only:
                     break
 
+    def _reference_for_pick(self, pick: Pick, box: ReferenceBox) -> dict | None:
+        """The persistent reference ``pick`` stands for in ``box`` (None: it cannot become one)."""
+        part = self.controller.part
+        shape = self.controller.display_shape
+        if part is None:
+            return None
+        try:
+            ref = reference_from_pick(pick, shape)
+            if "body" in box.spec.accepts and pick.kind == "face":
+                ref = body_ui.body_ref_from_face_pick(pick, shape)  # a face stands for its body
+            if "surface" in box.spec.accepts and pick.kind in ("face", "surface"):
+                # a face of a surface body stands for that body; a solid's face stays a face where faces fit
+                ref = ref if pick.kind == "surface" else surface_ui.surface_ref_from_face_pick(
+                    pick, shape, ref, "face" in box.spec.accepts
+                )
+            if "feature" in box.spec.accepts and pick.kind == "face":
+                # a face stands for the feature that made it (patterns repeat features)
+                owner = feature_for_face(part, pick.index, shape, self.controller.edit_context)
+                ref = {"kind": "feature", "feature": owner} if owner is not None else None
+        except Exception:  # noqa: BLE001  (a pick that cannot become a reference is skipped)
+            return None
+        return ref
+
     def _take_selection(self, box: ReferenceBox) -> None:
         part = self.controller.part
         shape = self.controller.display_shape
@@ -1412,21 +1450,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             return
         found: list[dict] = []
         for pick in self._selection.items():
-            try:
-                ref = reference_from_pick(pick, shape)
-                if "body" in box.spec.accepts and pick.kind == "face":
-                    ref = body_ui.body_ref_from_face_pick(pick, shape)  # a face stands for its body
-                if "surface" in box.spec.accepts and pick.kind in ("face", "surface"):
-                    # a face of a surface body stands for that body; a solid's face stays a face where faces fit
-                    ref = ref if pick.kind == "surface" else surface_ui.surface_ref_from_face_pick(
-                        pick, shape, ref, "face" in box.spec.accepts
-                    )
-                if "feature" in box.spec.accepts and pick.kind == "face":
-                    # a face stands for the feature that made it (patterns repeat features)
-                    owner = feature_for_face(part, pick.index, shape, self.controller.edit_context)
-                    ref = {"kind": "feature", "feature": owner} if owner is not None else None
-            except Exception:  # noqa: BLE001  (a pick that cannot become a reference is skipped)
-                ref = None
+            ref = self._reference_for_pick(pick, box)
             if ref is not None and ref not in found:
                 found.append(ref)
         box.accept(found)
@@ -1473,22 +1497,95 @@ class PropertyPanel(KindSwitchMixin, QWidget):
     # -- live preview ---------------------------------------------------------------------------
 
     def _schedule_preview(self, *_args) -> None:  # type: ignore[no-untyped-def]
+        self.highlights_changed.emit()  # e.g. another source sketch picked in a combo
         if self._mode != "idle" and self._type_name not in (None, "sketch"):
+            if self.preview_runner is not None:
+                self.preview_runner.invalidate()  # a preview still being built is out of date now
             self._preview_timer.start()
+
+    def preview_request(self) -> tuple[str, dict, str | None] | None:
+        """(type, parameters, feature id) of the form as it stands now; None when nothing can be previewed."""
+        if self._mode == "idle" or self._type_name in (None, "sketch") or self._busy:
+            return None
+        params = {key: value for key, value in ((k, f.read()) for k, f in self._active_fields()) if value is not _UNSET}
+        return self._type_name, params, self._feature_id
+
+    def _preview_timer_fired(self) -> None:
+        """A short delay after the last change: the runner builds the preview off the UI path (else right here)."""
+        if self.preview_runner is None:
+            self.refresh_preview()
+            return
+        request = self.preview_request()
+        if request is not None:
+            self.preview_runner.start(request)
 
     def refresh_preview(self) -> None:
         """Rebuild the preview now (normally a short delay after the last change)."""
         self._preview_timer.stop()
-        if self._mode == "idle" or self._type_name in (None, "sketch") or self._busy:
+        request = self.preview_request()
+        if request is None:
             return
-        params = {key: value for key, value in ((k, f.read()) for k, f in self._active_fields()) if value is not _UNSET}
         try:
-            shape, message = self.controller.preview_feature(self._type_name, params, self._feature_id)
+            if self.preview_runner is not None:
+                shape, message = self.preview_runner.run_now(request)
+            else:
+                shape, message = self.controller.preview_feature(*request)
         except Exception as exc:  # noqa: BLE001  (a preview must never break editing)
             shape, message = None, f"預覽失敗：{exc}"
+        self.finish_preview(shape, message)
+
+    def finish_preview(self, shape, message: str) -> None:  # type: ignore[no-untyped-def]
+        """Show the outcome of a preview (``shape`` None and a message when the values do not build)."""
+        if self._mode == "idle":
+            return
         self.preview_error = message
         self.error_label.setText(f"預覽：{message}" if message else "")
         self.preview_changed.emit(shape)
+
+    # -- what the selection boxes hold (Wave BB) -------------------------------------------------
+
+    def highlight_entries(self) -> list[tuple[str, list[dict], bool]]:
+        """(key, references, is the active box) of every selection box, in form order, plus the source sketch."""
+        entries: list[tuple[str, list[dict], bool]] = []
+        for key, field in self._fields.items():
+            if key in self._hidden:
+                continue
+            widget = field.widget
+            if isinstance(widget, ReferenceBox):
+                entries.append((key, widget.refs(), widget is self._active_box))
+            elif key == "sketch" and self._type_name not in (None, "sketch", "sketch3d"):
+                value = field.read()
+                if isinstance(value, str) and value:
+                    entries.append((key, [{"kind": "sketch", "feature": value}], False))
+        return entries
+
+    def active_box_spec(self) -> RefSpec | None:
+        """What the active selection box accepts (None: no box is active)."""
+        return self._active_box.spec if self._active_box is not None and self._mode != "idle" else None
+
+    def toggle_pick_in_active_box(self, pick: Pick) -> bool:
+        """A click on something the active multi-box already holds takes it out again (like SolidWorks).
+
+        True when the click was used for that; anything else is a normal selection click.
+        """
+        box = self._active_box
+        if self._mode == "idle" or box is None or not box.spec.multi or self._selection is None:
+            return False
+        ref = self._reference_for_pick(pick, box)
+        if ref is None or ref not in box.refs():
+            return False
+        box.set_value([r for r in box.refs() if r != ref])
+        shape = self.controller.display_shape
+        picks: list[Pick] = []
+        for field in self._fields.values():
+            if isinstance(field.widget, ReferenceBox) and field.widget.spec.multi:
+                picks += [p for p in (pick_for_reference(r, shape) for r in field.widget.refs()) if p is not None]
+        self._reselecting = True
+        try:
+            self._selection.set(picks)
+        finally:
+            self._reselecting = False
+        return True
 
     # -- choices with side effects --------------------------------------------------------------
 

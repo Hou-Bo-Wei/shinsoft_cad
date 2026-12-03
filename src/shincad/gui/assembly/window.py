@@ -48,6 +48,7 @@ from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, compon
 from shincad.gui.assembly.display import AssemblyDisplay
 from shincad.gui.assembly.explode_panel import ExplodePanel
 from shincad.gui.assembly.explode_triad import ExplodeTriad
+from shincad.gui.assembly.interaction import AssemblyInteraction
 from shincad.gui.assembly.library_panel import STDPART_MIME, DesignLibraryPanel
 from shincad.gui.assembly.mass_dialog import MassPropertiesDialog
 from shincad.gui.assembly.mate_panel import MatePanel
@@ -127,7 +128,6 @@ class AssemblyWindow(QMainWindow):
         self.controller = AssemblyController(self)
         self.selection = SelectionModel(self)
         self.last_interferences: list = []
-        self._placing: str | None = None
         self._fit_next = True
         self._stale_check_enabled = True
 
@@ -189,12 +189,14 @@ class AssemblyWindow(QMainWindow):
         self.task_pane.add_tab("AI 助手", self.chat_panel)
         self.library_panel = DesignLibraryPanel(self.controller, self.selection)
         self.library_panel.toward_provider = self.toward_viewer
+        self.library_panel.placement_starter = self._begin_insert
         self.viewport.setAcceptDrops(True)
         self.viewport.installEventFilter(self)
         self.task_pane.add_tab("設計庫", self.library_panel)
         self.topdown = TopDownUi(self)  # Wave AM: SmartMates, new part, edit in context, 組態, large assemblies
         self.task_pane.add_tab("組態", self.topdown.config_panel)
         self.aq = AqUi(self)  # Wave AQ: 結合診斷, 間隙驗證, 孔對正, SpeedPak, 面的外部參考
+        self.interaction = AssemblyInteraction(self)  # Wave BC: insert ghost, mate glide, view right-click, armed commands
 
         self._build_layout()
         self._build_actions()
@@ -453,6 +455,7 @@ class AssemblyWindow(QMainWindow):
         self.tree.new_part_requested.connect(lambda: self.topdown.insert_new_part())
         self.tree.ext_refs_requested.connect(self.topdown.show_external_references)
         self.tree.speedpak_requested.connect(self.aq.on_speedpak)
+        self.tree.smart_fasteners_requested.connect(lambda _cid: self.begin_smart_fasteners())
         self.tree.edit_feature_in_context_requested.connect(self.topdown.show_context_feature)
         self.picker.on_smart_drop = self.topdown.on_smart_drop
         self.af_panel.finished.connect(self._af_finished)
@@ -529,6 +532,7 @@ class AssemblyWindow(QMainWindow):
 
     def refresh(self) -> None:
         """Redraw after a document change: components, picking, titles and the enabled commands."""
+        self.interaction.animator.stop()  # what is drawn now is the stored state, not a half-way glide
         assembly = self.controller.assembly
         document = self.controller.document
         needed = lightweight.shapes_needed(document, assembly)  # 輕量化: only the components the mates touch are loaded
@@ -726,9 +730,9 @@ class AssemblyWindow(QMainWindow):
         self.left_stack.setCurrentWidget(self.explode_panel)
         self.picker.drag_enabled = False
         self.picker.additive = True
+        self.picker.keep_on_empty_click = True
         self.confirmation_corner.set_open(True)
-        self.selection.clear()
-        self.explode_panel.open(step_id)
+        self.explode_panel.open(step_id)  # components picked before the command are taken over
         self._refresh_state()
 
     def _explode_preview_changed(self, offsets: object) -> None:
@@ -750,6 +754,7 @@ class AssemblyWindow(QMainWindow):
         self._triad_drag = None
         self.explode_triad.hide(render=False)
         self.picker.additive = False
+        self.picker.keep_on_empty_click = False
         self.picker.drag_enabled = True
         self._tree_from_flyout()
         self.confirmation_corner.set_open(False)
@@ -876,6 +881,11 @@ class AssemblyWindow(QMainWindow):
 
     def _drag_finished(self, component_id: str, pose: np.ndarray) -> None:
         """A mouse drag ended: store the result as one undoable ``component_move``."""
+        start = nested.stored_poses(self.controller.assembly).get(component_id)
+        if start is not None and np.allclose(start, pose, atol=1e-6):  # the mates leave it no way to go there
+            self.statusBar().showMessage("這個零組件被結合完全限制，拖不動（可先抑制或刪除限制它的結合）", 6000)
+            self.refresh()
+            return
         result = self.controller.execute(
             "component_move", {"component_id": component_id, "transform": P.to_list(pose)}, report=True
         )
@@ -1027,52 +1037,22 @@ class AssemblyWindow(QMainWindow):
     def _begin_insert(self, path: str) -> bool:
         if not self.controller.assembly.components:
             return self.controller.execute("component_insert", {"path": path}).ok
-        self._placing = path
-        self.picker.set_hover(None)
-        self.statusBar().showMessage("按一下圖形區放置零組件（Esc 取消；Enter 放在預設位置）")
-        return True
+        return self.interaction.begin_insert(path)
 
     def _click_override(self, x: float, y_top: float) -> bool:
-        return self._explode_click(x, y_top) or self._placing_click(x, y_top) or self._routing_click(x, y_top)
-
-    def _placing_click(self, x: float, y_top: float) -> bool:
-        if self._placing is None:
-            return False
-        view = View(self.viewport.scene.renderer)
-        origin, direction = view.ray(x, view.height - 1 - y_top)
-        point = None
-        if abs(direction[2]) > 1e-6:
-            t = -origin[2] / direction[2]
-            if t > 0:
-                point = origin + direction * t
-        self.finish_placement(None if point is None else [float(point[0]), float(point[1]), 0.0])
-        return True
+        return self._explode_click(x, y_top) or self.interaction.click(x, y_top) or self._routing_click(x, y_top)
 
     def finish_placement(self, position: list[float] | None) -> bool:
         """Drop the pending part at ``position`` (None: the default spot beside the others)."""
-        path, self._placing = self._placing, None
-        if path is None:
-            return False
-        params: dict = {"path": path}
-        if position is not None:
-            params["position"] = position
-        ok = self.controller.execute("component_insert", params).ok
-        self.statusBar().showMessage("已插入零組件" if ok else "插入失敗", 4000)
-        return ok
+        return self.interaction.finish_placement(position)
 
     def cancel_placement(self) -> None:
-        if self._placing is not None:
-            self._placing = None
-            self.statusBar().showMessage("已取消插入", 3000)
+        self.interaction.cancel_placement()
 
     def keyPressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        if self._placing is not None:
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self.finish_placement(None)
-                return
-            if event.key() == Qt.Key.Key_Escape:
-                self.cancel_placement()
-                return
+        if self.interaction.key_press(event.key()):
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def begin_mate(self) -> None:
@@ -1082,6 +1062,8 @@ class AssemblyWindow(QMainWindow):
         self._tree_to_flyout()
         self.left_stack.setCurrentWidget(self.mate_panel)
         self.picker.drag_enabled = False
+        self.picker.additive = True  # the second entity needs no Ctrl; a stray click on empty space keeps the box
+        self.picker.keep_on_empty_click = True
         self.confirmation_corner.set_open(True)
         self.mate_panel.open_new()
         self._refresh_state()
@@ -1099,6 +1081,8 @@ class AssemblyWindow(QMainWindow):
     def _mate_finished(self, accepted: bool) -> None:
         self._tree_from_flyout()
         self.picker.drag_enabled = True
+        self.picker.additive = False
+        self.picker.keep_on_empty_click = False
         self.confirmation_corner.set_open(False)
         if accepted:
             self.selection.clear()
@@ -1134,12 +1118,14 @@ class AssemblyWindow(QMainWindow):
         self.left_stack.setCurrentWidget(self.af_panel)
         self.picker.drag_enabled = False
         self.picker.additive = True
+        self.picker.keep_on_empty_click = True
         self.confirmation_corner.set_open(True)
 
     def _af_finished(self, accepted: bool) -> None:
         self._tree_from_flyout()
         self.picker.drag_enabled = True
         self.picker.additive = False
+        self.picker.keep_on_empty_click = False
         self.confirmation_corner.set_open(False)
         self.af_overlay.set_tool(None)
         self.selection.clear()
@@ -1220,7 +1206,34 @@ class AssemblyWindow(QMainWindow):
                         self.drop_standard_part(params, float(point.x()), float(point.y()))
                 event.acceptProposedAction()
                 return True
+            files = self._dropped_part_files(data)
+            if files:  # part / subassembly files dragged in from a file manager
+                if event.type() == QEvent.Type.Drop and not self._busy_forms() and not self.controller.locked:
+                    point = event.position()
+                    self.drop_part_files(files, float(point.x()), float(point.y()))
+                event.acceptProposedAction()
+                return True
         return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _dropped_part_files(data) -> list[str]:  # type: ignore[no-untyped-def]
+        if not data.hasUrls():
+            return []
+        files = [u.toLocalFile() for u in data.urls() if u.isLocalFile()]
+        return [f for f in files if f.lower().endswith((".shcad", ASSEMBLY_SUFFIX))]
+
+    def drop_part_files(self, files: list[str], x: float, y_top: float) -> bool:
+        """Part files dropped on the view at pixel (x, y_top): the first goes under the cursor, the rest beside the others
+        (the very first component of an empty assembly goes to the origin and is fixed)."""
+        ratio = self.viewport.input_widget.devicePixelRatioF()
+        position = None if not self.controller.assembly.components else self.interaction.placement.position_at(x * ratio, y_top * ratio)
+        ok = True
+        for i, path in enumerate(files):
+            params: dict = {"path": path}
+            if i == 0 and position is not None:
+                params["position"] = position
+            ok = self.controller.execute("component_insert", params).ok and ok
+        return ok
 
     # -- electrical routing -------------------------------------------------------------------------------
 
@@ -1410,11 +1423,8 @@ class AssemblyWindow(QMainWindow):
             self.wire_dialog.refresh()
 
     def _preview(self, poses: object) -> None:
-        """Show the solved result of the mate being made (None: back to the real positions)."""
-        if poses is None:
-            assembly = self.controller.assembly
-            poses = nested.stored_poses(assembly)
-        self.display.set_poses(poses)  # type: ignore[arg-type]
+        """Show the solved result of the mate being made (None: back to the real positions); the parts glide there."""
+        self.interaction.preview(poses)
 
     def _reference_changed(self, info: object) -> None:
         """The angle mate's reference direction as a small arrow in the view (None: hidden)."""
@@ -1564,7 +1574,10 @@ class AssemblyWindow(QMainWindow):
                     self.motion_panel.select_driver("motor", result.data["motor_id"])
                 return result.ok
         what = "圓柱面或直線邊" if kind == "linear" else "圓柱面或圓形邊"
-        self.statusBar().showMessage(f"請先在圖形區選取馬達要{'沿著' if kind == 'linear' else '繞'}的{what}", 6000)
+        self.interaction.arm(  # click the motor first, then the entity: it waits for the pick
+            f"請在圖形區點選馬達要{'沿著' if kind == 'linear' else '繞'}的{what}",
+            lambda: any(p.kind in ("face", "edge") for p in self.selection.items()), lambda: self._add_motor(kind),
+        )
         return False
 
     def add_linear_motor(self) -> bool:

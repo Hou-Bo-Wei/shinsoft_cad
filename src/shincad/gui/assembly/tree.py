@@ -6,7 +6,7 @@ from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
-from shincad.assembly import nested
+from shincad.assembly import asm_configs, nested
 from shincad.assembly.library import ASSEMBLY_SUFFIX, SubNode, library
 from shincad.assembly.model import MATE_LABELS, Assembly
 from shincad.assembly.routing_solve import get_routing_result
@@ -99,6 +99,8 @@ class AssemblyTree(QTreeWidget):
     #: Wave AQ: SpeedPak of a subassembly component ("build" / "use" / "full", component id); a feature of the part that is
     #: edited in context was double-clicked (component id, feature id).
     speedpak_requested = Signal(str, str)
+    #: Wave BC: 智慧型扣件… from a component's menu (the component's id).
+    smart_fasteners_requested = Signal(str)
     edit_feature_in_context_requested = Signal(str, str)
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
@@ -499,7 +501,10 @@ class AssemblyTree(QTreeWidget):
                     else:
                         menu.addAction("使用 SpeedPak", lambda: self.speedpak_requested.emit("use", value))
             self._add_configuration_menu(menu, component)
+            self._add_display_menu(menu, component)
             menu.addAction("解除抑制" if component.suppressed else "抑制", lambda: self.act_toggle_suppressed(value))
+            if not sub:
+                menu.addAction("智慧型扣件…", lambda: self.smart_fasteners_requested.emit(value))
             menu.addAction("重新命名…", lambda: self.act_rename(value))
             menu.addSeparator()
             menu.addAction("刪除", lambda: self.act_delete_component(value))
@@ -564,6 +569,28 @@ class AssemblyTree(QTreeWidget):
             action = submenu.addAction(text, lambda n=name: self.act_set_configuration(component.id, n))
             action.setCheckable(True)
             action.setChecked(name == component.config)
+
+    #: 變更透明度: the opacity choices (value, label).
+    OPACITIES = ((1.0, "不透明"), (0.75, "75%"), (0.5, "50%"), (0.25, "25%"))
+
+    def _add_display_menu(self, menu: QMenu, component) -> None:  # type: ignore[no-untyped-def]
+        """隱藏／顯示 and 變更透明度 (the active 顯示狀態 holds both; they change nothing in mates or BOM)."""
+        look = asm_configs.display_effective(self.controller.assembly).get(component.id, {})
+        hidden = bool(look.get("hidden"))
+        menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_hidden(component.id, not hidden))
+        submenu = menu.addMenu("變更透明度")
+        current = look.get("opacity")
+        current = 1.0 if current is None else float(current)
+        for value, text in self.OPACITIES:
+            action = submenu.addAction(text, lambda v=value: self.act_set_opacity(component.id, v))
+            action.setCheckable(True)
+            action.setChecked(abs(value - current) < 1e-6)
+
+    def act_set_hidden(self, component_id: str, hidden: bool) -> None:
+        self.controller.execute("display_state_set", {"component_ids": [component_id], "hidden": hidden})
+
+    def act_set_opacity(self, component_id: str, opacity: float) -> None:
+        self.controller.execute("display_state_set", {"component_ids": [component_id], "opacity": opacity})
 
     def act_set_configuration(self, component_id: str, config: str) -> None:
         self.controller.execute("component_config_set", {"component_id": component_id, "config": config})

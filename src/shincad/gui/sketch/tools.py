@@ -601,16 +601,31 @@ class SelectTool(Tool):
         self.ws.hover_external = (
             self.ws.pick_external(p.pos, p.tol) if (p.shift or p.ctrl) and self.ws.hover is None else None
         )
+        # the origin is always pickable (SolidWorks): it shows the snap glyph, a click selects it
+        origin = self._origin_xy(p) if self.ws.hover is None and self.ws.hover_external is None else None
+        self._hint = Hint("origin", origin) if origin is not None else None
+
+    def _origin_xy(self, p: Pointer) -> Vec2 | None:
+        """Where the model origin lies in the sketch when the pointer is on it (cheap: no model projection)."""
+        xy0 = self.ws.sketch.plane.to_2d((0.0, 0.0, 0.0))
+        return xy0 if dist(xy0, p.pos) <= p.tol else None
+
+    def _origin_item(self, p: Pointer):  # type: ignore[no-untyped-def]
+        """The model origin as a reference item when the pointer is on it."""
+        if self._origin_xy(p) is None or self.ws.external_items is None:
+            return None
+        return next((item for item in self.ws.external_items() if item.key == "origin"), None)
 
     def click(self, p: Pointer) -> None:
         target = self._at(p)
-        if target is None and (p.shift or p.ctrl):
-            item = self.ws.pick_external(p.pos, p.tol)
+        if target is None:
+            item = self.ws.pick_external(p.pos, p.tol) if (p.shift or p.ctrl) else self._origin_item(p)
             if item is not None:
                 try:
                     target = self.ws.adopt_external(item)
                 except SketchError as exc:
                     self._fail(exc)
+        self._hint = None
         self.ws.hover_external = None
         if target is None:
             if not p.ctrl:

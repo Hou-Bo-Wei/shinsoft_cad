@@ -166,6 +166,8 @@ class FeatureTree(QTreeWidget):
     edit_requested = Signal(str)
     #: User asked to edit a sketch feature's geometry (menu 編輯草圖); the feature id.
     edit_sketch_requested = Signal(str)
+    #: 草圖 on a plane of the tree (right-click): the Pick kind ("datum_plane" / "ref_plane") and its key.
+    sketch_on_plane_requested = Signal(str, str)
     #: User double-clicked a feature: show its dimensions in the graphics area (as SolidWorks does).
     dimensions_requested = Signal(str)
     #: The 平板型式 item was double-clicked or its menu asked to switch between folded and flat.
@@ -536,6 +538,8 @@ class FeatureTree(QTreeWidget):
         if kind in (KIND_PLANE, KIND_ORIGIN):
             token = item.data(0, VALUE_ROLE) or "origin"
             hidden = self.controller.document.is_hidden(token)
+            if kind == KIND_PLANE:
+                menu.addAction(icon("sketch"), "草圖", lambda: self.sketch_on_plane_requested.emit("datum_plane", token))
             menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_visible(token, hidden))
             return menu
         if kind != KIND_FEATURE or part is None:
@@ -547,6 +551,8 @@ class FeatureTree(QTreeWidget):
             menu.addAction(icon("edit_sketch"), "編輯草圖", lambda: self.edit_sketch_requested.emit(feature_id))
         else:
             menu.addAction(icon("edit_feature"), "編輯特徵", lambda: self.edit_requested.emit(feature_id))
+        if feature.type == "ref_plane":
+            menu.addAction(icon("sketch"), "草圖", lambda: self.sketch_on_plane_requested.emit("ref_plane", feature_id))
         if feature.type in REFERENCE_TYPES:
             hidden = self.controller.document.is_hidden(feature_id)
             menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_visible(feature_id, hidden))

@@ -26,21 +26,31 @@ def _polydata(points: np.ndarray) -> vtk.vtkPolyData:
 class HighlightLayer:
     """One colour of highlight: translucent faces, thick lines and big points."""
 
-    def __init__(self, renderer: vtk.vtkRenderer, color: Color) -> None:
+    def __init__(
+        self,
+        renderer: vtk.vtkRenderer,
+        color: Color,
+        *,
+        fill_opacity: float = 0.55,
+        line_width: float = 4.0,
+        offset: float = -3.0,
+    ) -> None:
         self._renderer = renderer
-        self._fill = self._actor(color, opacity=0.55)
-        self._lines = self._actor(color, opacity=1.0, line_width=4.0)
+        self._offset = offset
+        self._fill = self._actor(color, opacity=fill_opacity)
+        self._lines = self._actor(color, opacity=1.0, line_width=line_width)
         self._points = self._actor(color, opacity=1.0, point_size=11.0)
         self.empty = True
 
     def _actor(
         self, color: Color, *, opacity: float, line_width: float = 1.0, point_size: float = 1.0
     ) -> vtk.vtkActor:
+        offset = self._offset
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetResolveCoincidentTopologyToPolygonOffset()
-        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-3.0, -3.0)
-        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-3.0, -3.0)
-        mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-3.0)
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(offset, offset)
+        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(offset, offset)
+        mapper.SetRelativeCoincidentTopologyPointOffsetParameter(offset)
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
         props = actor.GetProperty()

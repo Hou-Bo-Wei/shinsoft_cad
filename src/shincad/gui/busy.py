@@ -9,6 +9,7 @@ such a moment, or immediately when the previous operation was slow too.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -94,6 +95,8 @@ class BusyIndicator:
             self.end()
 
     def _on_feature(self, index: int, total: int, name: str) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return  # a preview rebuilding on a worker thread must not touch the status bar
         if not self._visible and time.monotonic() - self._t0 <= SHOW_AFTER:
             return
         self._display(f"{BUSY_TEXT}（{name}　{index + 1}/{total}）", index, total)

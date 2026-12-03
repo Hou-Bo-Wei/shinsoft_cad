@@ -381,6 +381,25 @@ class Scene:
             self._preview_dimmed = True
             self.set_dimmed(True, 0.2)
 
+    def set_preview_actors(self, actors: list, dim_opacity: float | None = None) -> None:
+        """Show ``actors`` (the overlay of ``feature_highlight``) as the feature preview; ``[]`` removes it.
+
+        With ``dim_opacity`` the model is faded to that opacity while the preview is shown.
+        """
+        for actor in self._preview_actors:
+            if actor not in actors:
+                self.renderer.RemoveActor(actor)
+        self._preview_actors = list(actors)
+        for actor in self._preview_actors:
+            self.renderer.AddActor(actor)
+        if self._preview_actors and dim_opacity is not None:
+            if not self._dimmed or self._preview_dimmed:
+                self._preview_dimmed = True
+                self.set_dimmed(True, dim_opacity)
+        elif self._preview_dimmed:
+            self._preview_dimmed = False
+            self.set_dimmed(False)
+
     def has_preview(self) -> bool:
         return bool(self._preview_actors)
 

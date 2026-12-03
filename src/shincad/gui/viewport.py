@@ -379,6 +379,11 @@ class ViewportWidget(QWidget):
         self.scene.set_preview(shape)
         self.render()
 
+    def set_preview_actors(self, actors: list, dim_opacity: float | None = None) -> None:
+        """The overlay actors of a feature preview (``[]`` removes them); see ``Scene.set_preview_actors``."""
+        self.scene.set_preview_actors(actors, dim_opacity)
+        self.render()
+
     def clear(self) -> None:
         self.scene.clear()
         self.render()

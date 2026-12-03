@@ -59,9 +59,12 @@ _FLIP_LABELS = {
 }
 _PICKABLE = ("face", "edge", "vertex", "component", "datum_plane", "origin", "ref_plane", "ref_axis", "curve")
 _PROMPT = (
-    "在圖形區或特徵樹選取兩個要結合的面、邊、頂點、基準面、原點或參考幾何（Ctrl＋點選可取消）。"
+    "依序在圖形區或特徵樹點選兩個要結合的面、邊、頂點、基準面、原點或參考幾何（不必按 Ctrl，也可以先選好再按「結合」）。"
+    "再點一下已選的實體可取消；在下方清單點選一項後按 Delete 也可移除。"
     "寬度：4 個平面（寬度的 2 面＋凸耳的 2 面）；對稱：2 個實體＋對稱平面；路徑：1 個點＋路徑的邊（或特徵樹裡的一條組合件曲線）。"
 )
+_ASK_FIRST = "請選取第一個要結合的實體（面、邊、頂點、基準面或原點）。"
+_ASK_SECOND = "已選第一個實體，請再選第二個（不必按 Ctrl）。"
 
 
 def suggest_type(kind_a: str, kind_b: str, radius_a: bool, radius_b: bool) -> str:
@@ -96,7 +99,11 @@ class MatePanel(QWidget):
         self._busy = False
         self._refs: list[MateRef] = []
         self._entities: list[Entity | None] = []
+        #: The pick behind each row of the 「要結合的實體」 box (so Delete can drop exactly that one).
+        self._box_picks: list[Pick] = []
         self._type: str | None = None
+        #: The type was clicked by the user (a new pick then keeps it); otherwise a new pick suggests one again.
+        self._type_user = False
         self._trial_ok = False
         #: 反向 of the angle mate's reference direction, relative to what the mate has (or would get) by itself.
         self._ref_reversed = False
@@ -128,6 +135,7 @@ class MatePanel(QWidget):
         layout.addWidget(QLabel("要結合的實體"))
         self.picks = QListWidget()
         self.picks.setFixedHeight(92)
+        self.picks.setToolTip("選取一項後按 Delete 可從結合移除該實體")
         layout.addWidget(self.picks)
 
         layout.addWidget(self._rule("結合類型"))
@@ -233,6 +241,7 @@ class MatePanel(QWidget):
         self._edit_id = None
         self._user_alignment = None
         self._type = None
+        self._type_user = False
         self._ref_reversed = False
         self._edit_ref_dir = None
         self.reverse_button.setChecked(False)
@@ -241,7 +250,7 @@ class MatePanel(QWidget):
         for button in self.type_buttons.values():
             button.setAutoExclusive(False)
             button.setChecked(False)
-        self._read_selection()
+        self._read_selection(replace=False)
 
     def open_edit(self, mate_id: str) -> None:
         """Change the value, flip or alignment of an existing mate."""
@@ -332,18 +341,48 @@ class MatePanel(QWidget):
 
     def _selection_changed(self) -> None:
         if self.mode == "new" and not self._busy:
-            self._read_selection()
+            self._read_selection(replace=True)
 
-    def _read_selection(self) -> None:
+    def _read_selection(self, replace: bool = True) -> None:
+        """Rebuild the box from the selection. With ``replace`` a pick that no mate can use together with the ones
+        before it takes the place of the previous one (SolidWorks lets the newest pick win) instead of leaving a
+        box nothing can be made from."""
         picks = [p for p in self.selection.items() if p.kind in _PICKABLE]
         if len(picks) > _MAX_PICKS:
-            self._busy = True
-            try:
-                self.selection.set(picks[:_MAX_PICKS])
-            finally:
-                self._busy = False
+            self._set_selection(picks[:_MAX_PICKS])
             picks = picks[:_MAX_PICKS]
-        self._refs, self._entities = [], []
+        built = self._build(picks)
+        notice = ""
+        if len(built) >= 3 and not any(self._type_allowed(t) for t in MATE_TYPES):
+            if replace:
+                dropped = built[-2]
+                picks = [p for p in picks if p != dropped[0]]
+                self._set_selection(picks)
+                built = self._build(picks)
+                notice = "這幾個實體無法一起結合：已用新選的取代前一個。"
+            else:
+                notice = "選取的實體無法一起結合（一般結合只要兩個）：點選一項按 Delete 移除多餘的。"
+        self._choose_default_type()
+        self._update_options()
+        self._preview()
+        if not self._refs:
+            self._say(_ASK_FIRST)
+        elif len(self._refs) == 1:
+            self._say(_ASK_SECOND)
+        if notice:
+            current = self.message.text()
+            self._say(notice + (f"\n{current}" if current else ""), error=not replace)
+
+    def _set_selection(self, picks: list[Pick]) -> None:
+        self._busy = True
+        try:
+            self.selection.set(picks)
+        finally:
+            self._busy = False
+
+    def _build(self, picks: list[Pick]) -> list[tuple[Pick, MateRef]]:
+        """Refs and entities of ``picks`` (the ones that cannot be mated are named in the message and left out)."""
+        self._refs, self._entities, self._box_picks = [], [], []
         self.picks.clear()
         for pick in picks:
             try:
@@ -354,10 +393,25 @@ class MatePanel(QWidget):
                 continue
             self._refs.append(ref)
             self._entities.append(entity)
+            self._box_picks.append(pick)
             self.picks.addItem(describe_ref(ref, self._name_of(ref.component)))
-        self._choose_default_type()
-        self._update_options()
-        self._preview()
+        return list(zip(self._box_picks, self._refs))
+
+    def remove_entry(self, row: int | None = None) -> bool:
+        """Drop one entity of the box from the selection (the current row when ``row`` is None)."""
+        row = self.picks.currentRow() if row is None else row
+        if self.mode != "new" or not 0 <= row < len(self._box_picks):
+            return False
+        gone = self._box_picks[row]
+        self.selection.set([p for p in self.selection.items() if p != gone])
+        return True
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.mode == "new" and self.picks.currentRow() >= 0:
+            self.remove_entry()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _entity_of(self, ref: MateRef) -> Entity | None:
         if ref.kind == "curve":  # one of the assembly's own 3D curves (only the 路徑 mate takes it)
@@ -431,6 +485,7 @@ class MatePanel(QWidget):
         count = len(self._refs)
         if count < 2 or len(self._entities) != count:
             self._type = None
+            self._type_user = False
             for t, button in self.type_buttons.items():
                 button.setEnabled(False)
                 button.setChecked(False)
@@ -451,7 +506,7 @@ class MatePanel(QWidget):
                     wanted = next((t for t in MATE_TYPES if self._type_allowed(t)), wanted)
         else:
             wanted = next((t for t in ("width", "symmetric", "path") if self._type_allowed(t)), "")
-        if self._type is None or not self.type_buttons[self._type].isEnabled():
+        if self._type is None or not self._type_user or not self.type_buttons[self._type].isEnabled():
             self._type = wanted or None
         for t, button in self.type_buttons.items():
             button.setChecked(t == self._type)
@@ -508,6 +563,7 @@ class MatePanel(QWidget):
         if self.mode == "edit":
             return
         self._type = mate_type
+        self._type_user = True
         for t, button in self.type_buttons.items():
             button.setChecked(t == mate_type)
         self._busy = True

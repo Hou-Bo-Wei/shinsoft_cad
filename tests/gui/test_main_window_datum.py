@@ -100,7 +100,7 @@ def test_the_tree_menu_hides_and_shows_a_datum_plane_with_a_grey_icon(window, qa
     item = tree.topLevelItem(0).child(3)  # 右視基準面
     assert item.text(0) == "右視基準面"
     visible_icon = item.icon(0).pixmap(16, 16).toImage().pixelColor(8, 8).name()
-    tree.build_context_menu(item).actions()[0].trigger()
+    tree.build_context_menu(item).actions()[-1].trigger()
     qapp.processEvents()
     item = tree.topLevelItem(0).child(3)
     assert window.controller.document.is_hidden("right")
@@ -111,8 +111,8 @@ def test_the_tree_menu_hides_and_shows_a_datum_plane_with_a_grey_icon(window, qa
     opaque = [grey_icon.pixelColor(x, y) for x in range(16) for y in range(16) if grey_icon.pixelColor(x, y).alpha() > 0]
     assert visible_icon != "" and opaque
     assert all(c.red() == c.green() == c.blue() for c in opaque)  # no colour left
-    assert [a.text() for a in tree.build_context_menu(item).actions()] == ["顯示"]
-    tree.build_context_menu(item).actions()[0].trigger()
+    assert [a.text() for a in tree.build_context_menu(item).actions()] == ["草圖", "顯示"]
+    tree.build_context_menu(item).actions()[-1].trigger()
     assert not window.controller.document.is_hidden("right")
 
 

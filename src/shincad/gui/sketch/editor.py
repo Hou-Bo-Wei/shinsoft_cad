@@ -294,7 +294,11 @@ class SketchEditor(QObject):
     # -- entering and leaving ----------------------------------------------------------------
 
     def insert_sketch(self, ask: bool = True) -> bool:
-        """插入 → 草圖: on the selected planar face, reference plane or datum plane, else ask (``ask``)."""
+        """插入 → 草圖: on the selected planar face, reference plane or datum plane (3D view or tree).
+
+        With nothing usable selected and ``ask`` the plane is chosen by clicking (the plane-choosing
+        state of :class:`PlanePicker`, no dialog); without ``ask`` nothing happens.
+        """
         if self.active:
             return False
         if self.controller.part is None:
@@ -303,17 +307,37 @@ class SketchEditor(QObject):
         selection = self.window.selection  # type: ignore[attr-defined]
         face = selection.first("face")
         if face is not None:
-            return self.begin_on_face(face.index)
+            if self.begin_on_pick(face):
+                return True
+            return self._choose_plane(ask, keep_message=True)  # a curved face: the message says so, then pick again
         ref_plane = selection.first("ref_plane")
         if ref_plane is not None:
-            return self.begin_on_reference_plane(ref_plane.key)
+            return self.begin_on_pick(ref_plane)
         datum = selection.first("datum_plane")
         plane = datum.key if datum is not None else self.window.feature_tree.selected_plane()  # type: ignore[attr-defined]
-        if plane is None and ask:
-            plane = self.ask_plane()
-        if plane is None:
+        if plane is not None:
+            return self.begin_new(plane)
+        return self._choose_plane(ask)
+
+    def _choose_plane(self, ask: bool, keep_message: bool = False) -> bool:
+        if not ask:
             return False
-        return self.begin_new(plane)
+        picker = getattr(self.window, "plane_picker", None)
+        if picker is not None:
+            return picker.begin(quiet=keep_message)
+        plane = self.ask_plane()  # a window without the plane-choosing state
+        return plane is not None and self.begin_new(plane)
+
+    def begin_on_pick(self, pick) -> bool:  # type: ignore[no-untyped-def]
+        """Start a sketch on what a 3D pick or a tree item stands for: a planar face or a plane."""
+        if pick.kind == "face":
+            return self.begin_on_face(pick.index)
+        if pick.kind == "datum_plane":
+            return self.begin_new(pick.key)
+        if pick.kind == "ref_plane":
+            return self.begin_on_reference_plane(pick.key)
+        self._message("請選擇基準面或模型的平面來建立草圖")
+        return False
 
     def start_smart_dimension(self) -> bool:
         """智慧型尺寸 from anywhere: in a sketch it selects the tool; outside one it opens the selected

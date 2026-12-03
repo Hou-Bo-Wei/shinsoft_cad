@@ -123,6 +123,8 @@ class DesignLibraryPanel(QWidget):
         column.addStretch(0)
         #: ``() -> [x, y, z] | None``: the direction towards the viewer (the window gives the camera's).
         self.toward_provider: Callable[[], list[float] | None] = lambda: None
+        #: ``(part file path) -> bool``: the window lets the part follow the cursor until a click drops it.
+        self.placement_starter: Callable[[str], bool] | None = None
         self.smart_button.clicked.connect(lambda: self.smart_fasteners())
         self.tree.currentItemChanged.connect(self._standard_changed)
         self.tree.itemDoubleClicked.connect(lambda *_: self.insert())
@@ -257,6 +259,8 @@ class DesignLibraryPanel(QWidget):
         if not params:
             return False
         hole, stop = self.fastener_picks()
+        if hole is None and self.placement_starter is not None and self.controller.assembly.components:
+            return self._place_by_click(params)
         if hole is not None:
             params["hole"] = hole
             if stop is not None:
@@ -271,6 +275,21 @@ class DesignLibraryPanel(QWidget):
         self.status.setText(text)
         self.message.emit(text)
         return result.ok
+
+    def _place_by_click(self, params: dict) -> bool:
+        """No hole picked: the standard part follows the cursor in the view and a click drops it (like 插入零組件)."""
+        try:
+            path = stdparts.ensure_part(params["standard"], params["size"], params.get("length"))
+        except Exception as exc:  # noqa: BLE001  (generator failure)
+            text = f"無法產生標準件：{exc}"
+            ok = False
+        else:
+            ok = bool(self.placement_starter(str(path)))  # type: ignore[misc]
+            text = "移動滑鼠到想放的位置，按一下放置標準件（Esc 取消）" if ok else "無法開始放置標準件"
+        self.status.setStyleSheet("color: #55606e;" if ok else "color: #c0392b;")
+        self.status.setText(text)
+        self.message.emit(text)
+        return ok
 
     # -- drop on a hole ------------------------------------------------------------------------------------------
 

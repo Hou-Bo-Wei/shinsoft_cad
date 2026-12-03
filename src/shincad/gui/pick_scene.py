@@ -309,6 +309,28 @@ class PickScene:
         point = origin + direction * t[i]
         return int(self._tri_face[i]), (float(point[0]), float(point[1]), float(point[2]))
 
+    def pick_plane_or_face(self, view: View, x: float, y: float) -> Pick | None:
+        """The model face under display pixel (x, y), else the datum plane (anywhere inside it), nearest first.
+
+        Used while a sketch plane is being chosen: only surfaces count, never edges or vertices. A face wins
+        over the planes drawn in front of it (the big standard planes would otherwise cover the whole block).
+        """
+        origin, direction = view.ray(x, y)
+        face = self._face_hit(view, origin, direction)
+        if face is not None:
+            return Pick("face", face[0])
+        best: tuple[float, Pick] | None = None
+        for pick, corners in self._planes.items():
+            if len(corners) < 4:
+                continue
+            v0 = np.array([corners[0], corners[0]])
+            e1 = np.array([corners[1] - corners[0], corners[2] - corners[0]])
+            e2 = np.array([corners[2] - corners[0], corners[3] - corners[0]])
+            t = float(np.min(_ray_triangles(origin, direction, v0, e1, e2)))
+            if np.isfinite(t) and (best is None or t < best[0]):
+                best = (t, pick)
+        return best[1] if best is not None else None
+
     def pick(self, view: View, x: float, y: float) -> Pick | None:
         """The item under display pixel (x, y); ``None`` over empty space."""
         cursor = np.array([x, y], dtype=float)

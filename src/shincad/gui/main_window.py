@@ -49,6 +49,7 @@ from shincad.gui.surface_tools import SURFACE_TAB, SurfaceTools
 from shincad.gui.material_ui import MaterialTools
 from shincad.gui.appearance_ui import APPEARANCE_TAB, AppearanceTools
 from shincad.gui.face_handle import FaceHandle
+from shincad.gui.feature_highlight import FeatureHighlight
 from shincad.gui.sketch_picture_display import SketchPictureView
 from shincad.gui.forming_ui import FormingPlacement
 from shincad.gui.thread_ui import ThreadTools
@@ -60,9 +61,10 @@ from shincad.gui.param_table import ParamTable
 from shincad.gui import thumbnails
 from shincad.gui.productivity import ProductivityHost
 from shincad.gui.property_panel import PropertyPanel
-from shincad.gui.selection import SelectionModel
+from shincad.gui.selection import Pick, SelectionModel
 from shincad.gui.selection_sync import SelectionTreeSync
 from shincad.gui.sketch.editor import SketchEditor
+from shincad.gui.sketch.plane_pick import PlanePicker
 from shincad.gui.sketch3d.editor3d import Sketch3DEditor
 from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
@@ -135,6 +137,7 @@ class MainWindow(QMainWindow):
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         step("建立草圖編輯器…")
         self.sketch_editor = SketchEditor(self)
+        self.plane_picker = PlanePicker(self)  # 草圖 with nothing selected: click a plane (no dialog)
         self.sketch_pictures = SketchPictureView(self)  # Wave AR: sketch pictures in the 3D view
         self.sketch3d_editor = Sketch3DEditor(self)  # Wave AC
         for menu_action in self.menuBar().actions():
@@ -142,10 +145,12 @@ class MainWindow(QMainWindow):
                 menu_action.menu().insertAction(self.extrude_boss_action, self.sketch3d_editor.insert_action)
         self.graphics_context = GraphicsContext(self)
         self.face_handle = FaceHandle(self)  # Wave AE: drag arrow for 移動面 / 偏移面
+        self.feature_highlight = FeatureHighlight(self)  # Wave BB: box highlights and the yellow preview of a feature form
         self.forming_placement = FormingPlacement(self)  # Wave AR: click placement + rotation handle of 成形工具
         self.dimension_overlay = self.graphics_context.overlay
         self.left_pane.add_property_page(self.property_panel)
         self.left_pane.add_property_page(self.sketch_editor.panel)
+        self.left_pane.add_property_page(self.plane_picker.panel)
         self.left_pane.add_property_page(self.sketch3d_editor.panel)
         self.view_actions.add_relations_action(self.sketch_editor.relations_action, self.sketch_editor.toggle_relations)
         step("建立指令列…")
@@ -341,7 +346,7 @@ class MainWindow(QMainWindow):
 
         insert_menu = self.menuBar().addMenu("插入")
         self.sketch_action = self._add_enabled(
-            insert_menu, "草圖", self._sketch_clicked, "sketch", "在選取的平面或面上開始畫草圖；編輯草圖時按一下結束草圖"
+            insert_menu, "草圖", self._sketch_clicked, "sketch", "在選取的平面或面上開始畫草圖（沒選時再點一個平面或面）；編輯草圖時按一下結束草圖"
         )
         self.extrude_boss_action = self._add_enabled(
             insert_menu, "伸長填料/基材", lambda: self.insert_extrude("add"), "extrude_boss", "把選取的草圖伸長成實體"
@@ -583,14 +588,18 @@ class MainWindow(QMainWindow):
         self.property_panel.set_sketch_editing_enabled(True)
         self.property_panel.edit_sketch_requested.connect(self._edit_sketch)
         self.feature_tree.edit_sketch_requested.connect(self._edit_sketch)
+        self.feature_tree.sketch_on_plane_requested.connect(
+            lambda kind, key: self.sketch_editor.begin_on_pick(Pick(kind, key=key))
+        )
         self.feature_tree.selection_changed.connect(self._sync_selected_sketch)
         self.sketch_editor.mode_changed.connect(self._refresh_state)
         self.sketch_editor.mode_changed.connect(self._on_sketch_mode_changed)
+        self.plane_picker.mode_changed.connect(self._update_property_manager)
+        self.property_panel.mode_changed.connect(self._form_opened)
         self.confirmation_corner.confirmed.connect(self._corner_confirmed)
         self.confirmation_corner.cancelled.connect(self._corner_cancelled)
         self.property_panel.mode_changed.connect(self._update_property_manager)
         self.property_panel.placement_changed.connect(self._set_point_placement)
-        self.property_panel.preview_changed.connect(self.viewport.set_preview)
         self.sketch_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
         self.sketch3d_editor.mode_changed.connect(self._refresh_state)
         self.sketch3d_editor.mode_changed.connect(self._on_sketch3d_mode_changed)
@@ -604,8 +613,15 @@ class MainWindow(QMainWindow):
         """The 草圖 button: start a sketch, or (in one) 結束草圖."""
         if self.sketch_editor.active:
             self.sketch_editor.confirm()
+        elif self.plane_picker.active:
+            self.plane_picker.cancel()  # pressed again while it waits for a plane: take it back
         else:
             self.sketch_editor.insert_sketch()
+
+    def _form_opened(self) -> None:
+        """A feature form took the PropertyManager: a plane no longer has to be chosen for a sketch."""
+        if self.property_panel.mode != "idle":
+            self.plane_picker.cancel(False)
 
     def _edit_sketch(self, feature_id: str) -> None:
         """編輯草圖: the 2D or the 3D sketch editor, by the type of the feature."""
@@ -631,7 +647,7 @@ class MainWindow(QMainWindow):
         self.command_manager.set_current_tab("草圖" if active else "特徵")
         self.sketch_action.setText("結束草圖" if active else "草圖")
         self.sketch_action.setIcon(icon("sketch_exit" if active else "sketch"))
-        self.sketch_action.setToolTip("結束草圖\n儲存草圖並回到零件" if active else "草圖\n在選取的平面或面上開始畫草圖")
+        self.sketch_action.setToolTip("結束草圖\n儲存草圖並回到零件" if active else "草圖\n在選取的平面或面上開始畫草圖（沒選時再點一個平面或面）")
         self._update_property_manager()
         self._update_titles()
 
@@ -650,6 +666,10 @@ class MainWindow(QMainWindow):
             tree = pane.release_tree()
             self.flyout.attach(tree)
             pane.show_property_manager(self.property_panel)
+        elif self.plane_picker.active:
+            tree = pane.release_tree()  # the planes in the tree are choices too
+            self.flyout.attach(tree)
+            pane.show_property_manager(self.plane_picker.panel)
         else:
             self.flyout.detach()
             pane.take_back_tree()
@@ -661,6 +681,7 @@ class MainWindow(QMainWindow):
         """✓ / ✗ at the viewport's top-right while a sketch or a feature form is open."""
         self.confirmation_corner.set_open(
             self.sketch_editor.active or self.sketch3d_editor.active or self.property_panel.mode != "idle"
+            or self.plane_picker.active
         )
 
     def _update_titles(self) -> None:
@@ -679,6 +700,8 @@ class MainWindow(QMainWindow):
             self.sketch_editor.confirm()
         elif self.sketch3d_editor.active:
             self.sketch3d_editor.confirm()
+        elif self.plane_picker.active:
+            self.statusBar().showMessage("請先選擇一個基準面或平面", 5000)
         else:
             self.property_panel.apply()
 
@@ -687,6 +710,8 @@ class MainWindow(QMainWindow):
             self.sketch_editor.cancel()
         elif self.sketch3d_editor.active:
             self.sketch3d_editor.cancel()
+        elif self.plane_picker.active:
+            self.plane_picker.cancel()
         else:
             self.property_panel.cancel()
 
@@ -763,6 +788,8 @@ class MainWindow(QMainWindow):
             ):
                 action.setEnabled(False)
             self.sketch_action.setEnabled(self.sketch_editor.active)  # it reads 結束草圖 now (a 3D sketch ends in the corner)
+            if self.sketch_editor.active and not controller.locked and not self.sketch3d_editor.active:
+                self._enable_feature_commands_in_sketch()
             self.feature_tree.setEnabled(False)
             self.param_table.setEnabled(False)
             return
@@ -793,6 +820,36 @@ class MainWindow(QMainWindow):
             action.setEnabled(sketches >= 2)  # a sweep or loft needs at least two sketches
         self.delete_action.setEnabled(selected is not None)
         self.export_action.setEnabled(controller.part is not None)
+
+    def _enable_feature_commands_in_sketch(self) -> None:
+        """SolidWorks: a feature command clicked inside a sketch closes the sketch first, so they stay usable."""
+        has_solid = self.controller.part is not None and self.controller.part.shape is not None
+        for action in (
+            self.extrude_boss_action, self.extrude_cut_action, self.sweep_boss_action, self.sweep_cut_action,
+            self.loft_boss_action, self.loft_cut_action, self.ref_plane_action, self.ref_axis_action,
+            *self._sketch_dependent_actions(),
+        ):
+            action.setEnabled(True)
+        for action in self._solid_actions():
+            action.setEnabled(has_solid)
+
+    def _leave_sketch_for_feature(self) -> bool:
+        """A feature command was clicked while a sketch is open (or its plane is being chosen).
+
+        The sketch is closed as ✓ would (one undo step, rebuilt) and stays selected, so the feature that
+        starts next takes it as its profile. False when the sketch could not be closed (it stays open).
+        """
+        editor = self.sketch_editor
+        if self.plane_picker.active:
+            self.plane_picker.cancel(False)
+        if not editor.active:
+            return True
+        feature_id = editor.feature_id
+        if not editor.confirm() or editor.active:
+            return False
+        if feature_id is not None:
+            self.feature_tree.select_feature(feature_id)  # an unchanged edit selects nothing by itself
+        return True
 
     def _sketch_dependent_actions(self) -> tuple[QAction, ...]:
         return (self.revolve_boss_action, self.revolve_cut_action)
@@ -828,7 +885,9 @@ class MainWindow(QMainWindow):
         self.property_panel.edit_feature(feature_id)
 
     def insert_extrude(self, mode: str) -> bool:
-        """Open the new-feature form for an extrude of the selected sketch."""
+        """Open the new-feature form for an extrude of the selected sketch (the open sketch, if any)."""
+        if not self._leave_sketch_for_feature():
+            return False
         selected = self.feature_tree.selected_feature()
         if selected is None or selected.type != "sketch":
             return False
@@ -839,7 +898,9 @@ class MainWindow(QMainWindow):
         return self.property_panel.new_feature("extrude", initial)
 
     def insert_revolve(self, mode: str) -> bool:
-        """Open the new-feature form for a revolve of the selected sketch."""
+        """Open the new-feature form for a revolve of the selected sketch (the open sketch, if any)."""
+        if not self._leave_sketch_for_feature():
+            return False
         selected = self.feature_tree.selected_feature()
         if selected is None or selected.type != "sketch":
             return False
@@ -871,6 +932,8 @@ class MainWindow(QMainWindow):
 
     def insert_rib(self) -> bool:
         """肋: the selected sketch (an open curve) is the rib line."""
+        if not self._leave_sketch_for_feature():
+            return False
         selected = self.feature_tree.selected_feature()
         initial: dict = {"thickness": DEFAULT_RIB_THICKNESS}
         if selected is not None and selected.type == "sketch":
@@ -911,6 +974,8 @@ class MainWindow(QMainWindow):
 
     def insert_reference_plane(self) -> bool:
         """插入 → 參考幾何 → 基準面: the form takes the current selection as its base."""
+        if not self._leave_sketch_for_feature():
+            return False
         kinds = [p.kind for p in self.selection.items()]
         plane_like = any(k in ("face", "datum_plane", "ref_plane") for k in kinds)
         if plane_like and any(k in ("edge", "ref_axis") for k in kinds):
@@ -920,6 +985,8 @@ class MainWindow(QMainWindow):
 
     def insert_reference_axis(self) -> bool:
         """插入 → 參考幾何 → 基準軸: the mode follows what is selected."""
+        if not self._leave_sketch_for_feature():
+            return False
         picks = self.selection.items()
         kinds = [p.kind for p in picks]
         mode = "edge"
@@ -949,6 +1016,8 @@ class MainWindow(QMainWindow):
             return False
 
     def _open_new_feature(self, type_name: str, initial: dict) -> bool:
+        if not self._leave_sketch_for_feature():
+            return False
         return self.property_panel.new_feature(type_name, initial)
 
     def _delete_selected(self) -> None:
@@ -958,6 +1027,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
+        self.feature_highlight.shutdown()
         if not self.sketch_editor.request_close() or not self.sketch3d_editor.request_close():
             event.ignore()
             return

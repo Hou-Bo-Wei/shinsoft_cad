@@ -741,6 +741,10 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         """True while Ctrl is held (for click callbacks)."""
         return bool(self._interactor is not None and self._interactor.GetControlKey())
 
+    def shift_down(self) -> bool:
+        """True while Shift is held (assembly: Shift-drag turns a component instead of moving it)."""
+        return bool(self._interactor is not None and self._interactor.GetShiftKey())
+
     def alt_down(self) -> bool:
         """True while Alt is held (SmartMates: Alt-drag in the assembly)."""
         return bool(self._interactor is not None and self._interactor.GetAltKey())

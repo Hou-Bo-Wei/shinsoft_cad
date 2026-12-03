@@ -293,4 +293,6 @@ def test_design_library_without_a_hole_just_inserts_the_part(window, hole_rig, q
     panel.choose("ISO 7089", "M6")
     count = len(assembly_of(window).components)
     assert panel.insert()
+    assert window.interaction.placing  # Wave BC: the part follows the cursor and a click drops it
+    assert window.finish_placement([120.0, 80.0, 0.0])
     assert len(assembly_of(window).components) == count + 1 and not assembly_of(window).mates

@@ -33,6 +33,8 @@ HOVER: Color = (1.0, 0.75, 0.30)
 RED: Color = (0.9, 0.05, 0.05)
 GREY: Color = (0.35, 0.35, 0.40)
 GREEN: Color = (0.0, 0.6, 0.15)
+#: The snap glyph (origin, point, midpoint, on-edge, grid): SolidWorks draws it yellow.
+YELLOW: Color = (1.0, 0.78, 0.0)
 #: Linked external references (model geometry): dashed dark purple.
 PURPLE: Color = (0.42, 0.10, 0.55)
 GRID: Color = (0.80, 0.82, 0.87)
@@ -384,13 +386,14 @@ class SketchRenderer:
         self.conflict = Layer(renderer, RED, line_width=3.0)
         self.preview = Layer(renderer, GREY, line_width=1.5)
         self.hint = Layer(renderer, GREEN, line_width=2.0)
+        self.snap_hint = Layer(renderer, YELLOW, line_width=3.5)
         self.origin = Layer(renderer, (0.55, 0.1, 0.1), line_width=1.5)
         self.dim_lines = {key: Layer(renderer, color, line_width=1.5) for key, color in DIM_COLORS.items()}
         self.dim_fills = {key: FillLayer(renderer, color) for key, color in DIM_COLORS.items()}
         self._layers = [
             self.grid, self.geometry, self.construction, self.external, self.external_points,
             self.points, self.blocks, self.selected, self.selected_points,
-            self.hover, self.conflict, self.preview, self.hint, self.origin,
+            self.hover, self.conflict, self.preview, self.hint, self.snap_hint, self.origin,
             *self.dim_lines.values(),
         ]
         self._labels: list[vtk.vtkBillboardTextActor3D] = []
@@ -591,27 +594,29 @@ class SketchRenderer:
     def _update_hint(self, hint: Hint | None, mm_per_px: float) -> None:
         if hint is None:
             self.hint.set_data([])
+            self.snap_hint.set_data([])
             return
         half = SNAP_HALF_PX * mm_per_px
+        x, y = hint.xy
+        snap_shapes: list[list[Vec2]] = []
+        shapes: list[list[Vec2]] = []
         if hint.kind == "origin":
-            shape = _ring(hint.xy, half)
+            # a ring round a small square: the sketch origin, the first thing most sketches start from
+            snap_shapes = [_ring(hint.xy, half * 1.3), _square(hint.xy, half * 0.35)]
         elif hint.kind == "midpoint":
-            x, y = hint.xy
-            shape = [(x - half, y - half), (x + half, y - half), (x, y + half), (x - half, y - half)]
+            snap_shapes = [[(x - half, y - half), (x + half, y - half), (x, y + half), (x - half, y - half)]]
         elif hint.kind == "edge":
-            x, y = hint.xy
-            shape = [(x - half, y - half), (x + half, y + half), (x, y), (x - half, y + half), (x + half, y - half)]
+            snap_shapes = [[(x - half, y - half), (x + half, y + half), (x, y), (x - half, y + half), (x + half, y - half)]]
         elif hint.kind == "grid":
-            x, y = hint.xy
-            shape = [(x - half, y), (x + half, y), (x, y), (x, y - half), (x, y + half)]
+            snap_shapes = [[(x - half, y), (x + half, y), (x, y), (x, y - half), (x, y + half)]]
         elif hint.kind in ("horizontal", "vertical"):
-            shape = _diamond(hint.xy, half)
+            shapes = [_diamond(hint.xy, half)]
         else:
-            shape = _square(hint.xy, half)
-        shapes = [shape]
+            snap_shapes = [_square(hint.xy, half)]
         if hint.guide is not None:
             shapes.append(list(hint.guide))
         self.hint.set_data(self._lines3(shapes))
+        self.snap_hint.set_data(self._lines3(snap_shapes))
 
     def _glyph_corners(self, center: Vec2, half: float) -> list[tuple[float, float, float]]:
         x, y = center

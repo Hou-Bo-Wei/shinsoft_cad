@@ -39,6 +39,8 @@ class AssemblyPicker(QObject):
         self.drag_enabled = True
         #: A plain click adds to / removes from the selection (a form is collecting components).
         self.additive = False
+        #: With ``additive``: a click on empty space keeps the selection (a stray click must not empty the form's box).
+        self.keep_on_empty_click = False
         #: ``() -> Assembly`` the drag solves against (set by the window).
         self.assembly_source: Callable[[], Assembly] | None = None
         #: Called with the poses of every component while dragging.
@@ -51,6 +53,13 @@ class AssemblyPicker(QObject):
         self.collision_mode = "off"
         self.on_drag_collision: Callable[[DragSession | None], None] | None = None
         self.on_clear: list[Callable[[], None]] = []
+        #: ``() -> bool`` consulted first on Esc (a form to cancel, a placement); True means it took the key.
+        self.on_escape: list[Callable[[], bool]] = []
+        #: ``(x, y_top) -> bool`` consulted first on a mouse move without buttons; True means it took the move
+        #: (the part being placed follows the cursor and nothing is highlighted).
+        self.hover_override: Callable[[float, float], bool] | None = None
+        #: ``(pick or None, x, y_top)`` for a right click (the component menu of the view).
+        self.on_context_pick: Callable[[Pick | None, float, float], None] | None = None
         #: ``(component id) -> translation`` of the exploded view: what is drawn is the solved pose plus this.
         self.offset_of: Callable[[str], np.ndarray] | None = None
         #: ``(x, y_top) -> bool`` consulted first on a click; True means it took the click (placing a part).
@@ -74,6 +83,7 @@ class AssemblyPicker(QObject):
         self._drag: DragSession | None = None
         self._drag_press: tuple[float, float] | None = None
         self._drag_shift = np.zeros(3)
+        self._drag_rotates = False
         self._drag_plane: tuple[np.ndarray, np.ndarray] | None = None
         self._components: set[str] = set()
         renderer = viewport.scene.renderer
@@ -82,6 +92,7 @@ class AssemblyPicker(QObject):
         style = viewport.interaction_style
         style.on_left_click = self._on_click
         style.on_hover = self._on_hover
+        style.on_right_click = self._on_right_click
         style.on_left_drag_begin = self._begin_drag
         style.on_left_drag = self._drag_to
         style.on_left_drag_end = self._end_drag
@@ -154,6 +165,8 @@ class AssemblyPicker(QObject):
             return None
 
     def _on_hover(self, x: float, y_top: float) -> None:
+        if self.hover_override is not None and self.hover_override(x, y_top):
+            return
         if self.enabled and self._drag is None:
             self.set_hover(self._safe_pick(x, y_top))
 
@@ -183,9 +196,15 @@ class AssemblyPicker(QObject):
         if self.enabled:
             self.click(self._safe_pick(x, y_top), ctrl=self._style.control_down())
 
+    def _on_right_click(self, x: float, y_top: float) -> None:
+        if self.enabled and self.on_context_pick is not None:
+            self.on_context_pick(self._safe_pick(x, y_top), x, y_top)
+
     def click(self, pick: Pick | None, *, ctrl: bool = False) -> None:
         """Apply a click on ``pick`` (None = empty space) to the selection."""
         if pick is None:
+            if self.additive and self.keep_on_empty_click:
+                return
             if not ctrl:
                 self.selection.clear()
                 self._announce_clear()
@@ -195,6 +214,9 @@ class AssemblyPicker(QObject):
             self.selection.set([pick])
 
     def _on_escape(self) -> None:
+        for handler in list(self.on_escape):
+            if handler():
+                return
         if self.enabled:
             self.selection.clear()
             self._announce_clear()
@@ -207,6 +229,12 @@ class AssemblyPicker(QObject):
         if self.enabled:
             self._select_layer.set_geometry([self.scene.geometry_of(p) for p in self.selection.items()])
         self._draw_hover()
+
+    def hide_highlights(self) -> None:
+        """Hide the hover and selection highlights until the next ``refresh`` (components are gliding to new poses)."""
+        self.set_hover(None)
+        self._select_layer.set_geometry([])
+        self.viewport.render()
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
@@ -253,6 +281,7 @@ class AssemblyPicker(QObject):
                 self.on_drag_error(str(exc))
             return False
         self._drag_press = (x, view.height - 1 - y_top)
+        self._drag_rotates = self.drag_tool == "rotate" or self._style.shift_down()  # Shift-drag turns it
         origin = np.array(point)
         self._drag_plane = (origin, view.direction.copy())
         self.set_hover(None)
@@ -275,7 +304,7 @@ class AssemblyPicker(QObject):
         view = View(self.viewport.scene.renderer)
         y = view.height - 1 - y_top
         try:
-            if self.drag_tool == "rotate":
+            if self._drag_rotates:
                 assert self._drag_press is not None
                 dx, dy = x - self._drag_press[0], y - self._drag_press[1]
                 camera = self.viewport.scene.renderer.GetActiveCamera()

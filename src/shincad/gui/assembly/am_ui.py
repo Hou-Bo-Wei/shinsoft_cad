@@ -416,8 +416,12 @@ class TopDownUi(QObject):
 
     def smart_mate_from_selection(self) -> dict | None:
         picks = self.window.selection.items()
-        if len(picks) != 2:
-            self.window.statusBar().showMessage("智慧結合：請先選取兩個面、邊或頂點（屬於不同零組件）", 6000)
+        if len(picks) != 2:  # click the command first, then the two entities: it waits for them
+            window = self.window
+            window.interaction.arm(
+                "智慧結合：請依序點選兩個面、邊或頂點（屬於不同零組件，不必按 Ctrl）",
+                lambda: len(window.selection.items()) == 2, self.smart_mate_from_selection,
+            )
             return None
         return self.smart_mate(picks[0], picks[1])
 
@@ -458,8 +462,11 @@ class TopDownUi(QObject):
         """插入新零件: ``plane`` is a ``component_new_part`` plane spec (default: the selected datum plane or planar face)."""
         window = self.window
         plane = plane or self._plane_from_selection()
-        if plane is None:
-            window.statusBar().showMessage("插入新零件：請先選取一個基準面或平面（零件會放在上面）", 6000)
+        if plane is None:  # the plane may be picked after the command
+            window.interaction.arm(
+                "插入新零件：請點選一個基準面或平面（零件會放在上面）", lambda: self._plane_from_selection() is not None,
+                lambda: self.insert_new_part(name, None, path),
+            )
             return None
         if name is None:
             name, ok = QInputDialog.getText(window, "插入新零件", "新零件名稱：", text="新零件")
@@ -480,8 +487,13 @@ class TopDownUi(QObject):
 
     def edit_selected_in_context(self) -> object | None:
         picks = [p for p in self.window.selection.items() if p.kind in ("component", "face", "edge", "vertex")]
-        if not picks:
-            self.window.statusBar().showMessage("編輯零件：請先選取一個零組件", 6000)
+        if not picks:  # the component may be picked after the command
+            window = self.window
+            window.interaction.arm(
+                "編輯零件：請在圖形區或特徵樹點選要編輯的零組件",
+                lambda: any(p.kind in ("component", "face", "edge", "vertex") for p in window.selection.items()),
+                self.edit_selected_in_context,
+            )
             return None
         return self.edit_in_context(nested.top_id(picks[0].key))
 

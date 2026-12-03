@@ -136,16 +136,14 @@ def test_sketch_action_uses_the_selected_plane_and_turns_the_camera(window):
     assert editor.tool_name == "select"
 
 
-def test_sketch_action_without_a_selected_plane_asks_which_plane(window):
+def test_sketch_action_without_a_selected_plane_waits_for_a_plane_click_not_a_dialog(window):
     editor = window.sketch_editor
-    asked = []
-    editor.ask_plane = lambda: asked.append(1) or None
+    editor.ask_plane = lambda: pytest.fail("no modal plane dialog any more")
     window.feature_tree.setCurrentItem(window.feature_tree.topLevelItem(0))
     window.sketch_action.trigger()
-    assert asked and not editor.active
-    editor.ask_plane = lambda: "right"
-    window.sketch_action.trigger()
-    assert editor.active and editor.plane_name == "right"
+    assert window.plane_picker.active and not editor.active
+    window.feature_tree.setCurrentItem(window.feature_tree.topLevelItem(0).child(3))  # 右視基準面
+    assert editor.active and editor.plane_name == "right" and not window.plane_picker.active
 
 
 def test_the_document_is_frozen_while_sketching_and_restored_afterwards(window):
