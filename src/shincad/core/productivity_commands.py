@@ -22,7 +22,7 @@ __all__ = ["register_commands"]
 #: The system options the assistant may read and change (the shortcut, S-toolbar and gesture tables are for the dialogs).
 OPTION_KEYS = (
     "background_bottom", "background_top", "background_gradient", "hover_color", "select_color", "view_animation",
-    "view_animation_ms", "grid_visible", "grid_snap", "grid_spacing", "autosave_enabled", "autosave_minutes", "recent_max",
+    "view_animation_ms", "assembly_right_drag", "grid_visible", "grid_snap", "grid_spacing", "autosave_enabled", "autosave_minutes", "recent_max",
     "default_open_folder", "default_save_folder",
 )
 
@@ -165,6 +165,10 @@ def _specs() -> list[CommandSpec]:
                     "select_color": {"type": "string", "description": "選取的高亮顏色 #RRGGBB"},
                     "view_animation": {"type": "boolean", "description": "切換視角時是否用動畫"},
                     "view_animation_ms": {"type": "integer", "minimum": 50, "maximum": 2000, "description": "視角動畫時間（毫秒，越小越快）"},
+                    "assembly_right_drag": {
+                        "type": "string", "enum": ["rotate_component", "rotate_view", "gesture"],
+                        "description": "組合件右鍵拖曳：rotate_component=旋轉零組件（空白處旋轉視角，預設）、rotate_view=旋轉視角、gesture=滑鼠手勢",
+                    },
                     "grid_visible": {"type": "boolean", "description": "新草圖預設顯示網格"},
                     "grid_snap": {"type": "boolean", "description": "新草圖預設吸附網格"},
                     "grid_spacing": {"type": "number", "description": "新草圖預設網格間距（mm）"},

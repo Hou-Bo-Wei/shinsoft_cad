@@ -88,6 +88,14 @@ DEFAULT_GESTURES: dict[str, dict[str, Any]] = {
 }
 
 
+#: assembly right-button drag modes -> label shown in the options dialog
+ASSEMBLY_RIGHT_DRAG: dict[str, str] = {
+    "rotate_component": "旋轉零組件（空白處旋轉視角）",
+    "rotate_view": "旋轉視角",
+    "gesture": "滑鼠手勢",
+}
+
+
 class OptionsError(ValueError):
     """An option has a value that is not allowed; the message is zh-TW."""
 
@@ -138,6 +146,9 @@ class SystemOptions:
     view_animation: bool = True
     #: duration of an animated view change in ms (慢 800 … 快 100)
     view_animation_ms: int = 350
+    #: assembly 3D view, right-button drag: "rotate_component" (on a component it turns that component, on empty
+    #: space it orbits the view), "rotate_view" (always orbits the view) or "gesture" (滑鼠手勢)
+    assembly_right_drag: str = "rotate_component"
     grid_visible: bool = False
     grid_snap: bool = False
     grid_spacing: float = 10.0
@@ -178,6 +189,8 @@ class SystemOptions:
             setattr(self, name, _check_color(name, getattr(self, name)))
         for name in ("background_gradient", "view_animation", "grid_visible", "grid_snap", "autosave_enabled"):
             _check_bool(name, getattr(self, name))
+        if self.assembly_right_drag not in ASSEMBLY_RIGHT_DRAG:
+            raise OptionsError(f"assembly_right_drag 只能是 {'、'.join(ASSEMBLY_RIGHT_DRAG)}")
         self.view_animation_ms = _check_int("view_animation_ms", self.view_animation_ms, 50, 2000)
         self.grid_spacing = _check_float("grid_spacing", self.grid_spacing, 0.001, 100000)
         self.autosave_minutes = _check_int("autosave_minutes", self.autosave_minutes, 1, 240)

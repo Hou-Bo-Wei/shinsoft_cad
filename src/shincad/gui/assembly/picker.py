@@ -9,6 +9,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 
+from shincad.core.options import app_options
 from shincad.assembly import nested
 from shincad.assembly.drag import DragError, DragSession
 from shincad.assembly.model import Assembly
@@ -96,6 +97,9 @@ class AssemblyPicker(QObject):
         style.on_left_drag_begin = self._begin_drag
         style.on_left_drag = self._drag_to
         style.on_left_drag_end = self._end_drag
+        style.on_right_drag_begin = self._begin_right_drag
+        style.on_right_drag_move = self._drag_to
+        style.on_right_drag_end = self._end_drag
         self._style = style
         self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), viewport)
         self._escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -263,6 +267,24 @@ class AssemblyPicker(QObject):
             self._handle_active = True
             self.set_hover(None)
             return True
+        return bool(self._start_component_drag(x, y_top, rotate=self.drag_tool == "rotate" or self._style.shift_down()))
+
+    def _begin_right_drag(self, x: float, y_top: float) -> bool | str:
+        """Right-button drag per the 組合件右鍵拖曳 option: turn the component under the cursor, else orbit the view."""
+        mode = app_options().options.assembly_right_drag
+        if mode == "gesture":
+            return False
+        if mode == "rotate_component":
+            started = self._start_component_drag(x, y_top, rotate=True)
+            if started is None:
+                return True  # a fixed / fully defined component: the hint is shown, nothing moves
+            if started:
+                return True
+        return "orbit"
+
+    def _start_component_drag(self, x: float, y_top: float, *, rotate: bool) -> bool | None:
+        """Start moving (or turning) the component under the cursor: True when started, False when there is none,
+        None when there is one but it cannot move (the reason went to ``on_drag_error``)."""
         if not (self.enabled and self.drag_enabled) or self.assembly_source is None:
             return False
         view = View(self.viewport.scene.renderer)
@@ -279,9 +301,9 @@ class AssemblyPicker(QObject):
         except DragError as exc:
             if self.on_drag_error is not None:
                 self.on_drag_error(str(exc))
-            return False
+            return None
         self._drag_press = (x, view.height - 1 - y_top)
-        self._drag_rotates = self.drag_tool == "rotate" or self._style.shift_down()  # Shift-drag turns it
+        self._drag_rotates = rotate  # the rotate tool, Shift+left drag or a right drag turns it
         origin = np.array(point)
         self._drag_plane = (origin, view.direction.copy())
         self.set_hover(None)

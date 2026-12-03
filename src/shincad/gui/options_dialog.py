@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from shincad.core.doc_props import ARROW_STYLES, STANDARD_LABELS, TOLERANCE_DISPLAYS, DimensionStandard, DocumentProperties
-from shincad.core.options import SystemOptions
+from shincad.core.options import ASSEMBLY_RIGHT_DRAG, SystemOptions
 from shincad.core.units import (
     ANGLE_LABELS,
     ANGLE_UNITS,
@@ -250,6 +250,12 @@ class OptionsDialog(QDialog):
         form.addRow("動畫時間", self.animation_ms)
         self.animation_check.toggled.connect(self.animation_ms.setEnabled)
         self.animation_ms.setEnabled(o.view_animation)
+        self.right_drag_combo = QComboBox()
+        for key, label in ASSEMBLY_RIGHT_DRAG.items():
+            self.right_drag_combo.addItem(label, key)
+        self.right_drag_combo.setCurrentIndex(max(0, self.right_drag_combo.findData(o.assembly_right_drag)))
+        self.right_drag_combo.setToolTip("組合件中：左鍵拖曳移動零組件；右鍵拖曳的功能在這裡選（不拖曳的右鍵點按一律開啟快顯選單）")
+        form.addRow("組合件右鍵拖曳", self.right_drag_combo)
         return page
 
     def _build_sketch(self) -> QWidget:
@@ -431,6 +437,7 @@ class OptionsDialog(QDialog):
             "background_gradient": self.gradient_check.isChecked(), "background_top": self.top_color.color,
             "background_bottom": self.bottom_color.color, "hover_color": self.hover_color.color, "select_color": self.select_color.color,
             "view_animation": self.animation_check.isChecked(), "view_animation_ms": self.animation_ms.value(),
+            "assembly_right_drag": self.right_drag_combo.currentData(),
             "grid_visible": self.sys_grid_visible.isChecked(), "grid_snap": self.sys_grid_snap.isChecked(),
             "grid_spacing": self.sys_grid_spacing.value(), "autosave_enabled": self.autosave_check.isChecked(),
             "autosave_minutes": self.autosave_minutes.value(), "recent_max": self.recent_max.value(),

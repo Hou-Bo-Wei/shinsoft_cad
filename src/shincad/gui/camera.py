@@ -663,6 +663,14 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self.on_left_drag: Callable[[float, float], None] | None = None
         self.on_left_drag_end: Callable[[], None] | None = None
         self._left_drag_state: str | None = None  # None | "declined" | "active"
+        #: Right-button drags (assembly: turn a component / orbit). ``on_right_drag_begin(x, y)`` gets the press
+        #: position (y from the top) once the mouse has moved past the click threshold and returns True to take the
+        #: drag (then ``on_right_drag_move(x, y)`` / ``on_right_drag_end()`` follow), "orbit" to orbit the view
+        #: with the right button, or False to fall back to ``on_right_drag`` (mouse gestures).
+        self.on_right_drag_begin: Callable[[float, float], bool | str] | None = None
+        self.on_right_drag_move: Callable[[float, float], None] | None = None
+        self.on_right_drag_end: Callable[[], None] | None = None
+        self._right_drag_state: str | None = None  # None | "declined" | "active" | "orbit"
         self._drag_mode: str | None = None
         self._last_pos: tuple[int, int] | None = None
         # Press positions are tracked per button so mixed presses (e.g.
@@ -713,6 +721,7 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self.render()
 
     def _on_configure(self, obj: vtk.vtkObject, event: str) -> None:
+        self._right_drag_state = None
         self._drag_mode = None
         self._last_pos = None
         self._press_pos.clear()
@@ -772,9 +781,46 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
             self.on_left_drag(x, y_top)
         return True
 
+    def _right_drag_step(self) -> bool:
+        """Handle a mouse move while the right button is down; True when a right drag (custom or orbit) consumed it."""
+        press = self._press_pos.get("right")
+        if self.on_right_drag_begin is None or press is None or self._interactor is None:
+            return False
+        if self._right_drag_state == "declined":
+            return False
+        current = tuple(self._interactor.GetEventPosition())
+        if self._right_drag_state is None:
+            if math.dist(current, press) <= self.DRAG_THRESHOLD_PX:
+                return True
+            height = self._interactor.GetRenderWindow().GetSize()[1]
+            taken = self.on_right_drag_begin(press[0], height - 1 - press[1])
+            if taken == "orbit":
+                self._right_drag_state = "orbit"
+                self._last_pos = press
+                self._camera_input()
+            elif taken:
+                self._right_drag_state = "active"
+            else:
+                self._right_drag_state = "declined"
+                return False
+        if self._right_drag_state == "active":
+            if self.on_right_drag_move is not None:
+                self.on_right_drag_move(current[0], _event_y_top(self._interactor))
+            return True
+        if self._renderer is not None and self._last_pos is not None:
+            dx, dy = current[0] - self._last_pos[0], current[1] - self._last_pos[1]
+            self._last_pos = current
+            if dx or dy:
+                self.user_manipulated = True
+                orbit(self._camera(), dx, dy)
+                self._apply_camera_change()
+        return True
+
     def _on_mouse_move(self, obj: vtk.vtkObject, event: str) -> None:
         if self._drag_mode is None:
             if self._left_drag_move():
+                return
+            if self._right_drag_step():
                 return
             if self.on_right_drag is not None and "right" in self._press_pos and self._interactor is not None:
                 press = self._press_pos["right"]
@@ -847,9 +893,17 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self._dispatch_release("on_left_click", "left")
 
     def _on_right_press(self, obj: vtk.vtkObject, event: str) -> None:
+        self._right_drag_state = None
         self._press_pos["right"] = tuple(self._interactor.GetEventPosition())  # type: ignore[union-attr]
 
     def _on_right_release(self, obj: vtk.vtkObject, event: str) -> None:
+        state, self._right_drag_state = self._right_drag_state, None
+        if state in ("active", "orbit"):
+            self._press_pos.pop("right", None)
+            self._last_pos = None
+            if state == "active" and self.on_right_drag_end is not None:
+                self.on_right_drag_end()
+            return
         press = self._press_pos.get("right")
         if self.on_right_drag is not None and press is not None and self._interactor is not None:
             x, y = self._interactor.GetEventPosition()

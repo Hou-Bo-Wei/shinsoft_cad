@@ -103,8 +103,8 @@ class Mouse:
         self._send(QEvent.Type.MouseButtonPress, point, button, button, modifiers)
         self._send(QEvent.Type.MouseButtonRelease, point, button, Qt.MouseButton.NoButton, modifiers)
 
-    def drag(self, start: QPoint, end: QPoint, steps: int = 6, modifiers=NONE) -> None:
-        left = Qt.MouseButton.LeftButton
+    def drag(self, start: QPoint, end: QPoint, steps: int = 6, modifiers=NONE, right: bool = False) -> None:
+        left = Qt.MouseButton.RightButton if right else Qt.MouseButton.LeftButton
         self.move(start, modifiers)
         self._send(QEvent.Type.MouseButtonPress, start, left, left, modifiers)
         for i in range(1, steps + 1):
@@ -653,3 +653,100 @@ def test_a_plane_picked_in_the_tree_before_the_command_is_already_in_the_box(rig
     rig.mouse.click(rig.pin_top)  # a face of the pin from the view, no Ctrl
     assert panel.picks.count() == 2
     panel.cancel()
+
+
+# -- right-button drag (組合件右鍵拖曳 option) -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def right_drag_mode(monkeypatch):
+    from shincad.core.options import app_options
+
+    def set_mode(mode: str) -> None:
+        monkeypatch.setattr(app_options().options, "assembly_right_drag", mode)
+
+    set_mode("rotate_component")
+    return set_mode
+
+
+def _no_context_menu(window) -> list:
+    calls: list = []
+    window.picker.on_context_pick = lambda *args: calls.append(args)
+    return calls
+
+
+def _camera_position(window) -> np.ndarray:
+    return np.array(window.viewport.scene.renderer.GetActiveCamera().GetPosition())
+
+
+def test_right_drag_on_a_component_turns_it_in_one_undo_step_by_default(rig, window, qapp, right_drag_mode):
+    menus = _no_context_menu(window)
+    before = np.array(window.controller.assembly.component(rig.pin).transform)
+    camera = _camera_position(window)
+    depth = len(window.controller.session.history())
+    start = rig.pin_side
+    rig.mouse.drag(start, QPoint(start.x() + 40, start.y() + 10), right=True)
+    pump(qapp)
+    after = np.array(window.controller.assembly.component(rig.pin).transform)
+    assert not np.allclose(after[:3, :3], before[:3, :3], atol=1e-3)
+    assert len(window.controller.session.history()) == depth + 1
+    assert np.allclose(_camera_position(window), camera)  # the view stays put
+    assert not menus  # a drag is not a right click
+
+
+def test_left_drag_still_moves_and_right_drag_on_empty_space_orbits_the_view(rig, window, qapp, right_drag_mode):
+    before = np.array(window.controller.assembly.component(rig.pin).transform)
+    camera = _camera_position(window)
+    menus = _no_context_menu(window)
+    rig.mouse.drag(QPoint(8, 8), QPoint(60, 30), right=True)
+    pump(qapp)
+    assert not np.allclose(_camera_position(window), camera)
+    assert np.allclose(np.array(window.controller.assembly.component(rig.pin).transform), before)
+    assert not menus
+
+
+def test_right_drag_mode_rotate_view_never_turns_components(rig, window, qapp, right_drag_mode):
+    right_drag_mode("rotate_view")
+    before = np.array(window.controller.assembly.component(rig.pin).transform)
+    camera = _camera_position(window)
+    start = rig.pin_side
+    rig.mouse.drag(start, QPoint(start.x() + 40, start.y() + 10), right=True)
+    pump(qapp)
+    assert np.allclose(np.array(window.controller.assembly.component(rig.pin).transform), before)
+    assert not np.allclose(_camera_position(window), camera)
+
+
+def test_right_drag_mode_gesture_keeps_components_and_view(rig, window, qapp, right_drag_mode):
+    right_drag_mode("gesture")
+    before = np.array(window.controller.assembly.component(rig.pin).transform)
+    camera = _camera_position(window)
+    start = rig.pin_side
+    rig.mouse.drag(start, QPoint(start.x() + 40, start.y() + 10), right=True)
+    pump(qapp)
+    assert np.allclose(np.array(window.controller.assembly.component(rig.pin).transform), before)
+    assert np.allclose(_camera_position(window), camera)
+
+
+def test_a_right_click_without_dragging_still_opens_the_menu(rig, window, qapp, right_drag_mode):
+    menus = _no_context_menu(window)
+    rig.mouse.click(rig.pin_side, right=True)
+    pump(qapp)
+    assert len(menus) == 1
+
+
+def test_the_right_drag_option_is_validated_and_offered_in_the_dialog(qapp):
+    from shincad.core.options import ASSEMBLY_RIGHT_DRAG, OptionsError, SystemOptions
+    from shincad.gui.options_dialog import OptionsDialog
+
+    options = SystemOptions()
+    assert options.assembly_right_drag == "rotate_component"
+    with pytest.raises(OptionsError):
+        options.update({"assembly_right_drag": "zoom"})
+    assert options.assembly_right_drag == "rotate_component"
+    dialog = OptionsDialog(options, None)
+    combo = dialog.right_drag_combo
+    assert [combo.itemData(i) for i in range(combo.count())] == list(ASSEMBLY_RIGHT_DRAG)
+    assert "assembly_right_drag" not in dialog.system_changes()
+    combo.setCurrentIndex(combo.findData("gesture"))
+    assert dialog.system_changes().get("assembly_right_drag") == "gesture"
+    dialog.deleteLater()
