@@ -139,7 +139,16 @@ SYSTEM_PROMPT = """你是 ShinCAD（類 SolidWorks 的 3D CAD 軟體）內建的
 - 完成後務必驗證：對照工具結果中的 part_geometry（或呼叫 model_state）的體積、包圍盒與實體數，確認符合使用者要求；不符就修正後再驗證。
 - 使用者訊息可能附有 <selection>：使用者當下在畫面上選取的面、邊、頂點或特徵。其中的 reference 可原樣放進特徵參數的參考欄位（例如圓角的邊）；使用者說「這個面」「選的邊」就是指它。
 - 只能使用提供的工具。沒有對應工具的功能不要假裝做到，直接說明做不到並提出可行的替代方式。
-- 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。"""
+- 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。
+
+工具分「常用」與「進階類別」：目前只提供常用工具（基本實體特徵），進階類別要先呼叫 more_tools(category=…) 啟用，下一步才能用（已啟用的在這段對話中持續有效）。類別：shape_features 掃出／疊層拉伸／拔模／肋／參考軸、sheet_metal 鈑金、surface 曲面、direct_edit 直接編輯與多實體、advanced_features 螺紋／圓頂／包覆／縮放／彎曲／曲線排列、weldment 熔接件、mold 模具、configurations 組態與設計表、part_misc 外觀／文件屬性與單位／連接點、simulation 靜應力模擬。
+常見流程：
+- 實體：sketch → extrude（凸出或切除）→ fillet／chamfer／hole／shell／linear_pattern 等；簡單塊體可直接用 box、cylinder。
+- 鈑金：feature_add__sheet_metal（板厚、彎折半徑、K 係數）→ base_flange → edge_flange；flat_pattern_info 查展平尺寸。
+- 熔接件：sketch3d（骨架線）→ structural_member（型材）；cutlist_get 取得切割清單。
+- 曲面：extruded_surface 等 → knit_surface → thicken。模具：shrink → parting_line → shut_off → parting_surface → tooling_split。
+- 組態：config_add → config_set_value（零件參數、特徵參數、壓縮、材質）→ config_activate，或一次用 design_table_set。
+- 靜應力模擬：part_material_set → sim_study_set（網格）→ sim_fixture_add（固定面）→ sim_load_add（力或壓力）→ sim_run → sim_results。"""
 
 ASSEMBLY_SYSTEM_PROMPT = """你是 ShinCAD（類 SolidWorks 的 3D CAD 軟體）內建的組合件助理。使用者用自然語言描述想要的組合件，你呼叫工具在目前的組合件文件中完成。
 
@@ -152,9 +161,15 @@ ASSEMBLY_SYSTEM_PROMPT = """你是 ShinCAD（類 SolidWorks 的 3D CAD 軟體）
 - 電氣佈線（拉電線）：接頭零件有「連接點」（CPoint，帶腳位名稱）、線夾有「佈線點」（RPoint）。component_routing_points 列出零組件的連接點與佈線點。
   route_create 建立佈線（從接頭的 cpoint 出發，經過線夾的 rpoint 與自由的 via 點，到另一個 cpoint）；wire_assign 或 wire_fromto_import（CSV 文字）指派電線，電線會自動走佈線網路中最短的路徑並回報長度；
   電線規格用 wire_library_list 查詢。route_add_via／route_move_via 調整路徑。失敗時（彎折半徑不足、腳位不存在、線夾穿不過）依錯誤訊息修正後重試。routing_info 查詢狀態。
-- 零件本身（草圖、特徵、為零件加連接點）在零件視窗處理，這裡沒有那些工具。需要時請使用者先在零件視窗完成。
+- 零件本身（草圖、特徵、為零件加連接點）在零件視窗處理，這裡幾乎沒有那些工具（由上而下設計用 component_new_part 建新零件）。需要時請使用者先在零件視窗完成。
 - 只能使用提供的工具。沒有對應工具的功能不要假裝做到，直接說明做不到並提出替代方式。
-- 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。"""
+- 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。
+
+工具分「常用」與「進階類別」：目前只提供常用工具，進階類別要先呼叫 more_tools(category=…) 啟用，下一步才能用。類別：asm_patterns 零組件排列與鏡射、asm_features 組合件切除／孔／曲線、asm_checks 間隙／孔對齊檢查與結合診斷、asm_config 組態／顯示狀態／輕量化／外部參考、asm_routing 電氣佈線、asm_explode 爆炸視圖、asm_motion 馬達與動作關鍵影格，另有零件側的 part_basic、sheet_metal、weldment 等。
+常見流程：
+- 組裝：component_insert（用 position 指定位置，第一個自動固定）→ mate_add 或 smart_mate（面與邊用 component_geometry 查編號）→ interference_check／assembly_info 驗證。標準螺絲用 stdpart_insert 或 stdpart_smart_fasteners（依孔自動配螺栓與螺帽）。
+- 組態：asm_config_add → asm_config_set（零組件壓縮、零件組態、結合值）→ asm_config_activate；外觀變化用 display_state_*。
+- 動作：motor_add，或 motion_key_add 記錄關鍵影格並用 motion_settings_set 選插值。爆炸：explode_step_add。"""
 
 DRAWING_SYSTEM_PROMPT = """你是 ShinCAD（類 SolidWorks 的 3D CAD 軟體）內建的工程圖助理。使用者用自然語言描述想要的工程圖，你呼叫工具在目前的工程圖文件中完成。
 
@@ -167,7 +182,10 @@ DRAWING_SYSTEM_PROMPT = """你是 ShinCAD（類 SolidWorks 的 3D CAD 軟體）�
 - 孔標註與尺寸可能互相重疊：dimension_declutter 會把它們自動排開。
 - 零件本身（草圖、特徵）要在零件視窗修改，這裡沒有那些工具。
 - 只能使用提供的工具。沒有對應工具的功能不要假裝做到，直接說明做不到並提出替代方式。
-- 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。"""
+- 需求有歧義時選擇合理的預設值並在回答中說明，不要為了小細節反問。
+
+工具分「常用」與「進階類別」：目前只提供常用工具，進階類別要先呼叫 more_tools(category=…) 啟用，下一步才能用。類別：drawing_views 輔助／對齊剖面／局部剖視／斷裂／裁剪視圖、drawing_symbols 粗糙度／幾何公差／基準／熔接符號／尺寸公差、drawing_tables 孔表／修訂表／一般表格／BOM 欄位／手動號球、drawing_format 圖頁格式／圖層／自訂屬性／2D 草圖。
+常見流程：view_standard_add（三視圖）→ dimension_import_model（匯入尺寸）→ dimension_declutter → note_add／center_mark_add；組合件工程圖再加 bom_add 與 balloon_auto_add。換紙張或格式：sheet_edit；用 sheet_format_apply 套公司圖頁格式（drawing_format 類別）。"""
 
 _NOTE_INTERRUPTED = (
     "（系統註記：上一個請求沒有正常完成——{reason}。{changes}"
@@ -375,7 +393,6 @@ class ModelingAssistant:
         self._executor: Executor = executor or _direct
         self.max_steps = max_steps
         self._toolset = toolset if toolset is not None else build_toolset(session.registry)
-        self._tools = self._toolset.tools
         self._system_prompt = system_prompt
         self._client_options = dict(client_options or {})
         self._context_provider = context_provider
@@ -397,7 +414,7 @@ class ModelingAssistant:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        """The fixed tool list sent with every request (copy)."""
+        """The tool list the next request sends (copy); grows when ``more_tools`` enables a category."""
         return self._toolset.tools
 
     @property
@@ -436,6 +453,7 @@ class ModelingAssistant:
             self._history = [system_message(self._system_prompt)]
             self._notes = []
             self._usage = TokenUsage()
+            self._toolset.reset()
 
     def history_chars(self) -> int:
         """Size of the conversation in characters (about a third of it is tokens)."""
@@ -698,7 +716,7 @@ class ModelingAssistant:
         result: ChatResult | None = None
         try:
             for event in self._client.stream(
-                list(self._history), self._tools, None, cancel=cancel, **self._client_options
+                list(self._history), self._toolset.tools, None, cancel=cancel, **self._client_options
             ):
                 if isinstance(event, TextDelta):
                     if event.text:

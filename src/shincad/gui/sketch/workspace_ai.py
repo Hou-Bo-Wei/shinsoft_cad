@@ -30,6 +30,8 @@ class AiOperations:
     #: Set by the editor: the model before this sketch (for 交叉曲線) and a file picker (for 草圖圖片).
     model_shape: Callable[[], Any] | None = None
     ask_image: Callable[[], tuple[bytes, str] | None] | None = None
+    #: Set by the editor: face selectors of the faces selected in the 3D view (the faces an 交叉曲線 is limited to).
+    model_faces: Callable[[], list[dict]] | None = None
 
     # -- slot variants ---------------------------------------------------------------------------
 
@@ -78,6 +80,10 @@ class AiOperations:
         """The equation record of ``entity_id`` when it is an equation curve."""
         source = self.sketch.external_source(entity_id)
         return source if source is not None and source.get("type") == "equation" else None
+
+    def selected_model_faces(self) -> list[dict]:
+        """Selectors of the model faces selected in the 3D view (empty when there are none)."""
+        return self.model_faces() if self.model_faces is not None else []
 
     def add_intersection_curves(self, face_spec: object | None = None) -> list[str]:
         shape = self.model_shape() if self.model_shape is not None else None
@@ -130,6 +136,13 @@ class AiOperations:
         with self.transaction(apply=False):  # type: ignore[attr-defined]
             extras.set_instance(self.sketch, inst_id, angle=angle, scale=scale)
 
+    def instance_values(self, inst_id: str) -> dict[str, Any]:
+        """Name, rotation (degrees) and scale of an instance, for the form."""
+        record = self.sketch._instances[inst_id]
+        return {
+            "name": self.sketch._blocks[record["block"]]["name"], "angle": record["angle"], "scale": record["scale"],
+        }
+
     def explode_block(self, inst_id: str) -> list[str]:
         with self.transaction(apply=False):  # type: ignore[attr-defined]
             made = extras.explode_instance(self.sketch, inst_id)
@@ -167,7 +180,8 @@ class AiOperations:
             raise SketchError(f"找不到區塊「{block_id}」")
         data = {
             "version": 1, "name": f"區塊 {block['name']}", "plane": self.sketch.plane.to_dict(),
-            "entities": copy.deepcopy(block["entities"]), "constraints": [], "counters": dict(self.sketch._counters),
+            "entities": copy.deepcopy(block["entities"]), "constraints": copy.deepcopy(block.get("constraints", [])),
+            "counters": dict(self.sketch._counters),
         }
         inner = Sketch.from_dict(data)
         self._block_session = {  # type: ignore[attr-defined]
@@ -195,14 +209,15 @@ class AiOperations:
         if not self.block_editing:
             return
         inner = self.sketch
-        records = [r for r in inner.to_dict()["entities"]]
+        data = inner.to_dict()
+        records, constraints = list(data["entities"]), list(data["constraints"])
         block_id = self._block_session["block"]  # type: ignore[attr-defined]
         outer = self._block_session["outer"]  # type: ignore[attr-defined]
         trial = copy.deepcopy(outer)
-        extras.edit_block(trial, block_id, records)  # raises SketchError and stays in the block when invalid
+        extras.edit_block(trial, block_id, records, constraints)  # raises SketchError and stays in the block when invalid
         self._leave_block_edit()
         with self.transaction(apply=False):  # type: ignore[attr-defined]
-            extras.edit_block(self.sketch, block_id, records)
+            extras.edit_block(self.sketch, block_id, records, constraints)
 
     def cancel_block_edit(self) -> None:
         if self.block_editing:

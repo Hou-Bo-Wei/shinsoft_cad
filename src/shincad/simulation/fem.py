@@ -146,6 +146,8 @@ class Mesh:
     node_ids: np.ndarray
     #: (n_nodes, 3) integer node indices
     node_index: np.ndarray
+    #: (n_el,) stiffness factor of every element (the solid share of a cut cell); None = all elements are full cubes
+    scale: np.ndarray | None = None
 
     @property
     def n_elements(self) -> int:
@@ -172,6 +174,12 @@ class Mesh:
         pos = np.clip(np.searchsorted(self.node_ids, full_ids), 0, self.n_nodes - 1)
         return np.where(self.node_ids[pos] == full_ids, pos, -1)
 
+    def solid_nodes(self) -> np.ndarray:
+        """Compact numbers of the nodes of the cells that are at least half solid (all nodes without cut cells)."""
+        if self.scale is None:
+            return np.arange(self.n_nodes)
+        return np.flatnonzero(np.bincount(self.connectivity[self.scale >= 0.5].ravel(), minlength=self.n_nodes) > 0)
+
     def boundary_nodes(self) -> np.ndarray:
         """Compact numbers of the nodes with fewer than 8 solid cells around them."""
         count = np.bincount(self.connectivity.ravel(), minlength=self.n_nodes)
@@ -191,7 +199,12 @@ def build_mesh(grid: VoxelGrid) -> Mesh:
     index[:, 2] = node_ids % nz1
     index[:, 1] = (node_ids // nz1) % ny1
     index[:, 0] = node_ids // (nz1 * ny1)
-    return Mesh(grid, cells, connectivity, node_ids, index)
+    scale = None
+    if grid.fraction is not None:
+        scale = grid.fraction[tuple(cells.T)].astype(float)
+        if scale.min() > 1.0 - 1e-6:
+            scale = None
+    return Mesh(grid, cells, connectivity, node_ids, index, scale)
 
 
 def components(mesh: Mesh) -> np.ndarray:
@@ -226,21 +239,31 @@ class SolveInfo:
         self.dropped_elements = 0
 
 
-def _apply(stiffness: np.ndarray, edofs: np.ndarray, x: np.ndarray, size: int, chunk: int = 200000) -> np.ndarray:
+def element_dofs(mesh: Mesh) -> np.ndarray:
+    """(n_el, 24) global dof numbers of every element."""
+    return (3 * mesh.connectivity[:, :, None] + np.arange(3)[None, None, :]).reshape(-1, 24)
+
+
+def _apply(
+    stiffness: np.ndarray, edofs: np.ndarray, x: np.ndarray, size: int, chunk: int = 200000, scale: np.ndarray | None = None
+) -> np.ndarray:
+    """``K x`` element by element; ``scale`` is the optional per-element stiffness factor."""
     out = np.zeros(size)
     for s in range(0, len(edofs), chunk):
         e = edofs[s : s + chunk]
         fe = x[e] @ stiffness
+        if scale is not None:
+            fe *= scale[s : s + chunk, None]
         out += np.bincount(e.ravel(), weights=fe.ravel(), minlength=size)
     return out
 
 
-def _diagonal_blocks(mesh: Mesh, stiffness: np.ndarray) -> np.ndarray:
+def diagonal_blocks(mesh: Mesh, stiffness: np.ndarray, scale: np.ndarray | None = None) -> np.ndarray:
     """(n_nodes, 3, 3) diagonal blocks of the global stiffness matrix."""
     blocks = np.zeros((mesh.n_nodes, 3, 3))
     for corner in range(8):
         block = stiffness[3 * corner : 3 * corner + 3, 3 * corner : 3 * corner + 3]
-        count = np.bincount(mesh.connectivity[:, corner], minlength=mesh.n_nodes)
+        count = np.bincount(mesh.connectivity[:, corner], weights=scale, minlength=mesh.n_nodes)
         blocks += count[:, None, None] * block[None, :, :]
     return blocks
 
@@ -256,12 +279,15 @@ def pcg_solve(
     progress: Progress | None = None,
     cancelled: Callable[[], bool] | None = None,
     info: SolveInfo | None = None,
+    preconditioner: str = "multigrid",
 ) -> np.ndarray:
-    """Displacements (n_nodes, 3) of ``K u = force`` with the ``fixed_nodes`` held at zero."""
+    """Displacements (n_nodes, 3) of ``K u = force`` with the ``fixed_nodes`` held at zero.
+
+    ``preconditioner`` is "multigrid" (a V-cycle on the coarsened voxel grids) or "jacobi" (3x3 node blocks)."""
     info = info or SolveInfo()
     n = mesh.n_nodes
     size = 3 * n
-    edofs = (3 * mesh.connectivity[:, :, None] + np.arange(3)[None, None, :]).reshape(-1, 24)
+    edofs = element_dofs(mesh)
     free = np.ones(size, dtype=bool)
     for k in range(3):
         free[3 * fixed_nodes + k] = False
@@ -270,22 +296,30 @@ def pcg_solve(
     if b_norm < 1e-300:
         info.converged, info.relative_residual = True, 0.0
         return np.zeros((n, 3))
-    blocks = _diagonal_blocks(mesh, matrices.stiffness)
-    blocks[fixed_nodes] = np.eye(3)
-    inverse = np.linalg.inv(blocks)
+    start = time.perf_counter()
+    if preconditioner == "multigrid":
+        from shincad.simulation.multigrid import Multigrid
 
-    def precondition(r: np.ndarray) -> np.ndarray:
-        return np.einsum("nij,nj->ni", inverse, r.reshape(n, 3)).reshape(-1) * free
+        precondition = Multigrid(mesh, matrices.stiffness, fixed_nodes).apply
+    else:
+        blocks = diagonal_blocks(mesh, matrices.stiffness, mesh.scale)
+        blocks[fixed_nodes] = np.eye(3)
+        inverse = np.linalg.inv(blocks)
+
+        def precondition(r: np.ndarray) -> np.ndarray:
+            return np.einsum("nij,nj->ni", inverse, r.reshape(n, 3)).reshape(-1) * free
 
     x = np.zeros(size)
     r = b.copy()
     z = precondition(r)
     p = z.copy()
     rz = float(r @ z)
-    start = time.perf_counter()
-    first, shown = 1.0, 0.0
+    shown, last_report = 0.0, 0.0
+    log_tolerance = math.log(tolerance)
     for iteration in range(1, max_iterations + 1):
-        ap = _apply(matrices.stiffness, edofs, p, size) * free
+        if cancelled is not None and cancelled():
+            raise Cancelled()
+        ap = _apply(matrices.stiffness, edofs, p, size, scale=mesh.scale) * free
         denominator = float(p @ ap)
         if denominator <= 0.0:
             raise SolverError("剛性矩陣不是正定（零件可能有未被夾具固定的剛體運動）")
@@ -294,18 +328,17 @@ def pcg_solve(
         r -= alpha * ap
         residual = float(np.linalg.norm(r)) / b_norm
         info.iterations, info.relative_residual = iteration, residual
+        now = time.perf_counter()
+        if progress is not None and (iteration == 1 or now - last_report >= 0.2):
+            last_report = now
+            done = math.log(max(residual, 1e-300)) / log_tolerance
+            shown = max(shown, min(max(done, 0.0), 0.99))
+            progress(shown, f"求解中… 第 {iteration} 次迭代（殘差 {residual:.1e}）")
         if residual < tolerance:
             info.converged = True
             break
-        if iteration % 10 == 0:
-            if cancelled is not None and cancelled():
-                raise Cancelled()
-            if progress is not None:
-                if iteration == 10:
-                    first = max(residual, tolerance * 10)
-                done = math.log(first / residual) / math.log(first / tolerance) if first > tolerance else 0.0
-                shown = max(shown, min(max(done, 0.0), 0.99))
-                progress(shown, f"求解中… 第 {iteration} 次迭代（殘差 {residual:.1e}）")
+        if cancelled is not None and cancelled():
+            raise Cancelled()
         z = precondition(r)
         rz_new = float(r @ z)
         p = z + (rz_new / rz) * p
@@ -323,10 +356,13 @@ def nodal_stress(mesh: Mesh, matrices: ElementMatrices, displacement: np.ndarray
         u_e = displacement[conn].reshape(len(conn), 24)
         gauss = np.einsum("gsj,ej->egs", matrices.recovery, u_e)  # (e, 8 gauss, 6)
         nodes = np.einsum("ag,egs->eas", matrices.extrapolation, gauss)  # (e, 8 nodes, 6)
+        weight = None if mesh.scale is None else np.repeat(mesh.scale[s : s + chunk], 8)
         for k in range(6):
-            total[:, k] += np.bincount(conn.ravel(), weights=nodes[:, :, k].ravel(), minlength=n)
-    count = np.bincount(mesh.connectivity.ravel(), minlength=n)[:, None]
-    return total / np.maximum(count, 1)
+            values = nodes[:, :, k].ravel()
+            total[:, k] += np.bincount(conn.ravel(), weights=values if weight is None else values * weight, minlength=n)
+    # a cut cell counts in proportion to its solid share, so a sliver does not dominate the average at its nodes
+    count = np.bincount(mesh.connectivity.ravel(), weights=None if mesh.scale is None else np.repeat(mesh.scale, 8), minlength=n)[:, None]
+    return total / np.maximum(count, 1e-12)
 
 
 def von_mises(stress: np.ndarray) -> np.ndarray:

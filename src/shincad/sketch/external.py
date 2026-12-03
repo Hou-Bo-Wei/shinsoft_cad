@@ -324,8 +324,7 @@ def resolve_source(source: dict, plane: SketchPlane, env: ExternalEnv) -> Geomet
         if kind == "equation":
             from shincad.sketch import equation
 
-            points, closed = equation.curve_points(source)
-            return ("spline", tuple(points), closed)
+            return equation.curve_geometry(source)
         if kind == "section":
             from shincad.sketch.intersect import resolve_section
 

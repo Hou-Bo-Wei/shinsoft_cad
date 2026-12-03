@@ -10,9 +10,13 @@ from typing import Any
 
 import cadquery
 
-__all__ = ["ASSEMBLY_SUFFIX", "PartDatum", "PartLibrary", "PartMateRef", "PartPoint", "SubNode", "library"]
+__all__ = ["ASSEMBLY_SUFFIX", "SPEEDPAK", "PartDatum", "PartLibrary", "PartMateRef", "PartPoint", "SubNode", "library"]
 
 ASSEMBLY_SUFFIX = ".shasm"
+#: Component configuration of a subassembly that selects its SpeedPak (see ``speedpak``).
+SPEEDPAK = "SpeedPak"
+#: First item of the stamp of an entry that was set with ``PartLibrary.set_live``.
+LIVE = "live"
 
 
 @dataclass(frozen=True)
@@ -80,7 +84,9 @@ class SubNode:
 
 def _key(path: "str | os.PathLike", config: str = "") -> str:
     """Cache key of a part file, with the part configuration (組態) when one is asked for."""
-    return f"{Path(path)}::{config}" if config and Path(path).suffix.lower() != ASSEMBLY_SUFFIX else str(Path(path))
+    if config and (Path(path).suffix.lower() != ASSEMBLY_SUFFIX or config == SPEEDPAK):
+        return f"{Path(path)}::{config}"
+    return str(Path(path))
 
 
 @dataclass
@@ -98,6 +104,8 @@ class _Entry:
     #: The part's material snapshot (``Part.material``: name, density kg/m³ ...), when it has one (for mass properties).
     material: dict | None = None
     mate_refs: tuple[PartMateRef, ...] = ()
+    #: SpeedPak entries only: which part of which part each face of the shell is (see ``speedpak.ShellLeaf``).
+    shell: tuple = ()
 
 
 def _datums(part) -> tuple[PartDatum, ...]:  # type: ignore[no-untyped-def]
@@ -194,6 +202,8 @@ class PartLibrary:
 
     def _full_stamp(self, path: Path, entry: _Entry | None) -> Any:
         """Own stamp plus, for a subassembly, the stamps of every file inside it (any change reloads it)."""
+        if entry is not None and entry.stamp and isinstance(entry.stamp, tuple) and entry.stamp[:1] == (LIVE,):
+            return entry.stamp  # shown live from a part window that is open (see ``set_live``): the file is not what counts
         own = self._stamp(path)
         if entry is None or not entry.deps:
             return own
@@ -215,7 +225,7 @@ class PartLibrary:
             if entry is not None and entry.stamp == stamp:
                 return entry.shape, entry.error
             if target.suffix.lower() == ASSEMBLY_SUFFIX:
-                result = self._load_subassembly(target, key)
+                result = self._load_speedpak(target, key) if config == SPEEDPAK else self._load_subassembly(target, key)
                 result.stamp = self._full_stamp(target, result)
                 self._entries[key] = result
                 return result.shape, result.error
@@ -291,6 +301,65 @@ class PartLibrary:
             return _Entry(own, compound, "", deps=tuple(dict.fromkeys(deps)), children=tuple(nodes))
         finally:
             self._loading.discard(key)
+
+    def _load_speedpak(self, target: Path, key: str) -> _Entry:
+        """A subassembly as its SpeedPak: only the kept faces of its parts, as one compound (no volume)."""
+        from shincad.assembly import speedpak
+        from shincad.assembly.fileio import load_assembly
+        from shincad.assembly.model import get_assembly
+        from shincad.core.fileio import FileFormatError
+
+        own = self._stamp(target)
+        full = self.load(target)  # the real subassembly: its files are what the SpeedPak depends on
+        full_entry = self._entries.get(str(target))
+        deps = full_entry.deps if full_entry is not None else ()
+        if full[0] is None and full_entry is not None and not full_entry.deps:
+            return _Entry(own, None, full[1])
+        try:
+            assembly = get_assembly(load_assembly(target, lightweight=False))
+        except FileFormatError as exc:
+            return _Entry(own, None, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return _Entry(own, None, f"無法讀取子組合件 '{target}'：{exc}")
+        if not speedpak.has_speedpak(assembly):
+            return _Entry(own, None, f"子組合件 '{target.name}' 還沒有 SpeedPak（先建立 SpeedPak）", deps=deps)
+        try:
+            shell = speedpak.build_shell(str(target), assembly.speedpak, self.load)
+        except speedpak.SpeedPakError as exc:
+            return _Entry(own, None, f"子組合件 '{target.name}' 的 SpeedPak 無法建立：{exc}", deps=deps)
+        if shell.shape is None:
+            return _Entry(own, None, f"子組合件 '{target.name}' 的 SpeedPak 沒有任何面（保留的面都找不到了，請重建 SpeedPak）", deps=deps)
+        return _Entry(own, shell.shape, "", deps=deps, children=full_entry.children if full_entry else (), shell=tuple(shell.leaves))
+
+    def set_live(self, path: str | os.PathLike, shape: cadquery.Shape) -> bool:
+        """Use ``shape`` -- the part as it is in an open part window, not yet saved -- instead of the file (in-context
+        editing: the assembly follows every rebuild of the part). ``invalidate(path)`` goes back to the file."""
+        key = str(Path(path))
+        with self._lock:
+            old = self._entries.get(key)
+            if old is None:
+                self.load(path)
+                old = self._entries.get(key)
+            if old is None:
+                return False
+            self._live_serial = getattr(self, "_live_serial", 0) + 1
+            self._entries[key] = _Entry(
+                (LIVE, self._live_serial), shape, "", old.points, old.datums, old.deps, old.children, old.props, old.material,
+                old.mate_refs, old.shell,
+            )
+            return True
+
+    def is_live(self, path: str | os.PathLike) -> bool:
+        with self._lock:
+            entry = self._entries.get(str(Path(path)))
+            return entry is not None and isinstance(entry.stamp, tuple) and entry.stamp[:1] == (LIVE,)
+
+    def shell_leaves(self, path: str | os.PathLike) -> tuple:
+        """The parts of a SpeedPak shell (``speedpak.ShellLeaf``) in the order their faces appear; empty when not loaded."""
+        self.load(path, SPEEDPAK)
+        with self._lock:
+            entry = self._entries.get(_key(path, SPEEDPAK))
+            return entry.shell if entry is not None else ()
 
     def configurations(self, path: str | os.PathLike) -> tuple[str, ...]:
         """The configuration names of a part file (the default one first); empty for an assembly or an unreadable file."""

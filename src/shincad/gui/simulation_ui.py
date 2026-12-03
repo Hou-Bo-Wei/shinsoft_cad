@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -28,12 +29,14 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from shincad.assembly.animation_export import png_bytes
+from shincad.core.doc_props import units_of
 from shincad.core.materials import MaterialLibrary
 from shincad.gui.actions import make_action
 from shincad.gui.analysis_panels import place_near
@@ -42,10 +45,12 @@ from shincad.gui.selection import reference_from_pick
 from shincad.gui.simulation_display import PLOTS, SimulationDisplay
 from shincad.kernel.mesh import tessellate_faces
 from shincad.simulation import report as sim_report
-from shincad.simulation.commands import cached_result, material_of_part, store_result
+from shincad.simulation.commands import cached_modal, cached_result, material_of_part, store_modal, store_result
 from shincad.simulation.fem import Cancelled, SolverError
+from shincad.simulation.modal import MAX_MODES, ModalResult, run_modal
 from shincad.simulation.setup import LOAD_TYPES, StudyConfig, get_study
 from shincad.simulation.study import StudyResult, effective_yield, run_study
+from shincad.simulation.units import ResultUnits, result_units
 from shincad.simulation.voxel import MESH_TARGETS
 
 _logger = logging.getLogger("shincad.gui")
@@ -54,6 +59,7 @@ __all__ = ["SimulationPanel", "SimulationTools", "StudyRunner"]
 MESH_KEYS = list(MESH_TARGETS)
 _AXES = {"沿 +X": [1, 0, 0], "沿 −X": [-1, 0, 0], "沿 +Y": [0, 1, 0], "沿 −Y": [0, -1, 0], "沿 +Z": [0, 0, 1], "沿 −Z": [0, 0, -1]}
 DIRECTION_ITEMS = ["垂直於面（壓向零件）", "沿所選的直線邊", *_AXES]
+STRESS_PLOTS = tuple(k for k in PLOTS if k != "mode")  # the mode shapes have their own list
 _PLOT_LABELS = {"vm": "von Mises 應力", "disp": "位移", "fos": "安全係數", "deformed": "變形形狀"}
 
 
@@ -74,12 +80,13 @@ class StudyRunner(QObject):
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def start(self, shape, config: StudyConfig, material) -> bool:  # type: ignore[no-untyped-def]
+    def start(self, shape, config: StudyConfig, material, modes: int | None = None) -> bool:  # type: ignore[no-untyped-def]
+        """Run the stress study (or, with ``modes``, the 頻率分析 of that many modes)."""
         if self.running:
             return False
         self._cancel = False
         self._thread = threading.Thread(
-            target=self._work, args=(shape, config, material), daemon=True, name="shincad-stress-study"
+            target=self._work, args=(shape, config, material, modes), daemon=True, name="shincad-stress-study"
         )
         self._thread.start()
         return True
@@ -91,9 +98,12 @@ class StudyRunner(QObject):
         if self._thread is not None:
             self._thread.join(timeout)
 
-    def _work(self, shape, config, material) -> None:  # type: ignore[no-untyped-def]
+    def _work(self, shape, config, material, modes) -> None:  # type: ignore[no-untyped-def]
         try:
-            result = run_study(shape, config, material, progress=self.progress.emit, cancelled=lambda: self._cancel)
+            if modes is None:
+                result = run_study(shape, config, material, progress=self.progress.emit, cancelled=lambda: self._cancel)
+            else:
+                result = run_modal(shape, config, material, modes, progress=self.progress.emit, cancelled=lambda: self._cancel)
         except Cancelled:
             self.cancelled.emit()
         except (ValueError, SolverError) as exc:
@@ -227,7 +237,7 @@ class SimulationPanel(QWidget):
         self.mesh_slider.setTickInterval(1)
         self.mesh_slider.setPageStep(1)
         layout.addWidget(self.mesh_slider)
-        note = QLabel("網格越細越準，但越慢：粗約數秒、中約十幾秒、細可能超過一分鐘。")
+        note = QLabel("網格越細越準也越慢：粗約數秒、中約數秒到十幾秒、細約十幾秒（依零件而定）；壁很薄的零件請用細網格。")
         note.setWordWrap(True)
         layout.addWidget(note)
         row = QHBoxLayout()
@@ -243,7 +253,27 @@ class SimulationPanel(QWidget):
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        group = QGroupBox("頻率分析（自然頻率）")
+        box = QVBoxLayout(group)
+        hint = QLabel("用上面的夾具與網格，算零件最低的幾個自然頻率（不需要負載）。點一個模態看振型。")
+        hint.setWordWrap(True)
+        box.addWidget(hint)
+        row = QHBoxLayout()
+        self.modes_spin = QSpinBox()
+        self.modes_spin.setRange(1, MAX_MODES)
+        self.modes_spin.setValue(5)
+        self.modes_spin.setSuffix(" 個模態")
+        self.frequency_button = QPushButton("計算自然頻率")
+        row.addWidget(self.modes_spin)
+        row.addWidget(self.frequency_button, 1)
+        box.addLayout(row)
+        self.mode_list = QListWidget()
+        self.mode_list.setMaximumHeight(110)
+        box.addWidget(self.mode_list)
+        layout.addWidget(group)
         layout.addStretch(1)
+        self.frequency_button.clicked.connect(self.run_frequency)
+        self.mode_list.currentRowChanged.connect(self.show_mode)
         self.mesh_slider.valueChanged.connect(self._mesh_changed)
         self.run_button.clicked.connect(self.run)
         self.cancel_button.clicked.connect(self.runner.cancel)
@@ -252,7 +282,7 @@ class SimulationPanel(QWidget):
         layout = self._page("5 結果")
         form = QFormLayout()
         self.plot_combo = QComboBox()
-        for key in PLOTS:
+        for key in STRESS_PLOTS:
             self.plot_combo.addItem(_PLOT_LABELS[key], key)
         self.scale_spin = QDoubleSpinBox()
         self.scale_spin.setRange(0.0, 1e6)
@@ -268,7 +298,13 @@ class SimulationPanel(QWidget):
         form.addRow("變形比例", self.scale_spin)
         form.addRow("", self.scale_slider)
         form.addRow("", self.marker_check)
+        self.probe_check = QCheckBox("探測：點選模型表面看數值")
+        self.probe_check.setToolTip("開啟後在模型表面點一下，標出該點目前顯示項目的數值（再點一次加一個，關閉探測會清除）")
+        form.addRow("", self.probe_check)
         layout.addLayout(form)
+        self.probe_label = QLabel("")
+        self.probe_label.setWordWrap(True)
+        layout.addWidget(self.probe_label)
         self.summary = QLabel("還沒有結果。")
         self.summary.setWordWrap(True)
         self.summary.setTextFormat(Qt.TextFormat.RichText)
@@ -283,6 +319,7 @@ class SimulationPanel(QWidget):
         self.scale_spin.valueChanged.connect(self._scale_spin_changed)
         self.scale_slider.valueChanged.connect(self._scale_slider_changed)
         self.marker_check.toggled.connect(lambda *_: self.show_plot())
+        self.probe_check.toggled.connect(self._probe_toggled)
         self.report_button.clicked.connect(lambda: self.save_report())
         self.clear_button.clicked.connect(self.clear_plot)
 
@@ -359,6 +396,7 @@ class SimulationPanel(QWidget):
         self.remove_fixture_button.setEnabled(self.fixture_list.count() > 0 and not running)
         self.remove_load_button.setEnabled(self.load_list.count() > 0 and not running)
         self.run_button.setEnabled(not running)
+        self.frequency_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
         self.mesh_slider.setEnabled(not running)
 
@@ -475,7 +513,77 @@ class SimulationPanel(QWidget):
         self.progress.setValue(int(round(fraction * 100)))
         self.status.setText(text)
 
-    def _finished(self, result: StudyResult) -> None:
+    def run_frequency(self) -> bool:
+        """Start the 頻率分析 in the worker thread; False when something is missing (the message says what)."""
+        part = self.controller.part
+        config = self.config()
+        if part is None or config is None or part.shape is None:
+            self._report("零件還沒有實體可分析。")
+            return False
+        material = material_of_part(part)
+        if material is None:
+            self.tabs.setCurrentIndex(2)
+            self._report("請先指定材質（第 3 步），頻率分析需要彈性係數與密度。")
+            return False
+        if not config.fixtures:
+            self.tabs.setCurrentIndex(0)
+            self._report("尚未設定夾具（頻率分析要有固定的面）。")
+            return False
+        self.clear_plot()
+        self.progress.setValue(0)
+        self.status.setText("準備中…")
+        self._report("")
+        if not self.runner.start(part.shape, config, material, self.modes_spin.value()):
+            return False
+        self.refresh_buttons()
+        return True
+
+    def _modal_finished(self, result: ModalResult) -> None:
+        part = self.controller.part
+        if part is None or result.source_shape is not part.shape:
+            self.status.setText("模型在分析期間改變了，結果已作廢，請重新執行。")
+            self.refresh_buttons()
+            return
+        store_modal(self.controller.document, part.id, result)
+        self.progress.setValue(100)
+        self.status.setText(f"完成：{result.count} 個模態，{result.mesh.n_elements:,} 個單元，{result.seconds:.1f} 秒")
+        self.refresh_buttons()
+        self._fill_modes(result)
+        if result.warnings:
+            self._report("；".join(result.warnings))
+        self.show_mode(0)
+
+    def _fill_modes(self, result: ModalResult | None) -> None:
+        self.mode_list.blockSignals(True)
+        self.mode_list.clear()
+        if result is not None:
+            for i, f in enumerate(result.frequencies):
+                self.mode_list.addItem(f"模態 {i + 1}：{f:,.1f} Hz")
+        self.mode_list.blockSignals(False)
+        if result is not None and result.count:
+            self.mode_list.setCurrentRow(0)
+
+    def current_modal(self) -> ModalResult | None:
+        part = self.controller.part
+        return None if part is None else cached_modal(self.controller.document, part.id)
+
+    def show_mode(self, row: int) -> None:
+        """Draw mode ``row`` (0-based) as a deformed shape coloured by the relative displacement."""
+        modal = self.current_modal()
+        if modal is None or not 0 <= row < modal.count:
+            return
+        if self.mode_list.currentRow() != row:
+            self.mode_list.blockSignals(True)
+            self.mode_list.setCurrentRow(row)
+            self.mode_list.blockSignals(False)
+        shape = modal.as_result(row)
+        self.tools.show_mode_plot(shape, shape.auto_deformation_scale())
+        self.summary.setText(f"模態 {row + 1}：{modal.frequencies[row]:,.1f} Hz（振型為相對位移，已放大顯示）")
+
+    def _finished(self, result: StudyResult | ModalResult) -> None:
+        if isinstance(result, ModalResult):
+            self._modal_finished(result)
+            return
         part = self.controller.part
         if part is None or result.source_shape is not part.shape:
             self.status.setText("模型在分析期間改變了，結果已作廢，請重新執行。")
@@ -561,9 +669,15 @@ class SimulationPanel(QWidget):
                 self._updating = False
         self.result = result
         self.tools.show_result_plot(result, str(self.plot_combo.currentData()), self.scale_spin.value(), self.marker_check.isChecked())
+        self._update_summary()
 
     def clear_plot(self) -> None:
         self.tools.clear_plot()
+
+    def _probe_toggled(self, on: bool) -> None:
+        self.tools.set_probe(on)
+        if not on:
+            self.probe_label.setText("")
 
     def _update_summary(self) -> None:
         result = self.current_result()
@@ -571,7 +685,7 @@ class SimulationPanel(QWidget):
             self.summary.setText("還沒有結果（模型或設定改變後結果會作廢，請重新執行）。")
             return
         part = self.controller.part
-        rows = sim_report.summary_lines(result, part.name if part else "")
+        rows = sim_report.summary_lines(result, part.name if part else "", self.tools.units())
         shown = [f"{label}：{value}" for label, value in rows[2:6]]
         good = (result.stats["min_factor_of_safety"] or 0.0) >= 1.0
         color = "#17803d" if good else "#b91c1c"
@@ -593,7 +707,7 @@ class SimulationPanel(QWidget):
             if not path:
                 return None
         images = self.tools.render_report_images(result, self.scale_spin.value(), width, height)
-        Path(path).write_text(sim_report.build_html(result, part.name if part else "", images), encoding="utf-8")
+        Path(path).write_text(sim_report.build_html(result, part.name if part else "", images, self.tools.units()), encoding="utf-8")
         self._report(f"報告已儲存：{path}")
         self.show_plot()  # the pictures changed the plot: show the chosen one again
         return Path(path)
@@ -622,6 +736,7 @@ class SimulationTools(QObject):
         self.panel: SimulationPanel | None = None
         self._meshes_for: object | None = None
         self._meshes: list = []
+        self._deformation_scale = 0.0
         window.selection.changed.connect(self._selection_changed)  # type: ignore[attr-defined]
         self.controller.view_changed.connect(self._study_changed)
         self.controller.changed.connect(self._model_changed)
@@ -660,6 +775,8 @@ class SimulationTools(QObject):
             self.panel.closed.emit()
 
     def _panel_closed(self) -> None:
+        if self.panel is not None and self.panel.probe_check.isChecked():
+            self.panel.probe_check.setChecked(False)
         self.display.clear_all()
         self.action.blockSignals(True)
         self.action.setChecked(False)
@@ -742,13 +859,57 @@ class SimulationTools(QObject):
         panel = self.panel
         if panel is None:
             return
-        if panel.current_result() is None and self.display.plot_key is not None:
+        if self.display.plot_key == "mode":
+            if panel.current_modal() is None:
+                self.clear_plot()
+                panel._fill_modes(None)
+        elif panel.current_result() is None and self.display.plot_key is not None:
             self.clear_plot()
-        panel._update_summary()
+        elif self.display.plot_key is not None and self.display.units != self.units():
+            panel.show_plot()  # the document's units changed: redraw legend and labels
+        if self.display.plot_key != "mode":
+            panel._update_summary()
+
+    def units(self) -> ResultUnits:
+        """Stress and length units of the open document (MPa / mm unless it works in inches or pounds)."""
+        return result_units(units_of(self.controller.document))
 
     def show_result_plot(self, result: StudyResult, key: str, scale: float, markers: bool) -> None:
         self.display.clear_setup(render=False)  # the tints would hide the colours
-        self.display.show_plot(result, key, scale, markers)
+        self.display.show_plot(result, key, scale, markers, self.units())
+        self._deformation_scale = scale
+
+    def show_mode_plot(self, shape: StudyResult, scale: float) -> None:
+        self.display.clear_setup(render=False)
+        self.display.show_plot(shape, "mode", scale, False, self.units())
+        self._deformation_scale = scale
+
+    # -- the probe: a click on the model shows the value there ------------------------------------------
+
+    def set_probe(self, on: bool) -> None:
+        picker = self.window.picker  # type: ignore[attr-defined]
+        if on:
+            picker.point_placer = self.probe_at
+            self.window.statusBar().showMessage("探測：在模型表面點一下看數值", 5000)  # type: ignore[attr-defined]
+        else:
+            if picker.point_placer == self.probe_at:
+                picker.point_placer = None
+            self.display.clear_probe()
+
+    def probe_at(self, _face: int, point: tuple[float, float, float]) -> bool:
+        """Label the current plot's value at ``point`` (called by the picker with the face point under the click)."""
+        panel = self.panel
+        result = panel.current_result() if panel is not None else None
+        if panel is None or result is None or self.display.plot_key in (None, "mode"):
+            return False
+        _title, kind, _deformed = PLOTS[self.display.plot_key]
+        text = self.display.show_probe(result, np.asarray(point, dtype=float), kind, self._deformation_scale if self._deformed() else 0.0, self.units())
+        panel.probe_label.setText(f"探測 {np.round(point, 2).tolist()}：{text}")
+        return True
+
+    def _deformed(self) -> bool:
+        key = self.display.plot_key
+        return key is not None and (PLOTS[key][2] or key == "disp")
 
     def clear_plot(self) -> None:
         had_plot = self.display.plot_key is not None
@@ -762,8 +923,8 @@ class SimulationTools(QObject):
         options = ImageOptions(width, height, "gradient", 2)
         images: dict[str, bytes] = {}
         zoom = options.antialias  # the picture is drawn this many times larger, then averaged down: scale the text up
-        for key in PLOTS:
-            self.display.show_plot(result, key, scale, True)
+        for key in STRESS_PLOTS:
+            self.display.show_plot(result, key, scale, True, self.units())
             shown = self.display.plot_props()
             self.display.set_text_scale(zoom * 1.25)
             try:

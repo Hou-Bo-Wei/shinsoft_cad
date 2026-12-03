@@ -13,7 +13,7 @@ import numpy as np
 
 from shincad.assembly import nested
 from shincad.assembly import poses as P
-from shincad.assembly.library import library
+from shincad.assembly.library import SPEEDPAK, library
 from shincad.assembly.model import Assembly
 from shincad.kernel.measure import mass_properties
 
@@ -106,6 +106,7 @@ def assembly_mass_properties(assembly: Assembly) -> AssemblyMass:
     entries: list[tuple[float, np.ndarray, np.ndarray]] = []  # mass, centre, inertia about the centre (world axes)
     cut = _cut_shapes(assembly)
     for cid, name, path, config, pose in _leaves(assembly):
+        config = "" if config == SPEEDPAK else config  # a SpeedPak is only a shell: the mass is that of the real parts
         key = (path, config) if cid not in cut else (path, config, cid)  # a part cut by an assembly feature: its own entry
         if key not in cache:
             shape, _error = library.load(path, config)

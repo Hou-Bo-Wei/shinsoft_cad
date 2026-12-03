@@ -11,6 +11,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMainWindow
 
 from shincad.gui.actions import make_action
+from shincad.gui.mold_display import PartingLineDisplay, parting_line_polylines
 
 __all__ = [
     "AUTO_ACTIVATE",
@@ -64,7 +65,7 @@ VALUE_LABELS: dict[str, dict] = {}
 TYPE_VALUE_LABELS = {
     ("shrink", "center"): {"centroid": "零件質心", "origin": "座標原點"},
     ("parting_line", "neutral"): {"ignore": "不參與", "positive": "當正拔模面", "negative": "當負拔模面"},
-    ("shut_off", "mode"): {"planar": "平面", "filled": "填補曲面"},
+    ("shut_off", "mode"): {"planar": "平面", "filled": "填補曲面", "auto": "自動"},
 }
 
 
@@ -102,19 +103,25 @@ class MoldTools(QObject):
         self.tooling_split_action: QAction = make_action(
             window, "模具分割", "tooling_split", "在零件外圍做模塊，用分模面切成型心與母模", self.insert_tooling_split
         )
+        self.draft_analysis_action: QAction = make_action(
+            window, "拔模分析", "draft_analysis",
+            "用顏色看拔模：正拔模、負拔模、需要拔模與跨立面；脫模方向取自分模線特徵（沒有就用上視 +Z）", self.start_draft_analysis,
+        )
+        self.parting_display: PartingLineDisplay | None = None
+        self._line_cache: tuple | None = None
 
     # -- layout --------------------------------------------------------------------------------
 
     def actions(self) -> tuple[QAction, ...]:
         return (
-            self.shrink_action, self.parting_line_action, self.shut_off_action, self.parting_surface_action,
+            self.shrink_action, self.draft_analysis_action, self.parting_line_action, self.shut_off_action, self.parting_surface_action,
             self.tooling_split_action,
         )
 
     def command_items(self) -> list[QAction | None]:
         return [
-            self.shrink_action, None, self.parting_line_action, self.shut_off_action, self.parting_surface_action, None,
-            self.tooling_split_action,
+            self.shrink_action, self.draft_analysis_action, None, self.parting_line_action, self.shut_off_action,
+            self.parting_surface_action, None, self.tooling_split_action,
         ]
 
     def add_to_menu(self, menu) -> None:  # type: ignore[no-untyped-def]
@@ -131,10 +138,68 @@ class MoldTools(QObject):
         has_line = part is not None and any(f.type == "parting_line" and not f.suppressed for f in part.features)
         free = not frozen and solid
         self.shrink_action.setEnabled(free)
+        self.draft_analysis_action.setEnabled(free)
         self.parting_line_action.setEnabled(free)
         self.shut_off_action.setEnabled(free)
         self.parting_surface_action.setEnabled(free and has_line)
         self.tooling_split_action.setEnabled(free and has_line)
+
+    # -- parting line in 3D --------------------------------------------------------------------
+
+    def attach(self, viewport_sync) -> None:  # type: ignore[no-untyped-def]
+        """Draw the parting lines after every redraw of the model."""
+        self.parting_display = PartingLineDisplay(self.window.viewport.scene.renderer)  # type: ignore[attr-defined]
+        viewport_sync.after_update.append(self.refresh_parting_lines)
+        self.refresh_parting_lines()
+
+    def refresh_parting_lines(self) -> None:
+        display = self.parting_display
+        if display is None:
+            return
+        controller = self.window.controller  # type: ignore[attr-defined]
+        part = controller.part
+        shape = controller.display_shape
+        if part is None or shape is None or controller.flat_mode:
+            display.set_polylines([])
+            return
+        signature = tuple((f.id, f.suppressed, repr(f.params)) for f in part.features if f.type == "parting_line")
+        cached = self._line_cache
+        if cached is not None and cached[0] is shape and cached[1] == signature and cached[2] is part.resolved:
+            return
+        display.set_polylines(parting_line_polylines(part, shape) if signature else [])
+        self._line_cache = (shape, signature, part.resolved)
+
+    # -- draft analysis ------------------------------------------------------------------------
+
+    def start_draft_analysis(self) -> bool:
+        """Open the 拔模分析 colours with the pull direction of the last parting line (the panel's own options otherwise)."""
+        from shincad.gui.analysis_panels import DIRECTIONS
+
+        analysis = self.window.analysis  # type: ignore[attr-defined]
+        if not analysis.start("draft"):
+            return False
+        panel = analysis.panel
+        part = self.window.controller.part  # type: ignore[attr-defined]
+        line = self._last_parting_line()
+        data = part.resolved.get(line) if part is not None and line is not None else None
+        if panel is not None and data and panel.direction is not None:
+            pull = data["pull"]
+            norm = sum(c * c for c in pull) ** 0.5 or 1.0
+            wanted = tuple(c / norm for c in pull)
+            for index, (_, vector) in enumerate(DIRECTIONS):
+                if vector is None:
+                    continue
+                dot = sum(a * b for a, b in zip(vector, wanted))
+                if abs(abs(dot) - 1.0) < 1e-6:
+                    for widget in (panel.reverse, panel.direction):
+                        widget.blockSignals(True)
+                    panel.reverse.setChecked(dot < 0)
+                    panel.direction.setCurrentIndex(index)
+                    for widget in (panel.reverse, panel.direction):
+                        widget.blockSignals(False)
+                    analysis.recompute()
+                    break
+        return True
 
     # -- forms ---------------------------------------------------------------------------------
 

@@ -130,6 +130,8 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
         # wave AN: the stress study's fixtures and loads stand on faces
         "sim_fixture_add", "sim_load_add",
         "feature_add__mate_reference",
+        # wave AR: scale about a coordinate system takes a plane reference; the custom forming tool names a face
+        "feature_add__scale", "forming_tool_from_part",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

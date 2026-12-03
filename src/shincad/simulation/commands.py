@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from shincad.core.commands import CommandError, CommandRegistry, CommandSpec, DuplicateCommandError
+from shincad.core.doc_props import units_of
 from shincad.core.materials import Material, MaterialError
 from shincad.simulation import report as report_module
 from shincad.simulation.fem import Cancelled, SolverError
@@ -23,7 +26,10 @@ from shincad.simulation.setup import (
     resolve_faces,
     save_study,
 )
+from shincad.simulation.modal import MAX_MODES, ModalResult, run_modal
+from shincad.simulation.persist import PROP_KEY, pack_result, result_signature, unpack_result
 from shincad.simulation.study import StudyResult, effective_yield, run_study
+from shincad.simulation.units import result_units
 from shincad.simulation.voxel import MESH_TARGETS
 
 if TYPE_CHECKING:
@@ -62,21 +68,84 @@ def material_of_part(part: Any) -> Material | None:
         return None
 
 
-def cached_result(document: "Document", part_id: str) -> StudyResult | None:
-    """The last result of the part's study, or None when there is none or the model changed since."""
-    result = document.runtime.get("simulation", {}).get(part_id)
-    if result is None:
-        return None
+def _current_signature(document: "Document", part_id: str) -> str | None:
     part = document.get_part(part_id)
-    return result if result.source_shape is part.shape else None
+    if part.shape is None:
+        return None
+    try:
+        config = get_study(document, part_id)
+    except ValueError:
+        return None
+    return result_signature(part.shape, config, material_of_part(part))
+
+
+def _same_material(a: Material, b: Material | None) -> bool:
+    return b is not None and (a.elastic_modulus, a.poisson_ratio, a.yield_strength) == (b.elastic_modulus, b.poisson_ratio, b.yield_strength)
+
+
+def _forget_saved(document: "Document", part_id: str) -> None:
+    saved = document.props.get(PROP_KEY)
+    if isinstance(saved, dict) and part_id in saved:
+        remaining = {k: v for k, v in saved.items() if k != part_id}
+        if remaining:
+            document.props[PROP_KEY] = remaining
+        else:
+            document.props.pop(PROP_KEY, None)
+
+
+def cached_result(document: "Document", part_id: str) -> StudyResult | None:
+    """The result of the part's study that still matches the model, or None.
+
+    It is kept in ``document.runtime`` and also saved with the file: after opening the file (or a rebuild that gave the same
+    geometry) the saved numbers are used again, so nothing is solved twice."""
+    part = document.get_part(part_id)
+    result = document.runtime.get("simulation", {}).get(part_id)
+    if result is not None and result.source_shape is part.shape and _same_material(result.material, material_of_part(part)):
+        return result
+    if part.shape is None:
+        return None
+    signature = _current_signature(document, part_id)
+    if result is not None:
+        if signature is not None and result.signature == signature:
+            result.source_shape = part.shape  # the model was rebuilt into the same geometry
+            return result
+        store_result(document, part_id, None)
+        return None
+    saved = document.props.get(PROP_KEY)
+    record = saved.get(part_id) if isinstance(saved, dict) else None
+    if record is None:
+        return None
+    material = material_of_part(part)
+    if signature is None or material is None or record.get("signature") != signature:
+        _forget_saved(document, part_id)
+        return None
+    config = get_study(document, part_id)
+    restored = unpack_result(record, part.shape, config, material, effective_yield(material, config.yield_strength))
+    if restored is None:
+        _forget_saved(document, part_id)
+        return None
+    document.runtime.setdefault("simulation", {})[part_id] = restored
+    return restored
 
 
 def store_result(document: "Document", part_id: str, result: StudyResult | None) -> None:
+    """Keep ``result`` (None = forget) in ``runtime`` and in ``props`` so it is saved with the part."""
     store = document.runtime.setdefault("simulation", {})
     if result is None:
         store.pop(part_id, None)
-    else:
-        store[part_id] = result
+        _forget_saved(document, part_id)
+        store_modal(document, part_id, None)
+        return
+    store[part_id] = result
+    if not result.signature:
+        result.signature = _current_signature(document, part_id) or ""
+    record = pack_result(result) if result.signature else None
+    if record is None:
+        _forget_saved(document, part_id)
+        return
+    saved = dict(document.props.get(PROP_KEY) or {})
+    saved[part_id] = record
+    document.props[PROP_KEY] = saved
 
 
 def _config(document: "Document", part_id: str) -> StudyConfig:
@@ -219,15 +288,72 @@ def _cmd_results(document: "Document", params: dict) -> dict:
     return {**result.stats, "verdict": result.verdict()}
 
 
+def cached_modal(document: "Document", part_id: str) -> ModalResult | None:
+    """The last 頻率分析 of the part while its solid is the one that was analysed."""
+    part = document.get_part(part_id)
+    result = document.runtime.get("simulation_modal", {}).get(part_id)
+    fresh = result is not None and result.source_shape is part.shape and result.material == material_of_part(part)
+    return result if fresh else None
+
+
+def store_modal(document: "Document", part_id: str, result: ModalResult | None) -> None:
+    store = document.runtime.setdefault("simulation_modal", {})
+    if result is None:
+        store.pop(part_id, None)
+    else:
+        store[part_id] = result
+
+
+def run_modal_for_part(document: "Document", part_id: str, modes: int = 5, **options: Any) -> ModalResult:
+    part = _part(document, part_id)
+    config = _config(document, part_id)
+    try:
+        result = run_modal(part.shape, config, material_of_part(part), modes, **options)
+    except (ValueError, SolverError) as exc:
+        raise CommandError(str(exc)) from None
+    except Cancelled:
+        raise CommandError("分析已取消") from None
+    store_modal(document, part_id, result)
+    return result
+
+
+def _cmd_frequency(document: "Document", params: dict) -> dict:
+    modes = params.get("modes", 5)
+    if isinstance(modes, bool) or not isinstance(modes, int) or not 1 <= modes <= MAX_MODES:
+        raise CommandError(f"modes 必須是 1～{MAX_MODES} 的整數")
+    return run_modal_for_part(document, params["part_id"], modes).summary()
+
+
+def _cmd_probe(document: "Document", params: dict) -> dict:
+    _part(document, params["part_id"])
+    result = cached_result(document, params["part_id"])
+    if result is None:
+        raise CommandError("還沒有分析結果（或模型在分析後又改變了），請先執行 sim_run")
+    point = params.get("point")
+    if not isinstance(point, (list, tuple)) or len(point) != 3 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in point):
+        raise CommandError("point 必須是 3 個數字 [x, y, z]（零件座標，mm）")
+    values = result.values_at(np.asarray(point, dtype=float))
+    units = result_units(units_of(document))
+    return {
+        "point": [float(v) for v in point], "von_mises_mpa": values["vm"], "displacement_mm": values["disp"],
+        "factor_of_safety": None if np.isnan(values["fos"]) else values["fos"],
+        "text": {
+            "von_mises": units.stress_text(values["vm"]), "displacement": units.length_text(values["disp"]),
+            "factor_of_safety": "—" if np.isnan(values["fos"]) else f"{values['fos']:.3g}",
+        },
+    }
+
+
 def _cmd_report(document: "Document", params: dict) -> dict:
     part = _part(document, params["part_id"])
     result = cached_result(document, part.id)
     if result is None:
         raise CommandError("還沒有分析結果（或模型在分析後又改變了），請先執行 sim_run")
     fmt = params.get("format", "markdown")
+    units = result_units(units_of(document))
     if fmt == "html":
-        return {"format": "html", "report": report_module.build_html(result, part.name)}
-    return {"format": "markdown", "report": report_module.build_markdown(result, part.name)}
+        return {"format": "html", "report": report_module.build_html(result, part.name, units=units)}
+    return {"format": "markdown", "report": report_module.build_markdown(result, part.name, units=units)}
 
 
 def _part_schema(**props: Any) -> dict:
@@ -310,6 +436,23 @@ def _specs() -> list[CommandSpec]:
         CommandSpec(
             name="sim_results", description="讀出最近一次應力分析的結果數字（模型改變後即失效）。只讀。", label="讀取應力結果",
             schema=_part_schema(), handler=_cmd_results, view_only=True,
+        ),
+        CommandSpec(
+            name="sim_frequency",
+            description=(
+                "頻率分析：算零件在夾具固定下最低的幾個自然頻率（Hz）。要有材質（彈性係數與密度）與至少一個夾具（負載不用）；"
+                "網格用 sim_study_set 設定。modes 是要算幾個模態（1～10，預設 5）。回傳 data.frequencies_hz。"
+            ),
+            label="頻率分析",
+            schema=_part_schema(modes={"type": "integer", "minimum": 1, "maximum": MAX_MODES, "description": "模態數（預設 5）"}),
+            handler=_cmd_frequency, view_only=True,
+        ),
+        CommandSpec(
+            name="sim_probe",
+            description="探測：讀出最近一次應力分析在某一點（零件座標 mm，需在模型表面附近）的 von Mises 應力、位移與安全係數。只讀。",
+            label="探測應力結果",
+            schema=_part_schema(point={"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "點的座標 [x, y, z]（零件座標，mm）", "_required": True}),
+            handler=_cmd_probe, view_only=True,
         ),
         CommandSpec(
             name="sim_report",

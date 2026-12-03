@@ -24,10 +24,13 @@ import numpy as np
 from shincad.kernel.booleans import cut, fuse
 from shincad.kernel.errors import KernelError
 from shincad.kernel.sheetmetal import _cq, _transform, _unit, _vec
-from shincad.kernel.solid_ops import point_in_face
+from shincad.kernel.solid_ops import point_in_face, shell_solid
 from shincad.kernel.topology import get_face, list_faces
 
 __all__ = [
+    "ALL_TOOLS",
+    "CUSTOM_TOOL",
+    "CustomTool",
     "FORMING_TOOLS",
     "FormingInfo",
     "apply_forming",
@@ -36,11 +39,29 @@ __all__ = [
 ]
 
 FORMING_TOOLS = ("louver", "dimple", "rib", "extruded_hole", "lance")
+#: A forming tool made from a part (body + removed faces + locating sketch).
+CUSTOM_TOOL = "custom"
+ALL_TOOLS = (*FORMING_TOOLS, CUSTOM_TOOL)
 
 _TOL = 1e-6
 #: The louver slot is this much wider than the tab so that the two stay separate faces.
 _LOUVER_GAP = 0.02
 _CIRCLE_POINTS = 36
+
+
+@dataclass
+class CustomTool:
+    """A forming tool taken from a part: ``shape`` is the tool body in the part's own coordinates.
+
+    ``frame`` = ``(origin, x_dir, normal)`` of the sheet plane in those coordinates (the locating sketch's plane;
+    ``None`` = the part's own origin plane); the body must stand on that plane (its stopping face at ``z = 0``) and
+    rise on the ``normal`` side. ``remove`` are the indices of the body's faces that are left open (移除面), like the
+    stopping face itself, so the sheet wall follows the body without covering them.
+    """
+
+    shape: cq.Shape
+    frame: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]] | None = None
+    remove: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -201,6 +222,75 @@ def _louver(t: float, length: float, width: float, angle: float) -> tuple[cq.Sha
     return slot, rotated.translate(cq.Vector(0.0, -wc / 2.0, 0.0))
 
 
+def _frame_matrix(frame) -> np.ndarray:  # type: ignore[no-untyped-def]
+    """4x4 matrix tool coordinates -> local frame (the sheet plane is ``z = 0``, outward is ``+z``)."""
+    if frame is None:
+        return np.eye(4)
+    origin, x_dir, normal = (np.array(v, dtype=float) for v in frame)
+    z = _unit(normal)
+    x = _unit(x_dir - z * float(x_dir @ z))
+    y = np.cross(z, x)
+    return np.linalg.inv(_matrix(origin, x, y, z))
+
+
+def _down_faces(shape: cq.Shape, z: float = 0.0, tol: float = 1e-4) -> list[cq.Face]:
+    """Planar faces of ``shape`` lying at height ``z`` whose outward normal points down."""
+    found = []
+    for face in shape.Faces():
+        if face.geomType() != "PLANE":
+            continue
+        n = face.normalAt()
+        if n.z < -0.9999 and abs(face.Center().z - z) < tol:
+            found.append(face)
+    return found
+
+
+def _custom_local(custom: CustomTool, thickness: float) -> tuple[cq.Shape, cq.Shape, list[tuple[float, float]]]:
+    """``(wall, hollow, outline)`` of a custom tool in the local frame.
+
+    ``wall`` is the sheet metal shell that follows the tool body (thickness ``thickness``, open at the stopping face
+    and the removed faces), ``hollow`` the void inside it plus the sheet material below its opening (cut from the
+    sheet), ``outline`` the footprint of the body on the sheet plane.
+    """
+    from shincad.kernel.sheetmetal_profile import face_polygon
+
+    body = custom.shape
+    if not body.Solids():
+        raise KernelError("自訂成形工具的本體不是實體")
+    if custom.remove and max(custom.remove) >= len(body.Faces()):
+        raise KernelError("自訂成形工具的移除面超出本體的面數")
+    local = _transform(body, _frame_matrix(custom.frame))
+    remove_faces = [get_face(local, i) for i in custom.remove]
+    box = local.BoundingBox()
+    if abs(box.zmin) > 1e-3 * max(1.0, box.DiagonalLength):
+        raise KernelError(
+            f"自訂成形工具的停止面必須落在鈑金平面上：本體底部離定位平面 {box.zmin:g} mm；"
+            "請用定位草圖把座標系放在停止面上（本體要朝草圖法向那一側長出去）"
+        )
+    if box.zmax <= 1e-6:
+        raise KernelError("自訂成形工具的本體沒有高出鈑金平面（請檢查定位草圖的法向方向）")
+    stop = _down_faces(local)
+    if not stop:
+        raise KernelError("自訂成形工具的本體沒有停止面（位在定位平面上、朝下的平面）")
+    open_faces = [*stop, *remove_faces]
+    try:
+        wall = shell_solid(local, open_faces, thickness)
+    except KernelError as exc:
+        raise KernelError(f"自訂成形工具無法依板厚 {thickness:g} mm 做成薄殼（本體的最小特徵可能小於板厚）：{exc}") from exc
+    void = cut(local, wall, keep_small_solids=True)
+    pieces: list[cq.Shape] = list(void.Solids())
+    if not pieces:
+        raise KernelError("自訂成形工具太小，板厚的薄殼把內部填滿了")
+    for face in _down_faces(void):
+        pieces.append(cq.Solid.extrudeLinear(face, cq.Vector(0, 0, -1.5 * thickness)))
+    hollow = pieces[0]
+    for extra in pieces[1:]:
+        hollow = fuse(hollow, extra, keep_small_solids=True)
+    base = max(stop, key=lambda f: f.Area())
+    outline = [(p[0], p[1]) for p in face_polygon(base, 16)]
+    return wall, hollow, outline
+
+
 # ---------------------------------------------------------------------------
 # frame on a face
 # ---------------------------------------------------------------------------
@@ -240,6 +330,35 @@ def _matrix(origin: np.ndarray, u: np.ndarray, v: np.ndarray, n: np.ndarray) -> 
     return m
 
 
+def _apply_custom(shape, face, origin, u, v, n, custom: CustomTool, thickness: float, flip: bool):  # type: ignore[no-untyped-def]
+    wall, hollow, outline_local = _custom_local(custom, thickness)
+    for px, py in outline_local:
+        point = origin + u * px + v * py
+        if not point_in_face(face, (float(point[0]), float(point[1]), float(point[2])), tol=1e-6):
+            raise KernelError("成形工具超出了所選的面（請把位置移離邊緣，或縮小成形工具）")
+    pair = (wall, hollow)
+    if flip:
+        pair = tuple(s.mirror("XY", (0.0, 0.0, -thickness / 2.0)) for s in pair)  # type: ignore[assignment]
+    matrix = _matrix(origin, u, v, n)
+    wall_w, hollow_w = (_transform(s, matrix) for s in pair)
+    try:
+        result = fuse(cut(shape, hollow_w, keep_small_solids=True), wall_w, keep_small_solids=True)
+    except KernelError as exc:
+        raise KernelError(f"成形工具（自訂）與鈑金做布林運算失敗：{exc}") from exc
+    if not result.isValid() or not result.Solids():
+        raise KernelError("成形工具（自訂）的結果無效")
+    info = FormingInfo(
+        tool=CUSTOM_TOOL,
+        center=tuple(float(c) for c in origin),  # type: ignore[arg-type]
+        normal=tuple(float(c) for c in n),  # type: ignore[arg-type]
+        u=tuple(float(c) for c in u),  # type: ignore[arg-type]
+        v=tuple(float(c) for c in v),  # type: ignore[arg-type]
+        outline=[tuple(float(c) for c in (origin + u * px + v * py)) for px, py in outline_local],  # type: ignore[misc]
+        flip=bool(flip),
+    )
+    return result, info
+
+
 # ---------------------------------------------------------------------------
 # main entry point
 # ---------------------------------------------------------------------------
@@ -260,14 +379,17 @@ def apply_forming(  # noqa: PLR0913
     angle: float | None = None,
     diameter: float | None = None,
     taper: float = 15.0,
+    custom: CustomTool | None = None,
 ) -> tuple[cq.Shape, FormingInfo]:
     """Press ``tool`` into the sheet face ``face_index`` of ``shape`` at ``position`` (default: the face centre).
 
     Returns the new shape and where the tool ended up. ``flip`` presses it to the other side of the sheet
     (the picked face becomes the concave side). The tool must lie completely within the picked face.
     """
-    if tool not in FORMING_TOOLS:
-        raise KernelError(f"未知的成形工具 {tool!r}（可用：{'、'.join(FORMING_TOOLS)}）")
+    if tool not in ALL_TOOLS:
+        raise KernelError(f"未知的成形工具 {tool!r}（可用：{'、'.join(ALL_TOOLS)}）")
+    if tool == CUSTOM_TOOL and custom is None:
+        raise KernelError("自訂成形工具需要提供工具本體（來源零件）")
     if shape is None or not shape.Solids():
         raise KernelError("需要先有鈑金實體")
     if not (math.isfinite(thickness) and thickness > 0):
@@ -276,6 +398,8 @@ def apply_forming(  # noqa: PLR0913
     # the picked face has to be a sheet surface: material right behind it, air in front of it
     if not shape.isInside(_cq(origin - n * thickness * 0.5)) and not shape.isInside(_cq(origin - n * thickness * 0.5 + u * 1e-3)):
         raise KernelError("所選的面不是鈑金表面（它後面沒有一個板厚的材料）；請在鈑金平面的面上放成形工具")
+    if tool == CUSTOM_TOOL:
+        return _apply_custom(shape, face, origin, u, v, n, custom, thickness, flip)  # type: ignore[arg-type]
     d = _need(diameter, "直徑") if tool in ("dimple", "extruded_hole") else None
     h = None
     if tool in ("dimple", "rib", "extruded_hole", "lance"):

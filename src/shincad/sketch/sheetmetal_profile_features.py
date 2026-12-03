@@ -7,6 +7,7 @@ from shincad.core.sheetmetal_features import RELIEF_TYPES, sheet_settings
 from shincad.kernel import references as refs
 from shincad.kernel.errors import KernelError
 from shincad.kernel.references import StaleReferenceError
+from shincad.kernel.sheetmetal import FLANGE_POSITIONS
 from shincad.kernel.sheetmetal_profile import face_polygon, profile_flange
 from shincad.sketch.features import _apply_schema, _profile_faces, _upstream_sketch
 
@@ -39,6 +40,16 @@ _SCHEMA: dict = {
             "description": "凸緣角度（度，大於 0 且不超過 179；90＝垂直折起）；" + _NUMBER_TEXT,
         },
         "flip": {"type": "boolean", "default": False, "description": "反向：預設往所選邊所在的那一面折起，true＝往另一面折"},
+        "position": {
+            "type": "string",
+            "enum": list(FLANGE_POSITIONS),
+            "default": "material_inside",
+            "description": (
+                "凸緣位置：material_inside＝材料在內（外側虛擬交點落在鈑金端面上，預設）；"
+                "material_outside＝材料在外（凸緣的內側面對齊鈑金端面，整個凸緣長在鈑金外面）；"
+                "bend_outside＝彎折在外（彎折從鈑金端面開始）。輪廓高度一律從外側虛擬交點量起"
+            ),
+        },
         "bend_radius": {**_NUMBER, "description": "選填：彎折內側半徑（mm）；省略＝使用鈑金特徵的彎折半徑"},
         "relief_type": {
             "type": "string",
@@ -76,6 +87,7 @@ def _build(ctx: BuildContext) -> object:
             shape, index, polygon,
             thickness=settings.thickness, bend_radius=radius, angle=ctx.num("angle"), flip=bool(params.get("flip", False)),
             relief_type=relief, relief_width=settings.thickness * settings.relief_ratio,
+            position=ctx.choice("position", FLANGE_POSITIONS, "material_inside"),
         )
     except KernelError as exc:
         raise FeatureError(f"特徵 {name!r}：{exc}") from None
@@ -89,7 +101,7 @@ _TYPE = FeatureType(
     description=(
         "自訂輪廓的邊線凸緣：在鈑金端面的長直線邊加凸緣，凸緣的外形由一個封閉的輪廓草圖決定（例如梯形、缺口、凸耳）。"
         "草圖畫在凸緣所在的平面（座標＝實際位置）；輪廓最靠近鈑金的底邊決定彎折寬度，彎折之後平的部分裁成輪廓。"
-        "角度 angle 預設 90；只支援材料在內的凸緣。板厚與彎折半徑取自鈑金特徵。"
+        "角度 angle 預設 90；position 可選 material_inside 材料在內（預設）、material_outside 材料在外、bend_outside 彎折在外。板厚與彎折半徑取自鈑金特徵。"
     ),
 )
 

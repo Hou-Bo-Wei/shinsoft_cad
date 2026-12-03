@@ -124,11 +124,11 @@ def test_profile_flange_needs_a_selected_sketch(main, qapp):
     assert tools.insert_profile_flange() is False
 
 
-def test_mold_tab_exists_with_its_five_buttons(main, qapp):
+def test_mold_tab_exists_with_its_six_buttons(main, qapp):
     manager = main.command_manager
     assert MOLD_TAB == "模具工具" and MOLD_TAB in manager.tab_names()
     mold = main.mold
-    assert [a.text() for a in mold.actions()] == ["縮水率", "分模線", "關閉曲面", "分模面", "模具分割"]
+    assert [a.text() for a in mold.actions()] == ["縮水率", "拔模分析", "分模線", "關閉曲面", "分模面", "模具分割"]  # 拔模分析 since wave AR
     assert all(not a.icon().isNull() for a in mold.actions())
     assert not any(a.isEnabled() for a in mold.actions())  # no part yet
 

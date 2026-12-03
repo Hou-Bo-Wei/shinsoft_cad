@@ -294,17 +294,27 @@ class IntersectionCurveTool(Tool):
 
     @property
     def prompt(self) -> str:
-        return "按「建立交叉曲線」把草圖平面與模型相交的線轉成草圖圖元（會隨模型更新）"
+        faces = self.ws.selected_model_faces()
+        if faces:
+            return f"已選取 {len(faces)} 個模型的面：可只對這些面求交，或對整個模型求交（求出的曲線會隨模型更新）"
+        return "按「建立交叉曲線」把草圖平面與模型相交的線轉成草圖圖元（會隨模型更新）；先在 3D 視窗選取面可只對那些面求交"
 
     def actions(self) -> list[tuple[str, str]]:
+        faces = self.ws.selected_model_faces()
+        if faces:
+            return [("faces", f"只對選取的 {len(faces)} 個面求交"), ("create", "對整個模型求交")]
         return [("create", "建立交叉曲線")]
 
     def invoke(self, key: str) -> None:
-        if key != "create":
+        if key not in ("create", "faces"):
             return
         self.message = ""
+        spec = None
+        if key == "faces":
+            faces = self.ws.selected_model_faces()
+            spec = faces[0] if len(faces) == 1 else faces
         try:
-            made = self.ws.add_intersection_curves()
+            made = self.ws.add_intersection_curves(spec)
         except SketchError as exc:
             self._fail(exc)
             return

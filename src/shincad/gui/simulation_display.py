@@ -15,7 +15,9 @@ from shincad.gui import vtk_api as vtk
 from shincad.gui.analysis_display import AnalysisDisplay
 from shincad.kernel.mesh import FaceMesh
 from shincad.simulation.setup import StudyConfig, face_samples, resolve_faces
+from shincad.kernel.analysis import FaceField
 from shincad.simulation.study import FOS_CAP, StudyResult, resolve_direction
+from shincad.simulation.units import ResultUnits
 
 __all__ = ["PLOTS", "SimulationDisplay", "fos_colors", "rainbow_colors"]
 
@@ -25,10 +27,11 @@ LOAD_COLOR: RGB = (0.90, 0.25, 0.20)
 #: plot key -> (scalar bar title, field kind of ``StudyResult``, deformed). The bar and marker text is drawn by VTK's
 #: own font, which has no Chinese glyphs, so it is plain ASCII.
 PLOTS = {
-    "vm": ("von Mises (MPa)", "vm", False),
-    "disp": ("Displacement (mm)", "disp", False),
+    "vm": ("von Mises ({stress})", "vm", False),
+    "disp": ("Displacement ({length})", "disp", False),
     "fos": ("Factor of safety", "fos", False),
-    "deformed": ("Deformed, von Mises (MPa)", "vm", True),
+    "deformed": ("Deformed, von Mises ({stress})", "vm", True),
+    "mode": ("Mode shape (relative)", "disp", True),
 }
 _ARROW_SIDES = 8
 
@@ -111,6 +114,8 @@ class SimulationDisplay:
         self.plot = analysis_display
         self._setup: list = []
         self._markers: list = []
+        self._probes: list = []
+        self.units = ResultUnits()
         self.plot_key: str | None = None
 
     # -- setup: tinted faces and arrows ----------------------------------------------------------------
@@ -191,13 +196,16 @@ class SimulationDisplay:
 
     # -- results -----------------------------------------------------------------------------------------
 
-    def show_plot(self, result: StudyResult, key: str, deformation_scale: float, markers: bool = True) -> None:
+    def show_plot(self, result: StudyResult, key: str, deformation_scale: float, markers: bool = True, units: ResultUnits | None = None) -> None:
+        units = units or ResultUnits()
         title, kind, deformed = PLOTS[key]
+        title = title.format(stress=units.stress_label, length=units.length_label)
+        factor = {"vm": units.stress_factor, "disp": 1.0 / units.length_factor, "fos": 1.0}[kind] if key != "mode" else 1.0
         scale = deformation_scale if deformed or key == "disp" else 0.0
         if key == "deformed":
             scale = deformation_scale
-        fields = result.face_fields(kind, scale)
-        high = result.extremes(kind)[0]
+        fields = [FaceField(f.index, f.vertices, f.normals, f.triangles, f.values * factor) for f in result.face_fields(kind, scale)]
+        high = result.extremes(kind)[0] * factor
         if kind == "fos":
             fos_min = result.extremes("fos")[2]
             top = min(max(3.0, 5.0 * fos_min), FOS_CAP) if np.isfinite(fos_min) else 3.0
@@ -207,9 +215,10 @@ class SimulationDisplay:
             colors, value_range = rainbow_colors(), (0.0, top)
         self.plot.show_field(fields, colors, value_range, title, "simulation")
         self.plot_key = key
+        self.units = units
         self.clear_markers(render=False)
         if markers:
-            self._show_markers(result, kind, scale)
+            self._show_markers(result, kind, scale, units)
         self.viewport.render()
 
     def clear_plot(self, *, render: bool = True) -> None:
@@ -222,44 +231,69 @@ class SimulationDisplay:
 
     def clear_markers(self, *, render: bool = True) -> None:
         for actor in self._markers:
-            self.scene.renderer.RemoveActor(actor)
+            self.scene.renderer.RemoveViewProp(actor)
         self._markers = []
+        self.clear_probe(render=False)
         if render:
             self.viewport.render()
 
-    def _show_markers(self, result: StudyResult, kind: str, deformation_scale: float) -> None:
+    def _label(self, where: np.ndarray, text: str, color: RGB):  # type: ignore[no-untyped-def]
+        """A text anchored at a world point and drawn in the overlay pass, so the model never hides it."""
+        actor = vtk.vtkTextActor()
+        actor.SetInput(text)
+        coordinate = actor.GetPositionCoordinate()
+        coordinate.SetCoordinateSystemToWorld()
+        coordinate.SetValue(*[float(v) for v in where])
+        prop = actor.GetTextProperty()
+        prop.SetFontSize(16)
+        prop.SetColor(*color)
+        prop.BoldOn()
+        prop.SetVerticalJustificationToCentered()
+        prop.SetBackgroundColor(1.0, 1.0, 1.0)
+        prop.SetBackgroundOpacity(0.78)
+        prop.FrameOn()
+        prop.SetFrameColor(*color)
+        actor.SetPickable(False)
+        self.scene.renderer.AddViewProp(actor)
+        return actor
+
+    def _show_markers(self, result: StudyResult, kind: str, deformation_scale: float, units: ResultUnits) -> None:
         hi, hi_at, lo, lo_at = result.extremes(kind)
-        grid = result.mesh.grid
-        diagonal = float(np.linalg.norm(grid.h * np.array(grid.shape)))
-        unit = {"vm": " MPa", "disp": " mm", "fos": ""}[kind]
+        factor, unit = {
+            "vm": (units.stress_factor, " " + units.stress_label), "disp": (1.0 / units.length_factor, " " + units.length_label), "fos": (1.0, ""),
+        }[kind]
         for value, at, color, label in ((hi, hi_at, (0.85, 0.1, 0.1), "Max"), (lo, lo_at, (0.1, 0.2, 0.85), "Min")):
             if not np.isfinite(value):
                 continue
             where = np.asarray(at, dtype=float)
             if deformation_scale:
                 where = where + deformation_scale * result.displacement_at(where[None, :])[0]
-            sphere = vtk.vtkSphereSource()
-            sphere.SetRadius(0.012 * diagonal)
-            sphere.SetThetaResolution(16)
-            sphere.SetPhiResolution(12)
-            sphere.SetCenter(*where)
-            mapper = vtk.vtkPolyDataMapper()
-            mapper.SetInputConnection(sphere.GetOutputPort())
-            actor = vtk.vtkActor()
-            actor.SetMapper(mapper)
-            actor.GetProperty().SetColor(*color)
-            actor.SetPickable(False)
-            self.scene.renderer.AddActor(actor)
-            text = vtk.vtkBillboardTextActor3D()
-            text.SetInput(f"{label} {value:.4g}{unit}")
-            text.SetPosition(*(where + np.array([0.0, 0.0, 0.03 * diagonal])))
-            text.GetTextProperty().SetFontSize(16)
-            text.GetTextProperty().SetColor(*color)
-            text.GetTextProperty().BoldOn()
-            text.GetTextProperty().SetBackgroundColor(1.0, 1.0, 1.0)
-            text.GetTextProperty().SetBackgroundOpacity(0.75)
-            self.scene.renderer.AddActor(text)
-            self._markers += [actor, text]
+            self._markers.append(self._label(where, f"+ {label} {value * factor:.4g}{unit}", color))
+
+    # -- the probe (探測) --------------------------------------------------------------------------------
+
+    def show_probe(self, result: StudyResult, point: np.ndarray, kind: str, deformation_scale: float, units: ResultUnits) -> str:
+        """Label the value of field ``kind`` at ``point`` (a point on the undeformed model) and return the text."""
+        values = result.values_at(point)
+        text_by_kind = {
+            "vm": f"{values['vm'] * units.stress_factor:.4g} {units.stress_label}",
+            "disp": f"{values['disp'] / units.length_factor:.4g} {units.length_label}",
+            "fos": f"{values['fos']:.3g}",
+        }
+        text = text_by_kind[kind]
+        where = np.asarray(point, dtype=float)
+        if deformation_scale:
+            where = where + deformation_scale * result.displacement_at(where[None, :])[0]
+        self._probes.append(self._label(where, f"+ {text}", (0.1, 0.1, 0.1)))
+        self.viewport.render()
+        return text
+
+    def clear_probe(self, *, render: bool = True) -> None:
+        for actor in self._probes:
+            self.scene.renderer.RemoveViewProp(actor)
+        self._probes = []
+        if render:
+            self.viewport.render()
 
     def set_text_scale(self, factor: float) -> None:
         """Scale the legend and marker text (for pictures rendered larger than the window)."""
@@ -268,13 +302,12 @@ class SimulationDisplay:
             for text in (bar.GetTitleTextProperty(), bar.GetLabelTextProperty()):
                 text.SetFontSize(int(round(15 * factor)))
         for marker in self._markers:
-            if not marker.IsA("vtkActor"):
-                marker.GetTextProperty().SetFontSize(int(round(16 * factor)))
+            marker.GetTextProperty().SetFontSize(int(round(16 * factor)))
 
     def plot_props(self) -> tuple[list, list]:
         """(actors, other props) that make up the plot now, for an offscreen picture of it."""
-        actors = [a for a in (self.plot.actor, *self._markers) if a is not None and a.IsA("vtkActor")]
-        props = [p for p in (self.plot.bar, *self._markers) if p is not None and not p.IsA("vtkActor")]
+        actors = [self.plot.actor] if self.plot.actor is not None else []
+        props = [p for p in (self.plot.bar, *self._markers) if p is not None]
         return actors, props
 
     def clear_all(self) -> None:

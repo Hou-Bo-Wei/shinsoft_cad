@@ -32,10 +32,9 @@ TWO_PI = 2.0 * math.pi
 
 
 def add_equation_curve(sketch: Sketch, spec: dict[str, Any]) -> str:
-    """Add the curve of ``spec`` (see :mod:`shincad.sketch.equation`) as a linked spline; returns its id."""
+    """Add the curve of ``spec`` (see :mod:`shincad.sketch.equation`) as a linked line, circle, arc or spline; returns its id."""
     source = equation.make_source(spec)
-    points, closed = equation.curve_points(source)
-    return sketch.add_external(("spline", tuple(points), closed), source, convert=True)
+    return sketch.add_external(equation.curve_geometry(source), source, convert=True)
 
 
 def replace_equation_curve(sketch: Sketch, entity_id: str, spec: dict[str, Any]) -> str:
@@ -44,9 +43,9 @@ def replace_equation_curve(sketch: Sketch, entity_id: str, spec: dict[str, Any])
     if source is None or source.get("type") != "equation":
         raise SketchError("選取的圖元不是方程式曲線")
     new_source = equation.make_source(spec)
-    points, closed = equation.curve_points(new_source)
+    geometry = equation.curve_geometry(new_source)
     sketch.remove_entity(entity_id)
-    return sketch.add_external(("spline", tuple(points), closed), new_source, convert=True)
+    return sketch.add_external(geometry, new_source, convert=True)
 
 
 # -- intersection curves ---------------------------------------------------------------------------------------

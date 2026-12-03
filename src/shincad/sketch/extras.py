@@ -5,9 +5,14 @@ A *picture* is an image placed on the sketch plane for tracing; it is data only 
     {"id": "pic1", "name": "...", "format": "png"|"jpg", "data": <base64>, "x": mm, "y": mm,   # centre
      "width": mm, "height": mm, "angle": degrees, "opacity": 0..1, "visible": true}
 
-A *block* is a reusable group of entities. Its definition has its own little coordinate system::
+A *block* is a reusable group of entities (points, lines, circles, arcs, splines, ellipses and text). Its definition
+has its own little coordinate system and keeps the constraints and dimensions among its entities::
 
-    {"id": "blk1", "name": "...", "entities": [<entity records as in the sketch dict, in block coordinates>]}
+    {"id": "blk1", "name": "...", "entities": [<entity records as in the sketch dict, in block coordinates>],
+     "constraints": [<constraint records as in the sketch dict>]}
+
+The constraints are active while the block is edited (the geometry is solved against them and stored solved); an
+instance is a rigid copy, so they hold in every instance without being solved again.
 
 and an *instance* places it::
 
@@ -54,7 +59,7 @@ __all__ = [
 MAX_PICTURE_BYTES = 8 * 1024 * 1024
 _PICTURE_KEYS = {"id", "name", "format", "data", "x", "y", "width", "height", "angle", "opacity", "visible"}
 _EDITABLE_PICTURE_KEYS = {"name", "x", "y", "width", "height", "angle", "opacity", "visible"}
-_BLOCK_KINDS = ("point", "line", "circle", "arc", "spline", "ellipse")
+_BLOCK_KINDS = ("point", "line", "circle", "arc", "spline", "ellipse", "text")
 # entity record keys that hold ids of other entities (renamed when an instance is expanded)
 _REF_KEYS = {
     "line": ("p1", "p2"),
@@ -62,7 +67,9 @@ _REF_KEYS = {
     "arc": ("center", "start", "end"),
     "spline": ("points", "tangents"),
     "ellipse": ("center", "major", "minor", "major_axis", "minor_axis", "start", "end"),
+    "text": ("anchor", "curve"),
 }
+_ID_PREFIX = {"line": "ln", "circle": "ci", "arc": "ar", "spline": "sp", "ellipse": "el", "text": "tx"}
 
 
 def _number(value: Any, what: str) -> float:
@@ -211,7 +218,7 @@ def _transform(point: tuple[float, float], anchor: tuple[float, float], angle: f
 def _check_block(record: Any, index: int) -> dict[str, Any]:
     if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
         raise SketchError(f"blocks[{index}] 必須是含 id 的物件")
-    if set(record) - {"id", "name", "entities"}:
+    if set(record) - {"id", "name", "entities", "constraints"}:
         raise SketchError(f"blocks[{index}] 有未知的鍵")
     entities = record.get("entities")
     if not isinstance(entities, list) or not entities:
@@ -219,11 +226,26 @@ def _check_block(record: Any, index: int) -> dict[str, Any]:
     ids: set[str] = set()
     for item in entities:
         if not isinstance(item, dict) or item.get("kind") not in _BLOCK_KINDS or not isinstance(item.get("id"), str):
-            raise SketchError(f"區塊「{record['id']}」只能含點、線、圓、圓弧、雲形線、橢圓")
+            raise SketchError(f"區塊「{record['id']}」只能含點、線、圓、圓弧、雲形線、橢圓與文字")
         if item["id"] in ids:
             raise SketchError(f"區塊「{record['id']}」的圖元 id「{item['id']}」重複")
         ids.add(item["id"])
-    return {"id": record["id"], "name": str(record.get("name") or record["id"]), "entities": copy.deepcopy(entities)}
+    constraints = record.get("constraints", [])
+    if not isinstance(constraints, list):
+        raise SketchError(f"區塊「{record['id']}」的 constraints 必須是清單")
+    seen: set[str] = set()
+    for item in constraints:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("type"), str):
+            raise SketchError(f"區塊「{record['id']}」的限制條件必須是含 id 與 type 的物件")
+        if item["id"] in seen or item["id"] in ids:
+            raise SketchError(f"區塊「{record['id']}」的限制條件 id「{item['id']}」重複")
+        seen.add(item["id"])
+        if not isinstance(item.get("refs"), list) or any(r not in ids for r in item["refs"]):
+            raise SketchError(f"區塊「{record['id']}」的限制條件「{item['id']}」參照到區塊外的圖元")
+    return {
+        "id": record["id"], "name": str(record.get("name") or record["id"]), "entities": copy.deepcopy(entities),
+        "constraints": copy.deepcopy(constraints),
+    }
 
 
 def check_blocks(records: Any) -> dict[str, dict[str, Any]]:
@@ -286,6 +308,11 @@ def make_block(sketch: "Sketch", entity_ids: list[str], name: str = "", origin: 
             chosen.update(h for h in entity.tangents if h)
         if isinstance(entity, m.Ellipse):
             chosen.update(l for l in (entity.major_axis, entity.minor_axis) if l)
+        if isinstance(entity, m.Text) and entity.curve:
+            if entity.curve not in chosen and entity.curve not in entity_ids:
+                raise SketchError(f"文字 {entity.id} 沿著曲線 {entity.curve} 排列，請把那條曲線也一起選進區塊")
+            chosen.add(entity.curve)
+            chosen.update(sketch.point_ids_of(entity.curve))
     for entity in sketch._entities.values():
         if entity.id in chosen or isinstance(entity, m.Point):
             continue
@@ -301,8 +328,11 @@ def make_block(sketch: "Sketch", entity_ids: list[str], name: str = "", origin: 
     for entity_id in sketch._entities:
         if entity_id in chosen:
             records.append(_block_record(sketch, entity_id, origin))
+    kept = _block_constraints(sketch, chosen, origin)
     block_id = _next_id(sketch._blocks, "blk")
-    block = _check_block({"id": block_id, "name": name or f"區塊{len(sketch._blocks) + 1}", "entities": records}, 0)
+    block = _check_block(
+        {"id": block_id, "name": name or f"區塊{len(sketch._blocks) + 1}", "entities": records, "constraints": kept}, 0
+    )
     # take the entities out of the sketch (constraints among them go; a block carries geometry only)
     for entity_id in [e for e in sketch._entities if e in chosen and sketch._entities[e].kind != "point"]:
         if entity_id in sketch._entities:
@@ -313,6 +343,19 @@ def make_block(sketch: "Sketch", entity_ids: list[str], name: str = "", origin: 
     anchor = sketch.add_point(*origin)
     inst_id = _add_instance_record(sketch, block_id, anchor, 0.0, 1.0)
     return block_id, inst_id
+
+
+def _block_constraints(sketch: "Sketch", chosen: set[str], origin: tuple[float, float]) -> list[dict[str, Any]]:
+    """Records of the constraints and dimensions whose references all belong to the block (placements in block coordinates)."""
+    records = []
+    for record in sketch.to_dict()["constraints"]:
+        if not all(ref in chosen for ref in record["refs"]):
+            continue
+        record = copy.deepcopy(record)
+        if record.get("placement"):
+            record["placement"] = [record["placement"][0] - origin[0], record["placement"][1] - origin[1]]
+        records.append(record)
+    return records
 
 
 def _block_record(sketch: "Sketch", entity_id: str, origin: tuple[float, float]) -> dict[str, Any]:
@@ -373,11 +416,19 @@ def remove_block(sketch: "Sketch", block_id: str) -> None:
     del sketch._blocks[block_id]
 
 
-def edit_block(sketch: "Sketch", block_id: str, records: list[dict[str, Any]]) -> None:
-    """Replace the definition of a block (entity records in block coordinates); every instance follows."""
+def edit_block(
+    sketch: "Sketch", block_id: str, records: list[dict[str, Any]], constraints: list[dict[str, Any]] | None = None
+) -> None:
+    """Replace the definition of a block (entity and constraint records in block coordinates); every instance follows.
+
+    ``constraints=None`` keeps the block's constraints as they are.
+    """
     if block_id not in sketch._blocks:
         raise SketchError(f"找不到區塊「{block_id}」")
-    block = _check_block({"id": block_id, "name": sketch._blocks[block_id]["name"], "entities": records}, 0)
+    keep = sketch._blocks[block_id].get("constraints", []) if constraints is None else constraints
+    block = _check_block(
+        {"id": block_id, "name": sketch._blocks[block_id]["name"], "entities": records, "constraints": keep}, 0
+    )
     trial = copy.deepcopy(sketch)
     trial._blocks[block_id] = block
     expand(trial)  # validates the new definition against every instance
@@ -397,6 +448,9 @@ def _instance_records(sketch: "Sketch", inst: dict[str, Any]) -> list[dict[str, 
             record["x"], record["y"] = _transform((record["x"], record["y"]), anchor, inst["angle"], inst["scale"])
         elif kind == "circle":
             record["radius"] = record["radius"] * inst["scale"]
+        elif kind == "text":
+            record["height"] = record["height"] * inst["scale"]
+            record["angle"] = record.get("angle", 0.0) + inst["angle"]
         for key in _REF_KEYS.get(kind, ()):
             value = record.get(key)
             if isinstance(value, list):
@@ -455,7 +509,7 @@ def explode_instance(sketch: "Sketch", inst_id: str) -> list[str]:
                     fixed[key] = [rename.get(v, v) for v in value]
                 elif isinstance(value, str) and value:
                     fixed[key] = rename.get(value, value)
-            prefix = {"line": "ln", "circle": "ci", "arc": "ar", "spline": "sp", "ellipse": "el"}[record["kind"]]
+            prefix = _ID_PREFIX[record["kind"]]
             fixed["id"] = sketch.new_id(prefix)
             rename[record["id"]] = fixed["id"]
             sketch._entities[fixed["id"]] = m._entity_from_dict(fixed, "區塊分解")
@@ -465,5 +519,34 @@ def explode_instance(sketch: "Sketch", inst_id: str) -> list[str]:
             sketch._entities.pop(new_id, None)
         sketch._restore_counters(snapshot)
         raise
+    _restore_constraints(sketch, inst, rename)
     remove_instance(sketch, inst_id)
     return created
+
+
+_LENGTH_DIMENSIONS = ("distance", "edge_distance", "hdistance", "vdistance", "radius", "diameter")
+_AXIS_SWAP = {"horizontal": "vertical", "vertical": "horizontal", "hdistance": "vdistance", "vdistance": "hdistance"}
+
+
+def _restore_constraints(sketch: "Sketch", inst: dict[str, Any], rename: dict[str, str]) -> None:
+    """Re-create the block's internal constraints on the exploded entities (what cannot be kept is dropped)."""
+    quarter = (inst["angle"] / 90.0) % 4
+    for record in sketch._blocks[inst["block"]].get("constraints", []):
+        kind = record["type"]
+        if kind in _AXIS_SWAP:
+            if abs(quarter - round(quarter)) > 1e-9:
+                continue  # rotated off the axes: horizontal / vertical no longer hold
+            if round(quarter) % 2 == 1:
+                kind = _AXIS_SWAP[kind]
+        refs = [rename.get(f"{inst['id']}~{r}") for r in record["refs"]]
+        if any(r is None for r in refs):
+            continue
+        value = record.get("value")
+        if value is not None and kind in _LENGTH_DIMENSIONS:
+            value = value * inst["scale"]
+        try:
+            sketch.add_constraint(
+                kind, refs, value, reference=bool(record.get("reference")), conditions=record.get("conditions")
+            )
+        except SketchError:
+            continue

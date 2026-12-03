@@ -46,7 +46,7 @@ class StreamingClient:
         cancel: threading.Event | None = None,
         **overrides: Any,
     ) -> Iterator[Any]:
-        self.requests.append({"messages": copy.deepcopy(messages)})
+        self.requests.append({"messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)})
         self.threads.append(threading.current_thread())
         if not self.steps:
             raise AssertionError("StreamingClient ran out of steps")

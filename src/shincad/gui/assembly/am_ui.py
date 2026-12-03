@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("shincad.gui")
 
 STATE_TEXT = {"ok": "正常", "out_of_date": "待更新", "locked": "已鎖定", "broken": "已中斷（來源找不到）"}
+#: Opacity of the components that are not being edited while a part is edited in the assembly.
+CONTEXT_OTHERS_OPACITY = 0.3
 
 
 class SmartMatePopup(QFrame):
@@ -190,7 +192,7 @@ class ExtRefDialog(QDialog):
         self.rows = result.data.get("references", []) if result.ok else []
         self.table.setRowCount(len(self.rows))
         for i, row in enumerate(self.rows):
-            kind = {"edge": "邊線", "vertex": "頂點", "edge_center": "圓心"}.get(row["local"], row["local"])
+            kind = {"edge": "邊線", "vertex": "頂點", "edge_center": "圓心", "face": "面（基準面）" if row.get("feature_type") == "ref_plane" else "面（草圖平面）"}.get(row["local"], row["local"])
             for col, text in enumerate((row["owner_name"], row["sketch"], row["source_name"] or row["source_component"], kind, STATE_TEXT.get(row["state"], row["state"]))):
                 self.table.setItem(i, col, QTableWidgetItem(str(text)))
 
@@ -384,6 +386,7 @@ class TopDownUi(QObject):
         #: component id -> the part window that edits it in place
         self.contexts: dict[str, object] = {}
         self.popup: SmartMatePopup | None = None
+        self._dimmed = False
         self.ext_ref_dialog: ExtRefDialog | None = None
         self.smart_action = make_action(
             window, "智慧結合", "mate", "選兩個面、邊或頂點（或按住 Alt 把一個拖到另一個零組件上），自動建立最明顯的結合並顯示小工具列",
@@ -501,10 +504,27 @@ class TopDownUi(QObject):
             return None
         context = PartContext(part_window, window.controller.document, component_id, self)
         self.contexts[component_id] = context
+        context.arrange_side_by_side()
+        context.sync_cameras(force_from="assembly")
+        self._dim_others()
         return context
 
     def context_closed(self, component_id: str) -> None:
+        """The part window of ``component_id`` is gone: the assembly goes back to the saved part and to normal colours."""
+        from shincad.assembly.library import library
+
         self.contexts.pop(component_id, None)
+        try:
+            self.window.tree.set_editing(component_id, None)
+            record = self.window.controller.assembly.component(component_id)
+            if library.is_live(record.part_path):
+                library.invalidate(record.part_path)
+                document = self.window.controller.document
+                document.rebuild_all()
+                document.notify()
+            self._dim_others()
+        except (RuntimeError, KeyError):  # the assembly window or the component is gone
+            pass
 
     def notify_contexts(self) -> None:
         """The assembly changed (a component moved ...): the part windows follow."""
@@ -513,6 +533,31 @@ class TopDownUi(QObject):
                 context.assembly_changed()  # type: ignore[attr-defined]
             except Exception:  # noqa: BLE001  (a part window must not break the assembly's refresh)
                 _logger.exception("could not update an in-context part window")
+        self._dim_others()
+
+    def _dim_others(self) -> None:
+        """While parts are edited in place the other components are drawn translucent (the edited ones stay solid)."""
+        if not self.contexts and not self._dimmed:
+            return
+        display = self.window.display
+        looks = asm_configs.display_effective(self.window.controller.assembly)
+        if self.contexts:
+            looks = {cid: dict(look) for cid, look in looks.items()}
+            for cid in display.drawn():
+                if nested.top_id(cid) not in self.contexts:
+                    look = looks.setdefault(cid, {})
+                    look["opacity"] = min(float(look.get("opacity") or 1.0), CONTEXT_OTHERS_OPACITY)
+        self._dimmed = bool(self.contexts)
+        display.set_looks(looks)
+
+    def show_context_feature(self, component_id: str, feature_id: str) -> bool:
+        """A feature listed under the edited component was double-clicked: show it in the part window."""
+        context = self.contexts.get(component_id)
+        if context is None:
+            return False
+        part_window = context.window  # type: ignore[attr-defined]
+        part_window.raise_()
+        return bool(part_window.feature_tree.select_feature(feature_id))
 
     # -- 外部參考 ---------------------------------------------------------------------------------------------
 

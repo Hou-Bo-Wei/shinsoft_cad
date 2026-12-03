@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import cadquery
 
 from shincad.assembly.model import Assembly
+from shincad.assembly.library import SPEEDPAK, library
 from shincad.assembly.problem import component_shapes, world_shape
 from shincad.kernel import booleans
 
@@ -50,13 +51,18 @@ def check_shapes(
     return found
 
 
+def full_shape_of(component):  # type: ignore[no-untyped-def]
+    """The real geometry of a component: a SpeedPak subassembly is only a shell, interference needs its volume."""
+    return library.load(component.part_path, "" if component.config == SPEEDPAK else component.config)
+
+
 def placed_shapes(assembly: Assembly, shapes: dict | None = None, poses: dict | None = None) -> dict[str, cadquery.Shape]:
     """World-space shape of every part: top-level components and, for flexible subassemblies, each part of them
     (a rigid subassembly is one block). Assembly features (組合件除料／孔) are cut out of the parts they list."""
     from shincad.assembly import asm_features, nested
 
     if shapes is None:
-        shapes, _ = component_shapes(assembly)
+        shapes, _ = component_shapes(assembly, full_shape_of)
     if poses is None:
         poses = nested.stored_poses(assembly)
     suppressed = {c.id for c in assembly.components if c.suppressed}

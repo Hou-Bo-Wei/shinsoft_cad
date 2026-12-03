@@ -73,14 +73,11 @@ def _quantize15(pixels: np.ndarray) -> np.ndarray:
     return ((rgb[..., 0] << 10) | (rgb[..., 1] << 5) | rgb[..., 2]).astype(np.int32)
 
 
-def gif_palette(frames: Sequence[np.ndarray], colors: int = 256) -> tuple[np.ndarray, np.ndarray]:
-    """(palette (colors, 3) uint8, lookup (32768,) uint8 from a 5-bit-per-channel colour to its palette index).
-
-    Median cut on the 5-bit colour histogram of all frames, so one palette serves the whole clip."""
-    histogram = np.zeros(32768, dtype=np.int64)
-    for frame in frames:
-        histogram += np.bincount(_quantize15(frame).ravel(), minlength=32768)
+def _median_cut(histogram: np.ndarray, colors: int = 256) -> tuple[np.ndarray, np.ndarray]:
+    """(palette (256, 3) uint8, the (n, 3) cell-centre colours of the palette entries actually used) of a 5-bit histogram."""
     present = np.flatnonzero(histogram)
+    if len(present) == 0:
+        return np.zeros((256, 3), dtype=np.uint8), np.zeros((1, 3), dtype=np.int32)
     r, g, b = (present >> 10) & 31, (present >> 5) & 31, present & 31
     coords = np.stack([r, g, b], axis=1).astype(float)
     weights = histogram[present].astype(float)
@@ -108,14 +105,49 @@ def gif_palette(frames: Sequence[np.ndarray], colors: int = 256) -> tuple[np.nda
     for i, box in enumerate(boxes):
         mean = (coords[box] * weights[box, None]).sum(axis=0) / weights[box].sum()
         palette[i] = np.clip(np.rint(mean * 8 + 4), 0, 255)
-    used = palette[: len(boxes)].astype(np.int32)
-    every = np.arange(32768)
-    cell = np.stack([(every >> 10) & 31, (every >> 5) & 31, every & 31], axis=1) * 8 + 4
-    lookup = np.empty(32768, dtype=np.uint8)
-    for s in range(0, 32768, 4096):
-        d = ((cell[s : s + 4096, None, :] - used[None, :, :]) ** 2).sum(axis=2)
-        lookup[s : s + 4096] = d.argmin(axis=1)
-    return palette, lookup
+    return palette, palette[: len(boxes)].astype(np.int32)
+
+
+def _nearest(cells: np.ndarray, used: np.ndarray, lookup: np.ndarray | None = None) -> np.ndarray:
+    """Palette index of every 15-bit colour in ``cells`` (filled into ``lookup``, a (32768,) uint8 table)."""
+    if lookup is None:
+        lookup = np.zeros(32768, dtype=np.uint8)
+    colors = np.stack([(cells >> 10) & 31, (cells >> 5) & 31, cells & 31], axis=1) * 8 + 4
+    for s in range(0, len(cells), 4096):
+        d = ((colors[s : s + 4096, None, :] - used[None, :, :]) ** 2).sum(axis=2)
+        lookup[cells[s : s + 4096]] = d.argmin(axis=1)
+    return lookup
+
+
+def gif_palette(frames: Sequence[np.ndarray], colors: int = 256) -> tuple[np.ndarray, np.ndarray]:
+    """(palette (colors, 3) uint8, lookup (32768,) uint8 from a 5-bit-per-channel colour to its palette index).
+
+    Median cut on the 5-bit colour histogram of all frames, so one palette serves the whole clip."""
+    histogram = np.zeros(32768, dtype=np.int64)
+    for frame in frames:
+        histogram += np.bincount(_quantize15(frame).ravel(), minlength=32768)
+    palette, used = _median_cut(histogram, colors)
+    return palette, _nearest(np.arange(32768), used)
+
+
+_BAYER4 = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], dtype=float)
+
+
+def _dithered(frame: np.ndarray) -> np.ndarray:
+    """The frame with a 4x4 ordered-dither pattern of one 5-bit step added, so smooth gradients do not show bands."""
+    height, width = frame.shape[:2]
+    pattern = np.tile((_BAYER4 + 0.5) / 16.0 - 0.5, (height // 4 + 1, width // 4 + 1))[:height, :width] * 8.0
+    return np.clip(frame[..., :3].astype(np.float32) + pattern[..., None], 0, 255).astype(np.uint8)
+
+
+def _frame_indices(frame: np.ndarray, dither: bool) -> tuple[np.ndarray, np.ndarray]:
+    """(palette (256, 3), palette indices (h, w)) of one frame with its own adaptive palette."""
+    histogram = np.bincount(_quantize15(frame).ravel(), minlength=32768)
+    palette, used = _median_cut(histogram)
+    cells = _quantize15(_dithered(frame) if dither else frame)
+    present, inverse = np.unique(cells, return_inverse=True)
+    mapping = _nearest(present, used)[present]
+    return palette, mapping[inverse].reshape(cells.shape).astype(np.uint8)
 
 
 def _lzw(indices: bytes, min_code_size: int = 8) -> bytes:
@@ -172,25 +204,42 @@ def _sub_blocks(data: bytes) -> bytes:
     return bytes(out)
 
 
-def write_gif(path: str | Path, frames: Sequence[np.ndarray], fps: float = 15.0, loop: bool = True) -> None:
-    """An animated GIF of equally sized (height, width, 3|4) frames, one shared 256-colour palette."""
+def write_gif(
+    path: str | Path, frames: Sequence[np.ndarray], fps: float = 15.0, loop: bool = True, *, palette: str = "adaptive", dither: bool = True
+) -> None:
+    """An animated GIF of equally sized (height, width, 3|4) frames.
+
+    ``palette="adaptive"`` gives every frame its own 256-colour palette (median cut of that frame, optionally ordered-dithered),
+    which keeps the colours of a clip whose look changes (a result plot, shading while parts turn); ``"shared"`` uses one
+    palette for the whole clip (smaller file)."""
     if not frames:
         raise ValueError("沒有影格可寫入")
+    if palette not in ("adaptive", "shared"):
+        raise ValueError("調色盤只能是 adaptive 或 shared")
     height, width = frames[0].shape[:2]
     if any(f.shape[:2] != (height, width) for f in frames):
         raise ValueError("所有影格的大小必須相同")
     if not (1 <= width <= 65535 and 1 <= height <= 65535):
         raise ValueError("影像大小超出 GIF 的限制")
-    palette, lookup = gif_palette(frames)
     delay = max(int(round(100.0 / fps)), 2)
     out = bytearray(b"GIF89a")
-    out += struct.pack("<HHBBB", width, height, 0xF7, 0, 0) + palette.tobytes()
+    shared: tuple[np.ndarray, np.ndarray] | None = None
+    if palette == "shared":
+        shared = gif_palette(frames)
+        out += struct.pack("<HHBBB", width, height, 0xF7, 0, 0) + shared[0].tobytes()
+    else:
+        out += struct.pack("<HHBBB", width, height, 0x70, 0, 0)  # no global table: every frame brings its own
     if loop:
         out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01" + struct.pack("<H", 0) + b"\x00"
     for frame in frames:
-        indices = lookup[_quantize15(frame)].tobytes()
         out += b"\x21\xf9\x04" + bytes([0x04]) + struct.pack("<H", delay) + b"\x00\x00"
-        out += b"\x2c" + struct.pack("<HHHHB", 0, 0, width, height, 0)
+        if shared is not None:
+            indices = shared[1][_quantize15(frame)].tobytes()
+            out += b"\x2c" + struct.pack("<HHHHB", 0, 0, width, height, 0)
+        else:
+            local, grid = _frame_indices(frame, dither)
+            indices = grid.tobytes()
+            out += b"\x2c" + struct.pack("<HHHHB", 0, 0, width, height, 0x87) + local.tobytes()
         out += bytes([8]) + _sub_blocks(_lzw(indices))
     out += b"\x3b"
     Path(path).write_bytes(bytes(out))

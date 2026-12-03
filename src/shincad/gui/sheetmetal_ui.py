@@ -13,6 +13,7 @@ __all__ = [
     "TYPE_VALUE_LABELS",
     "VALUE_LABELS",
     "VECTOR3_FIELDS",
+    "custom_tool_summary",
     "reference_fields",
 ]
 
@@ -43,6 +44,10 @@ VECTOR3_FIELDS = {("forming_tool", "position")}
 
 KEY_LABELS = {
     "tool": "成形工具",
+    "tool_name": "工具零件",
+    "tool_data": "工具本體",
+    "tool_faces": "移除面",
+    "tool_frame": "定位草圖座標系",
     "rotation": "旋轉角度 (°)",
     "wall_angle": "壁面斜度 (°)",
     "fixed_face": "固定面",
@@ -68,6 +73,7 @@ LABEL_OVERRIDES = {
     ("edge_flange_profile", "sketch"): "凸緣輪廓草圖",
     ("edge_flange_profile", "angle"): "凸緣角度 (°)",
     ("edge_flange_profile", "relief_type"): "釋放槽類型 (選填)",
+    ("edge_flange_profile", "position"): "凸緣位置",
     ("edge_flange_profile", "bend_radius"): "彎折半徑 (mm，選填)",
 }
 
@@ -76,8 +82,12 @@ VALUE_LABELS = {
 }
 
 TYPE_VALUE_LABELS = {
+    ("edge_flange_profile", "position"): {
+        "material_inside": "材料在內", "material_outside": "材料在外", "bend_outside": "彎折在外",
+    },
     ("forming_tool", "tool"): {
         "louver": "百葉窗", "dimple": "凸點", "rib": "壓筋", "extruded_hole": "抽牙孔", "lance": "卡榫",
+        "custom": "自訂（由零件做成）",
     },
 }
 
@@ -89,6 +99,7 @@ CONDITIONAL_FIELDS = {
             "rib": {"length", "width", "height", "wall_angle"},
             "extruded_hole": {"diameter", "height"},
             "lance": {"length", "width", "height", "wall_angle"},
+            "custom": {"tool_name", "tool_data", "tool_faces", "tool_frame"},
         }),
     ],
 }
@@ -111,3 +122,16 @@ def reference_fields(ref_spec, plane_kinds: tuple[str, ...]) -> dict:  # type: i
         ("edge_flange_profile", "edge"): ref_spec(("edge",), hint="點選鈑金端面的長直線邊（板厚那一側的窄面）"),
         ("edge_flange_profile", "sketch"): ref_spec(("sketch",), id_kind="sketch", hint="選取凸緣輪廓草圖（封閉輪廓，畫在凸緣所在的平面）"),
     }
+
+
+def custom_tool_summary(key: str, value) -> str:  # type: ignore[no-untyped-def]
+    """Read-only text for the fields of a custom forming tool (its body is never shown as text)."""
+    if key == "tool_data":
+        size = len(value) if isinstance(value, str) else 0
+        return f"{size / 1024:.0f} KB（內嵌在專案檔中）" if size else "（沒有資料）"
+    if key == "tool_faces":
+        count = len(value) if isinstance(value, list) else 0
+        return f"{count} 個移除面" if count else "沒有（只有停止面開口）"
+    if key == "tool_frame":
+        return "依定位草圖" if value else "來源零件的上視基準面"
+    return str(value) if value else "—"

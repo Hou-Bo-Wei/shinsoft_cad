@@ -34,16 +34,18 @@ _WRAP_SCHEMA: dict = {
         "sketch": {
             "type": "string",
             "description": (
-                "要包覆的草圖特徵 id：草圖的封閉輪廓（可含孔與文字）會依「草圖 x → 沿圓周的弧長、草圖 y → 沿軸向」"
-                "的方式包到圓柱面上，長度與面積都保持不變。草圖平面要與圓柱的軸平行（例如通過軸的平面或與圓柱相切的平面）；"
-                "草圖原點落在圓柱靠近草圖平面的那一側（原點在軸上時取草圖平面法向那一側）"
+                "要包覆的草圖特徵 id：草圖的封閉輪廓（可含孔與文字）。圓柱面：依「草圖 x → 沿圓周的弧長、草圖 y → 沿軸向」"
+                "包上去，長度與面積都保持不變，草圖平面要與圓柱的軸平行（例如通過軸的平面或與圓柱相切的平面），"
+                "草圖原點落在圓柱靠近草圖平面的那一側（原點在軸上時取草圖平面法向那一側）；"
+                "圓錐面：像紙樣一樣展開貼上去（長度、角度不變），草圖原點落在圓錐母線上方（離頂點的距離＝展開半徑），y 方向沿母線；"
+                "平面：沿面的法向正投影到該平面上"
             ),
         },
         "face": {
             "type": "object",
             "description": (
-                "要包覆的圓柱面：{\"kind\": \"face\", \"selector\": <面選取器>}（本特徵之前的實體上的圓柱面，"
-                "例如 {\"filters\": [{\"type\": \"cylinder\"}]}；外圓柱與孔內壁都可以）"
+                "要包覆的面（圓柱面、圓錐面或平面）：{\"kind\": \"face\", \"selector\": <面選取器>}（本特徵之前的實體上的面，"
+                "例如 {\"filters\": [{\"type\": \"cylinder\"}]}、{\"filters\": [{\"type\": \"cone\"}]}；外圓柱與孔內壁都可以）"
             ),
         },
         "mode": {
@@ -194,7 +196,7 @@ def _build_wrap(ctx: BuildContext) -> cadquery.Shape:
         raise _fail(ctx, f"草圖 {record.name!r} 沒有可用的封閉輪廓：{exc}") from None
     try:
         plane = sketch.plane
-        cmap = wrap_kernel.cylinder_map(
+        cmap = wrap_kernel.wrap_map(
             face, tuple(plane.origin), tuple(plane.x_dir), tuple(plane.y_dir), flip=bool(params.get("flip", False))
         )
         if mode == "scribe":
@@ -211,9 +213,9 @@ _WRAP_TYPE = FeatureType(
     schema=_WRAP_SCHEMA,
     build=_build_wrap,
     description=(
-        "包覆：把草圖的封閉輪廓（含文字）包到實體的圓柱面上。mode=emboss 浮凸（長出 depth 的材料）、deboss 蝕雕（切除 depth）、"
+        "包覆：把草圖的封閉輪廓（含文字）包到實體的圓柱面、圓錐面或平面上（平面＝正投影）。mode=emboss 浮凸（長出 depth 的材料）、deboss 蝕雕（切除 depth）、"
         "scribe 刻畫（只在面上刻輪廓線）。草圖 x 方向變成沿圓周的弧長，y 方向沿軸向，所以字與圖案不會變形；"
-        "草圖平面要與圓柱軸平行。圓柱面 face 用面選取器指定（外圓柱或孔壁）。需要先有實體。"
+        "草圖平面要與圓柱軸平行。圓錐面依展開圖貼上（草圖原點在母線上方）。面 face 用面選取器指定（外圓柱或孔壁、圓錐面、平面）。需要先有實體。"
     ),
 )
 

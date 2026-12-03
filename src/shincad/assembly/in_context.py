@@ -111,6 +111,19 @@ class AssemblyContext:
                     ))
         return found
 
+    def add_face_reference(
+        self, session: Any, part: Any, source_id: str, face: int, kind: str = "sketch", offset: float = 0.0, flip: bool = False,
+    ) -> dict:
+        """A sketch on face ``face`` of another component (``kind="sketch"``) or a plane offset from it, added to the part
+        that is open in its own window (undoable there; the file is not touched)."""
+        from shincad.assembly import ext_faces
+
+        try:
+            ref = ext_faces.make_face_source(self.assembly, self.owner_id, source_id, face)
+            return ext_faces.add_face_feature(session, part, ref, kind, offset, flip)
+        except ext_faces.FaceRefError as exc:
+            raise CommandError(str(exc)) from None
+
     def update_sources(self, session: Any, part_id: str) -> list[ext_refs.RefChange]:
         """Follow the components the part's sketches reference (undoable ``feature_edit`` steps; locked ones stay)."""
         self.invalidate()

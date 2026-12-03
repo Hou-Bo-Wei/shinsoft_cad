@@ -74,6 +74,11 @@ class AssemblyStatus:
     total_dof: int = 0
     solved: bool = True
     conflict: str | None = None  # id of the mate that could not be satisfied
+    #: 結合診斷 (see ``matexpert``): the mates that cannot hold together / that repeat each other, and the components
+    #: they tie (the tree shows 「(+)」 and a red icon for them).
+    conflict_mates: list[str] = field(default_factory=list)
+    redundant_mates: list[str] = field(default_factory=list)
+    over_defined: list[str] = field(default_factory=list)
 
 
 def library_shape(component: Component) -> tuple[cadquery.Shape | None, str]:
@@ -583,8 +588,10 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
         document.runtime["assembly"] = status
         document.runtime["warnings"] = list(status.messages)
         return status
-    from shincad.assembly import asm_configs, lightweight
+    from shincad.assembly import asm_configs, filesnap, lightweight
 
+    if "file_snaps" in document.runtime:  # an undo / redo of a command that rewrote a file brings the file back too
+        filesnap.sync(document, assembly)
     if assembly.configs and asm_configs.sync(assembly):  # 組合件組態: what changed is the active configuration's own
         document.assembly_data = assembly.to_dict()
     only = lightweight.shapes_needed(document, assembly)
@@ -614,6 +621,7 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
             body.pose = pose
         _write_back(document, assembly, problem)
         report = analyze(bodies, problem.constraints)
+        _note_redundancy(status, assembly, problem)
         status.total_dof = report.total
         for cid, i in problem.index.items():
             if cid in status.components:
@@ -630,6 +638,7 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
             message = _conflict_message(assembly, diagnosis.conflict, diagnosis.related)
             status.mates[diagnosis.conflict] = ("error", message)
             status.messages.append(message)
+            _note_conflict(status, assembly, problem, diagnosis.conflict)
         else:
             status.messages.append("結合無法求解")
         for cid in problem.index:
@@ -637,6 +646,37 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
     document.runtime["assembly"] = status
     document.runtime["warnings"] = list(status.messages)
     return status
+
+
+def _movable(problem: Problem, ids: list[str]) -> list[str]:
+    """The components among ``ids`` that can move (a fixed one is not what is over-defined)."""
+    fixed = {b.id for b in problem.bodies if b.fixed}
+    return [cid for cid in ids if cid not in fixed]
+
+
+def _note_conflict(status: AssemblyStatus, assembly: Assembly, problem: Problem, blamed: str) -> None:
+    from shincad.assembly import matexpert
+
+    try:
+        report = matexpert.inspect(assembly, problem, solved=False, blamed=blamed)
+    except Exception:  # noqa: BLE001  (the diagnosis is a help; the plain message above stays)
+        return
+    status.conflict_mates = report.conflict_mates
+    status.over_defined = _movable(problem, report.components)
+    for mate_id in status.conflict_mates:
+        if mate_id in status.mates and status.mates[mate_id][0] != "error":
+            status.mates[mate_id] = ("error", f"與其他結合衝突：{status.messages[-1]}")
+
+
+def _note_redundancy(status: AssemblyStatus, assembly: Assembly, problem: Problem) -> None:
+    from shincad.assembly import matexpert
+
+    try:
+        report = matexpert.inspect(assembly, problem, solved=True)
+    except Exception:  # noqa: BLE001
+        return
+    status.redundant_mates = report.redundant_mates
+    status.over_defined = _movable(problem, report.components)
 
 
 def _write_back(document: Any, assembly: Assembly, problem: Problem) -> None:

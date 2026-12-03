@@ -39,7 +39,7 @@ def choose_mate(ea: Entity, eb: Entity) -> str:
         return "concentric"
     if {ea.kind, eb.kind} == {"plane", "line"}:
         line = ea if ea.kind == "line" else eb
-        if _is_axis(line):
+        if _is_axis(line) and not line.circle:  # a circular edge against a plane is 重合 (the circle lies in it)
             return "tangent"
     return "coincident"
 

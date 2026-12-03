@@ -150,8 +150,10 @@ def test_wrap_bore_embosses_toward_the_axis():
 def test_wrap_errors_are_reported_in_chinese():
     session, part, part_id = _box()
     sid = _front_sketch(session, part_id, lambda sk: sk.add_rectangle(-1, 1, 1, 2))
-    msg = _err(_add(session, part_id, "wrap", {"sketch": sid, "face": _face_ref(part, "plane")}))
-    assert "圓柱" in msg
+    # a plane is wrappable since wave AR (projection); one at right angles to the sketch has no area to project
+    bottom = _face_ref(part, "plane", lambda info: abs(info.center[2]) < 1e-6)
+    msg = _err(_add(session, part_id, "wrap", {"sketch": sid, "face": bottom}))
+    assert "垂直" in msg
     session, part, part_id = _cylinder()
     sid = _front_sketch(session, part_id, lambda sk: sk.add_rectangle(-1, 100, 1, 101))
     msg = _err(_add(session, part_id, "wrap", {"sketch": sid, "face": _face_ref(part, "cylinder"), "depth": 1}))

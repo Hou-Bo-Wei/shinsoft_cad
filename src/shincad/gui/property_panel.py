@@ -1099,6 +1099,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             return self._summary_field(key, f"建立在：{text}")
         if type_name == "imported_body" and key in ("data", "source", "format"):
             return self._summary_field(key, body_ui.imported_summary(key, value if value is not _UNSET else None))
+        if type_name == "forming_tool" and key in ("tool_name", "tool_data", "tool_faces", "tool_frame"):
+            return self._summary_field(key, sheetmetal_ui.custom_tool_summary(key, value if value is not _UNSET else None))
         if type_name == "structural_member" and key in ("profile_type", "size", "groups"):
             return self._member_field(key, value)
         spec = REFERENCE_FIELDS.get((type_name, key))

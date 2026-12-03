@@ -18,7 +18,7 @@ from shincad.kernel.topology import list_faces
 from shincad.simulation import fem
 from shincad.simulation.fem import Cancelled, Mesh, SolveInfo, SolverError
 from shincad.simulation.setup import StudyConfig, face_samples, map_fixture, map_load, resolve_faces
-from shincad.simulation.voxel import MESH_TARGETS, VoxelGrid, build_grid, choose_cell_size
+from shincad.simulation.voxel import MESH_TARGETS, VoxelGrid, build_grid, choose_cell_size, thin_wall_share
 
 __all__ = [
     "FOS_CAP",
@@ -33,6 +33,8 @@ __all__ = [
 
 #: Factors of safety above this are shown as this (stress near zero would give infinity).
 FOS_CAP = 100.0
+#: Share of the volume thinner than two cells above which the study warns.
+THIN_WALL_WARN = 0.03
 Progress = Callable[[float, str], None]
 
 
@@ -133,7 +135,8 @@ class StudyResult:
     mesh: Mesh
     face_meshes: list[FaceMesh]
     displacement: np.ndarray
-    stress: np.ndarray
+    #: (n_nodes, 6) stress tensor; None in a result that was read back from the file (only von Mises is saved)
+    stress: np.ndarray | None
     von_mises: np.ndarray
     info: SolveInfo
     #: total reaction at the fixtures and the total applied force (N) - they must agree
@@ -144,6 +147,9 @@ class StudyResult:
     #: the shape that was analysed (a later model change makes the result stale)
     source_shape: Any = None
     seconds: float = 0.0
+    thin_wall_share: float = 0.0
+    #: identifies the model + set-up + material the result belongs to (see ``persist``)
+    signature: str = ""
     _fields: dict[str, GridField] = field(default_factory=dict, repr=False)
 
     # -- node fields -----------------------------------------------------------------------------------
@@ -173,6 +179,14 @@ class StudyResult:
             return self.yield_strength / np.maximum(vm, self.yield_strength / FOS_CAP)
         return self._field(kind).sample(points)
 
+    def values_at(self, point: np.ndarray) -> dict[str, float]:
+        """Von Mises (MPa), displacement magnitude (mm) and factor of safety at one point on the model (the 探測 tool)."""
+        p = np.asarray(point, dtype=float).reshape(1, 3)
+        vm = float(self.sample("vm", p)[0])
+        disp = float(self.sample("disp", p)[0])
+        fos = float(self.sample("fos", p)[0])
+        return {"vm": vm, "disp": disp, "fos": fos}
+
     def displacement_at(self, points: np.ndarray) -> np.ndarray:
         return self._field("u").sample(points)
 
@@ -181,7 +195,9 @@ class StudyResult:
     def extremes(self, kind: str) -> tuple[float, np.ndarray, float, np.ndarray]:
         """(max value, its position, min value, its position) over the surface nodes of field ``kind``."""
         values = {"vm": self.von_mises, "disp": self.displacement_magnitude, "fos": self.factor_of_safety}[kind]
-        surface = self.mesh.boundary_nodes()
+        surface = np.intersect1d(self.mesh.boundary_nodes(), self.mesh.solid_nodes())  # not the empty corners of cut cells
+        if len(surface) == 0:
+            surface = self.mesh.boundary_nodes()
         xyz = self.mesh.node_xyz[surface]
         v = values[surface]
         if not np.isfinite(v).any():
@@ -194,7 +210,7 @@ class StudyResult:
         vm_max, vm_at, vm_min, _ = self.extremes("vm")
         u_max, u_at, _, _ = self.extremes("disp")
         _, _, fos_min, fos_at = self.extremes("fos")
-        voxel_volume = self.mesh.n_elements * self.mesh.grid.h**3
+        voxel_volume = self.mesh.grid.solid_volume if self.mesh.scale is None else float(self.mesh.scale.sum()) * self.mesh.grid.h**3
         return {
             "max_von_mises": vm_max, "max_von_mises_at": [float(v) for v in vm_at],
             "max_displacement": u_max, "max_displacement_at": [float(v) for v in u_at],
@@ -207,6 +223,7 @@ class StudyResult:
             "solve_seconds": self.info.seconds, "total_seconds": self.seconds,
             "volume_ratio": voxel_volume / self.volume if self.volume else None,
             "applied_force": [float(v) for v in self.applied], "reaction_force": [float(v) for v in self.reaction],
+            "thin_wall_share": self.thin_wall_share,
             "warnings": list(self.warnings),
         }
 
@@ -289,6 +306,10 @@ def run_study(
     check()
     warnings: list[str] = []
     mesh = fem.build_mesh(grid)
+    thin = thin_wall_share(np.where(grid.active, 1.0 if grid.fraction is None else grid.fraction, 0.0))
+    if thin > THIN_WALL_WARN:
+        advice = "請縮小網格邊長（網格大小）" if config.cell_size or config.mesh == "fine" else "建議改用「細」網格"
+        warnings.append(f"約 {thin * 100:.0f}% 的材料壁厚不到 2 格網格，彎曲剛性與應力可能不準；{advice}")
 
     # fixtures and loads on the surface of the voxel mesh
     spacing = 0.5 * grid.h
@@ -333,14 +354,16 @@ def run_study(
     stress = fem.nodal_stress(mesh, matrices, displacement)
     vm = fem.von_mises(stress)
     # reaction of the fixed nodes = -(sum of applied forces) by equilibrium; measured from K u as a check
-    edofs = (3 * mesh.connectivity[:, :, None] + np.arange(3)[None, None, :]).reshape(-1, 24)
-    internal = fem._apply(matrices.stiffness, edofs, displacement.reshape(-1), 3 * mesh.n_nodes).reshape(-1, 3)
+    internal = fem._apply(
+        matrices.stiffness, fem.element_dofs(mesh), displacement.reshape(-1), 3 * mesh.n_nodes, scale=mesh.scale
+    ).reshape(-1, 3)
     reaction = (internal[fixed] - force[fixed]).sum(axis=0)
     report(1.0, "完成")
     return StudyResult(
         config=config, material=material, yield_strength=effective_yield(material, config.yield_strength), mesh=mesh,
         face_meshes=face_meshes, displacement=displacement, stress=stress, von_mises=vm, info=info, reaction=reaction,
         applied=applied, volume=volume, warnings=warnings, source_shape=source, seconds=time.perf_counter() - started,
+        thin_wall_share=thin,
     )
 
 

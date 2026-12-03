@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QFileDialog, QMainWindow
 from shincad.core.sheetmetal_features import part_settings
 from shincad.gui.actions import make_action
 from shincad.gui.command_manager import CommandMenu
+from shincad.gui.forming_ui import run_custom_forming
 from shincad.gui.sheetmetal_ui import FORMING_ACTIONS
 
 __all__ = ["SheetMetalTools"]
@@ -71,6 +72,10 @@ class SheetMetalTools(QObject):
             self.forming_actions[tool] = make_action(
                 window, text, icon_name, tip, lambda _checked=False, t=tool, i=initial: self.insert_forming(t, i)
             )
+        self.custom_forming_action: QAction = make_action(
+            window, "自訂成形工具", "forming_custom",
+            "用另一個零件當成形工具（本體＋移除面＋定位草圖）：先在 3D 點選鈑金平面再按這裡", self.insert_custom_forming,
+        )
         self.convert_action: QAction = make_action(
             window, "轉換為鈑金", "convert_sheet",
             "把等厚度的薄殼零件（例如抽殼後的盒子）轉成可展平的鈑金：選固定面、彎折邊與撕裂邊", self.insert_convert,
@@ -109,7 +114,7 @@ class SheetMetalTools(QObject):
             self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
             self.sketched_bend_action, self.closed_corner_action, self.profile_flange_action, None,
             CommandMenu(
-                "成形工具", "forming_tool", *self.forming_actions.values(),
+                "成形工具", "forming_tool", *self.forming_actions.values(), self.custom_forming_action,
                 tooltip="成形工具\n在鈑金平面壓出百葉窗、凸點、壓筋、抽牙孔或卡榫",
             ),
             self.convert_action, self.unfold_action, self.fold_action, None,
@@ -127,6 +132,7 @@ class SheetMetalTools(QObject):
         forming = submenu.addMenu("成形工具")
         for action in self.forming_actions.values():
             forming.addAction(action)
+        forming.addAction(self.custom_forming_action)
         for action in (self.convert_action, self.unfold_action, self.fold_action):
             submenu.addAction(action)
         submenu.addSeparator()
@@ -137,8 +143,8 @@ class SheetMetalTools(QObject):
         return (
             self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
             self.sketched_bend_action, self.closed_corner_action, self.profile_flange_action,
-            *self.forming_actions.values(), self.convert_action, self.unfold_action, self.fold_action,
-            self.sheet_metal_action, self.flatten_action, self.export_action,
+            *self.forming_actions.values(), self.custom_forming_action, self.convert_action, self.unfold_action,
+            self.fold_action, self.sheet_metal_action, self.flatten_action, self.export_action,
         )
 
     # -- state ---------------------------------------------------------------------------------
@@ -163,6 +169,7 @@ class SheetMetalTools(QObject):
         self.profile_flange_action.setEnabled(free and solid and sketch_selected)
         for action in self.forming_actions.values():
             action.setEnabled(free and solid)
+        self.custom_forming_action.setEnabled(free and solid)
         has_shape = part is not None and part.shape is not None and bool(part.shape.Solids())
         self.convert_action.setEnabled(free and has_shape)
         self.unfold_action.setEnabled(free and solid)
@@ -243,6 +250,10 @@ class SheetMetalTools(QObject):
     def insert_forming(self, tool: str, initial: dict) -> bool:
         """成形工具 of one library entry; a planar face selected in 3D is picked up by the form."""
         return self._panel().new_feature("forming_tool", {"tool": tool, **initial})
+
+    def insert_custom_forming(self) -> bool:
+        """自訂成形工具: the dialog of the tool part, its locating sketch and the removed faces."""
+        return run_custom_forming(self.window)  # type: ignore[arg-type]
 
     def insert_convert(self) -> bool:
         """轉換為鈑金; a part without 鈑金 parameters gets that form first (板厚 must match the walls)."""

@@ -8,6 +8,7 @@ from datetime import datetime
 
 from shincad.simulation.setup import DIRECTION_MODES, LOAD_TYPES, StudyConfig
 from shincad.simulation.study import StudyResult
+from shincad.simulation.units import ResultUnits
 
 __all__ = ["PLOT_TITLES", "build_html", "build_markdown", "summary_lines"]
 
@@ -15,8 +16,9 @@ __all__ = ["PLOT_TITLES", "build_html", "build_markdown", "summary_lines"]
 PLOT_TITLES = {"vm": "等效（von Mises）應力", "disp": "位移", "fos": "安全係數", "deformed": "變形形狀（放大）"}
 
 
-def _vec(values: list[float]) -> str:
-    return "（" + "、".join(f"{v:.1f}" for v in values) + "）"
+def _vec(values: list[float], units: ResultUnits | None = None) -> str:
+    shown = values if units is None else [units.length(v) for v in values]
+    return "（" + "、".join(f"{v:.1f}" for v in shown) + "）"
 
 
 def _load_text(load) -> str:  # type: ignore[no-untyped-def]
@@ -29,18 +31,19 @@ def _load_text(load) -> str:  # type: ignore[no-untyped-def]
     return f"{load.name}：{kind} {load.magnitude:g} {unit}，{direction}{reverse}，作用於 {len(load.faces)} 個面"
 
 
-def summary_lines(result: StudyResult, part_name: str = "") -> list[tuple[str, str]]:
-    """The (label, value) rows of the result table."""
+def summary_lines(result: StudyResult, part_name: str = "", units: ResultUnits | None = None) -> list[tuple[str, str]]:
+    """The (label, value) rows of the result table (stress in MPa / psi and lengths in the document's unit)."""
+    u = units or ResultUnits()
     s = result.stats
     fos = s["min_factor_of_safety"]
     rows = [
         ("零件", part_name or result.config.part_id),
-        ("材質", f"{s['material']}（E = {result.material.elastic_modulus:g} GPa，ν = {result.material.poisson_ratio:g}，降伏強度 {s['yield_strength']:g} MPa）"
+        ("材質", f"{s['material']}（E = {result.material.elastic_modulus:g} GPa，ν = {result.material.poisson_ratio:g}，降伏強度 {u.stress_text(s['yield_strength'], 5)}）"
          if s["yield_strength"] else f"{s['material']}（E = {result.material.elastic_modulus:g} GPa，ν = {result.material.poisson_ratio:g}，降伏強度未給）"),
-        ("網格", f"{s['elements']} 個六面體單元，邊長 {s['cell_size']:.3g} mm，{s['nodes']} 個節點"),
-        ("最大 von Mises 應力", f"{s['max_von_mises']:.4g} MPa，位置 {_vec(s['max_von_mises_at'])} mm"),
-        ("最大位移", f"{s['max_displacement']:.4g} mm，位置 {_vec(s['max_displacement_at'])} mm"),
-        ("最小安全係數", "—" if fos is None else f"{fos:.3g}，位置 {_vec(s['min_factor_of_safety_at'])} mm"),
+        ("網格", f"{s['elements']} 個六面體單元，邊長 {u.length_text(s['cell_size'], 3)}，{s['nodes']} 個節點"),
+        ("最大 von Mises 應力", f"{u.stress_text(s['max_von_mises'])}，位置 {_vec(s['max_von_mises_at'], u)} {u.length_label}"),
+        ("最大位移", f"{u.length_text(s['max_displacement'])}，位置 {_vec(s['max_displacement_at'], u)} {u.length_label}"),
+        ("最小安全係數", "—" if fos is None else f"{fos:.3g}，位置 {_vec(s['min_factor_of_safety_at'], u)} {u.length_label}"),
         ("判定", result.verdict()),
         ("求解", f"{s['iterations']} 次迭代，殘差 {s['residual']:.1e}，{s['solve_seconds']:.1f} 秒"),
         ("力平衡", f"負載合力 {_vec(s['applied_force'])} N；夾具反力 {_vec(s['reaction_force'])} N"),
@@ -54,12 +57,12 @@ def _setup_lines(config: StudyConfig) -> tuple[list[str], list[str]]:
     return fixtures, loads
 
 
-def build_markdown(result: StudyResult, part_name: str = "", images: dict[str, str] | None = None) -> str:
+def build_markdown(result: StudyResult, part_name: str = "", images: dict[str, str] | None = None, units: ResultUnits | None = None) -> str:
     """``images``: plot key -> file name to reference."""
     fixtures, loads = _setup_lines(result.config)
     lines = [f"# 靜態應力分析報告：{part_name or result.config.part_id}", "", f"產生時間：{datetime.now():%Y-%m-%d %H:%M}", ""]
     lines += ["## 結果摘要", "", "| 項目 | 內容 |", "| --- | --- |"]
-    lines += [f"| {label} | {value} |" for label, value in summary_lines(result, part_name)]
+    lines += [f"| {label} | {value} |" for label, value in summary_lines(result, part_name, units)]
     lines += ["", "## 夾具", ""] + [f"- {t}" for t in fixtures]
     lines += ["", "## 負載", ""] + [f"- {t}" for t in loads]
     if result.warnings:
@@ -80,14 +83,14 @@ _CSS = (
 )
 
 
-def build_html(result: StudyResult, part_name: str = "", images: dict[str, bytes] | None = None) -> str:
+def build_html(result: StudyResult, part_name: str = "", images: dict[str, bytes] | None = None, units: ResultUnits | None = None) -> str:
     """A self-contained page; ``images`` are PNG bytes by plot key."""
     fixtures, loads = _setup_lines(result.config)
     esc = html.escape
     fos = result.stats["min_factor_of_safety"]
     css_class = "ok" if fos is not None and fos >= 1.0 else "bad"
     rows = []
-    for label, value in summary_lines(result, part_name):
+    for label, value in summary_lines(result, part_name, units):
         shown = f'<span class="{css_class}">{esc(value)}</span>' if label == "判定" else esc(value)
         rows.append(f"<tr><th>{esc(label)}</th><td>{shown}</td></tr>")
     parts = [

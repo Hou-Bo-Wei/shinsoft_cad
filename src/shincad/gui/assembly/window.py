@@ -41,6 +41,7 @@ from shincad.gui.assembly import ai_context
 from shincad.gui.assembly.af_display import AfOverlay
 from shincad.gui.assembly.af_panel import MODE_TITLES, AfPanel
 from shincad.gui.assembly.am_ui import TopDownUi
+from shincad.gui.assembly.aq_ui import AqUi
 from shincad.gui.assembly.bom_panel import BomPanel
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, component_items, datum_plane_pick, origin_pick
@@ -193,6 +194,7 @@ class AssemblyWindow(QMainWindow):
         self.task_pane.add_tab("設計庫", self.library_panel)
         self.topdown = TopDownUi(self)  # Wave AM: SmartMates, new part, edit in context, 組態, large assemblies
         self.task_pane.add_tab("組態", self.topdown.config_panel)
+        self.aq = AqUi(self)  # Wave AQ: 結合診斷, 間隙驗證, 孔對正, SpeedPak, 面的外部參考
 
         self._build_layout()
         self._build_actions()
@@ -374,7 +376,11 @@ class AssemblyWindow(QMainWindow):
         evaluate_menu.addAction(self.collision_stop_action)
         evaluate_menu.addAction(self.bom_action)
         evaluate_menu.addAction(self.mass_action)
+        evaluate_menu.addAction(self.aq.clearance_action)
+        evaluate_menu.addAction(self.aq.holes_action)
+        tools_menu.addAction(self.aq.matexpert_action)
         tools_menu.addAction(self.topdown.ext_refs_action)
+        tools_menu.addAction(self.aq.face_ref_action)
         evaluate_menu.addSeparator()
         evaluate_menu.addAction(self.section_tools.action)
         evaluate_menu.addAction(self.section_tools.edit_action)
@@ -398,6 +404,7 @@ class AssemblyWindow(QMainWindow):
                 CommandGroup(self.motor_action, self.linear_motor_action, self.motion_action),
                 None,
                 CommandGroup(self.interference_action, self.bom_action, self.mass_action),
+                CommandGroup(self.aq.matexpert_action, self.aq.clearance_action, self.aq.holes_action),
                 None,
                 CommandGroup(self.cut_action, self.hole_action),
                 CommandGroup(
@@ -420,7 +427,13 @@ class AssemblyWindow(QMainWindow):
                 self.flatten_action,
             ],
         )
-        manager.add_tab("評估", [self.interference_action, self.collision_action, self.bom_action, self.mass_action, None, self.section_tools.action])
+        manager.add_tab(
+            "評估",
+            [
+                self.interference_action, self.collision_action, self.bom_action, self.mass_action, None,
+                self.aq.clearance_action, self.aq.holes_action, self.aq.matexpert_action, None, self.section_tools.action,
+            ],
+        )
         manager.set_current_tab("組合件")
 
     def _connect(self) -> None:
@@ -439,6 +452,8 @@ class AssemblyWindow(QMainWindow):
         self.tree.resolve_requested.connect(lambda cid: self.topdown.resolve([cid]))
         self.tree.new_part_requested.connect(lambda: self.topdown.insert_new_part())
         self.tree.ext_refs_requested.connect(self.topdown.show_external_references)
+        self.tree.speedpak_requested.connect(self.aq.on_speedpak)
+        self.tree.edit_feature_in_context_requested.connect(self.topdown.show_context_feature)
         self.picker.on_smart_drop = self.topdown.on_smart_drop
         self.af_panel.finished.connect(self._af_finished)
         self.af_panel.preview_changed.connect(self.af_overlay.set_tool)
@@ -548,6 +563,7 @@ class AssemblyWindow(QMainWindow):
         self.viewport.render()
         self._refresh_state()
         self.topdown.notify_contexts()
+        self.aq.after_refresh()
 
     @staticmethod
     def _drawn_shapes(assembly, shapes: dict, poses: dict) -> dict:  # type: ignore[no-untyped-def]

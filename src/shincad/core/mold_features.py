@@ -190,12 +190,15 @@ _SHUT_OFF_SCHEMA: dict = {
         "pull_direction": _PULL,
         "mode": {
             "type": "string",
-            "enum": ["planar", "filled"],
+            "enum": ["planar", "filled", "auto"],
             "default": "planar",
-            "description": "planar＝用平面把封閉邊線補起來；filled＝用填補曲面（邊線不在同一個平面時用）",
+            "description": (
+                "planar＝用平面把封閉邊線補起來；filled＝用填補曲面（邊線不在同一個平面時用；邊線是曲面上的孔口時，補片會接續周圍曲面的曲率）；"
+                "auto＝迴路在同一平面就用平面，否則用填補曲面"
+            ),
         },
         "edges": _ref_array(
-            "選填：要關閉的封閉邊線（一圈相連的邊），邊參照清單；省略＝自動找出沿拔模方向的貫穿孔，在拔模方向那一側的孔口補一片",
+            "選填：要關閉的封閉邊線（一圈相連的邊），邊參照清單；只點孔口的一條邊也可以，會自動補成整圈（曲面上的孔口也行）；省略＝自動找出沿拔模方向的貫穿孔，在拔模方向那一側的孔口補一片",
             min_items=0,
         ),
     },
@@ -211,7 +214,7 @@ def _build_shut_off(ctx: BuildContext) -> object:
     edges = _resolve_refs(ctx, "edges", "edge")
     try:
         faces = mold.shut_off_surfaces(
-            shape, pull_direction(ctx), edges=edges or None, mode=ctx.choice("mode", ("planar", "filled"), "planar")
+            shape, pull_direction(ctx), edges=edges or None, mode=ctx.choice("mode", ("planar", "filled", "auto"), "planar")
         )
     except KernelError as exc:
         raise _fail(ctx, str(exc)) from None
@@ -293,7 +296,7 @@ _TYPES = (
         build=_build_shut_off,
         surface_aware=True,
         description=(
-            "關閉曲面（模具）：把貫穿孔補起來（做成曲面實體），讓分模面能連續。planar 用平面補封閉邊線，filled 用填補曲面；"
+            "關閉曲面（模具）：把貫穿孔補起來（做成曲面實體），讓分模面能連續。planar 用平面補封閉邊線，filled 用填補曲面（曲面上的孔口會接續周圍曲面），auto 依迴路是否共面自動選；"
             "省略 edges 時自動找沿拔模方向的貫穿孔，補在拔模方向那一側的孔口。"
         ),
     ),

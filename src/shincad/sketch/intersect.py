@@ -1,7 +1,7 @@
 """Intersection curves (交叉曲線): where the sketch plane cuts the solid or one of its faces.
 
 Each curve piece becomes a linked 「轉換圖元」 whose source is ``{"type": "section", "near": [x, y, z], "face": <face
-selector spec, optional>, "kind": <OCC curve type>, "dir": [x, y, z]}``: ``near`` is the middle of the piece and
+selector spec, or a list of them, optional>, "kind": <OCC curve type>, "dir": [x, y, z]}``: ``near`` is the middle of the piece and
 ``dir`` its direction there; every rebuild computes the section again and takes the piece of the same kind and
 direction that is nearest to ``near``, so the curves follow the model. A piece whose kind changes (a line that becomes an
 arc) makes the rebuild fail with the usual message of a changed external reference.
@@ -35,11 +35,20 @@ def _plane_face(plane: SketchPlane, shape: cadquery.Shape) -> cadquery.Face:
 def _section_edges(shape: cadquery.Shape, plane: SketchPlane, face_spec: object | None) -> list[cadquery.Edge]:
     target: cadquery.Shape = shape
     if face_spec is not None:
-        try:
-            index = refs.resolve_face_reference(shape, face_spec)
-        except refs.StaleReferenceError as exc:
-            raise ExternalReferenceError(str(exc)) from None
-        target = shape.Faces()[index]
+        # one face spec, or a list of them (the faces picked in the 3D view)
+        specs = face_spec if isinstance(face_spec, list) else [face_spec]
+        picked: list[cadquery.Face] = []
+        for spec in specs:
+            try:
+                index = refs.resolve_face_reference(shape, spec)
+            except refs.StaleReferenceError as exc:
+                raise ExternalReferenceError(str(exc)) from None
+            face = shape.Faces()[index]
+            if not any(face.isSame(other) for other in picked):
+                picked.append(face)
+        if not picked:
+            raise ExternalReferenceError("沒有指定要求交的面")
+        target = picked[0] if len(picked) == 1 else cadquery.Compound.makeCompound(picked)
     section = BRepAlgoAPI_Section(target.wrapped, _plane_face(plane, shape).wrapped)
     section.Build()
     if not section.IsDone():

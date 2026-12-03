@@ -69,6 +69,9 @@ class Entity:
     radius: float | None = None
     #: ``curve`` only (an edge chain, for the 路徑 mate): the polyline in body coordinates, shape (N, 3).
     path: np.ndarray | None = None
+    #: ``line`` only: the line is the axis of a circular *edge* (its direction is the circle's normal), not of a
+    #: cylinder face -- a coincident mate with a plane then puts the whole circle into the plane.
+    circle: bool = False
 
     def __post_init__(self) -> None:
         if self.path is not None:
@@ -232,6 +235,8 @@ def residual(c: Constraint, poses: Sequence[np.ndarray]) -> np.ndarray:
         if kinds == ("plane", "plane"):
             return np.concatenate([d1 - sign * d2, [d1 @ delta]])
         if kinds == ("plane", "line"):
+            if t == "coincident" and eb.circle:  # a circular edge lies in the plane: its normal is the plane's, centre on it
+                return np.concatenate([np.cross(d1, d2), [d1 @ delta]])
             return np.array([d1 @ d2, d1 @ delta])
         if kinds == ("plane", "point"):
             return np.array([d1 @ delta])

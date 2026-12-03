@@ -362,7 +362,9 @@ class ChatPanel(QWidget):
                     client,
                     executor=self.runner.executor,
                     context_provider=self._selection_context,
-                    toolset=build_toolset(self.controller.session.registry, include_assembly=self.assembly, include_drawing=self.drawing),
+                    toolset=build_toolset(
+                        self.controller.session.registry, include_assembly=self.assembly, include_drawing=self.drawing, lazy=True
+                    ),
                     system_prompt=DRAWING_SYSTEM_PROMPT if self.drawing else ASSEMBLY_SYSTEM_PROMPT if self.assembly else SYSTEM_PROMPT,
                 )
                 self._assistant_session = self.controller.session
@@ -507,10 +509,13 @@ class ChatPanel(QWidget):
 
     def _tool_label(self, name: str, arguments: dict[str, Any] | None) -> str:
         """What the tool does, in Chinese (「新增特徵 伸長填料」)."""
-        from shincad.llm.assistant_tools import MODEL_STATE_TOOL, VARIANT_SEPARATOR
+        from shincad.llm.assistant_tools import MODEL_STATE_TOOL, MORE_TOOLS_TOOL, VARIANT_SEPARATOR
 
         if name == MODEL_STATE_TOOL:
             return "讀取模型狀態"
+        if name == MORE_TOOLS_TOOL:
+            category = arguments.get("category") if isinstance(arguments, dict) else None
+            return f"啟用更多工具 {category}" if isinstance(category, str) else "啟用更多工具"
         command, _, variant = name.partition(VARIANT_SEPARATOR)
         label = self._spec_label(command)
         if variant:

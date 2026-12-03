@@ -46,6 +46,9 @@ class AssemblyDisplay:
         self._colors: dict[str, tuple[float, float, float]] = {}
         self._poses: dict[str, np.ndarray] = {}
         self._overlaps: list[tuple[vtk.vtkActor, vtk.vtkActor]] = []
+        #: Wave AQ: components tinted to point something out (MateXpert), and line / point marks (clearance, holes).
+        self._highlighted: set[str] = set()
+        self._marks: list[vtk.vtkActor] = []
         self.placed_shapes: dict[str, cadquery.Shape] = {}
         #: Exploded view: per-component translation (mm) and how far along it the parts are shown (0..1).
         self.explode_offsets: dict[str, np.ndarray] = {}
@@ -230,6 +233,8 @@ class AssemblyDisplay:
             self.scene.remove_shape_actors(surface, edges)
         self._items.clear()
         self.clear_overlaps()
+        self.clear_marks()
+        self._highlighted.clear()
 
     # -- interference marks ----------------------------------------------------------------------
 
@@ -251,3 +256,86 @@ class AssemblyDisplay:
     @property
     def overlap_count(self) -> int:
         return len(self._overlaps)
+
+    # -- pointing things out (結合診斷, 間隙驗證, 孔對正) ------------------------------------------------
+
+    def highlight(self, ids: "list[str] | set[str]", color: tuple[float, float, float] = OVERLAP_COLOR) -> int:
+        """Tint the drawn components among ``ids``; returns how many were tinted."""
+        self.clear_highlight(render=False)
+        for cid in ids:
+            item = self._items.get(cid)
+            if item is not None:
+                self.scene.set_shape_color(item[1], color)
+                self._highlighted.add(cid)
+        self.viewport.render()
+        return len(self._highlighted)
+
+    def clear_highlight(self, *, render: bool = True) -> None:
+        for cid in self._highlighted:
+            item = self._items.get(cid)
+            if item is None:
+                continue
+            look = getattr(self, "_looks", {}).get(cid, {})
+            color = look.get("color")
+            self.scene.set_shape_color(
+                item[1], tuple(int(color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)) if color else self._color_of(cid)  # type: ignore[arg-type]
+            )
+        self._highlighted.clear()
+        if render:
+            self.viewport.render()
+
+    @property
+    def highlighted(self) -> set[str]:
+        return set(self._highlighted)
+
+    def show_marks(
+        self, segments: "list[tuple[tuple[float, float, float], tuple[float, float, float]]]",
+        color: tuple[float, float, float] = OVERLAP_COLOR, width: float = 3.5,
+    ) -> None:
+        """Draw line segments (world coordinates) with a dot at each end, on top of the model."""
+        self.clear_marks()
+        points, cells = vtk.vtkPoints(), vtk.vtkCellArray()
+        for a, b in segments:
+            first = points.GetNumberOfPoints()
+            points.InsertNextPoint(*[float(c) for c in a])
+            points.InsertNextPoint(*[float(c) for c in b])
+            cells.InsertNextCell(2)
+            cells.InsertCellPoint(first)
+            cells.InsertCellPoint(first + 1)
+        if points.GetNumberOfPoints() == 0:
+            return
+        poly = vtk.vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetLines(cells)
+        verts = vtk.vtkCellArray()
+        for i in range(points.GetNumberOfPoints()):
+            verts.InsertNextCell(1)
+            verts.InsertCellPoint(i)
+        poly.SetVerts(verts)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputData(poly)
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-1.0, -66000.0)  # in front of the surfaces they lie on
+        mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-66000.0)
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        props = actor.GetProperty()
+        props.SetColor(*color)
+        props.SetLighting(False)
+        props.SetLineWidth(width)
+        props.SetPointSize(width * 3.0)
+        props.SetRenderPointsAsSpheres(True)
+        actor.SetUseBounds(0)
+        actor.SetPickable(False)
+        self.scene.renderer.AddActor(actor)
+        self._marks.append(actor)
+        self.viewport.render()
+
+    def clear_marks(self) -> None:
+        for actor in self._marks:
+            self.scene.renderer.RemoveActor(actor)
+        self._marks.clear()
+
+    @property
+    def mark_count(self) -> int:
+        return len(self._marks)

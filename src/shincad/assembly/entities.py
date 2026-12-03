@@ -86,7 +86,7 @@ def _edge_entity(shape: cadquery.Shape, index: int) -> Entity:
     if info.curve_type == "circle":
         edge = shape.Edges()[index]
         center, normal = edge.arcCenter(), edge.normal()
-        return Entity("line", (center.x, center.y, center.z), (normal.x, normal.y, normal.z), info.radius)
+        return Entity("line", (center.x, center.y, center.z), (normal.x, normal.y, normal.z), info.radius, circle=True)
     raise MateReferenceError(f"不支援的邊類型「{info.curve_type}」（結合只能選直線或圓形的邊）")
 
 

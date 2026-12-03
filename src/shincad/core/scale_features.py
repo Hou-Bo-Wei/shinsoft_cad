@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import cadquery
+import numpy as np
 
 from shincad.core.feature_types import _build_context
 from shincad.core.features import BuildContext, FeatureError, FeatureType, register_feature_type
@@ -32,9 +33,20 @@ _SCALE_SCHEMA: dict = {
         "factor_z": {"type": ["number", "string"], "default": 1, "description": "per_axis 時 Z 方向的比例；" + _NUMBER},
         "center": {
             "type": "string",
-            "enum": ["centroid", "origin", "point"],
+            "enum": ["centroid", "origin", "point", "csys"],
             "default": "centroid",
-            "description": "縮放的基準點：centroid＝實體的重心（預設，縮放後重心不動）；origin＝原點；point＝用 point 指定的座標",
+            "description": (
+                "縮放的基準：centroid＝實體的重心（預設，縮放後重心不動）；origin＝原點；point＝用 point 指定的座標；"
+                "csys＝用 csys 指定的座標系統（原點為基準點，factor_x／y／z 沿該座標系的 X／Y／Z 軸，非均勻縮放時才有差別）"
+            ),
+        },
+        "csys": {
+            "type": "object",
+            "description": (
+                "center=csys 時的座標系統，用基準面參照表示：基準面的原點＝座標系原點、X 方向＝座標 X 軸、Z 軸＝基準面法向；"
+                "例如 {\"kind\": \"datum\", \"name\": \"top\"}、{\"kind\": \"plane_feature\", \"feature\": \"<基準面特徵 id>\"}、"
+                "{\"kind\": \"face\", \"selector\": <面選取器>}"
+            ),
         },
         "point": {
             "type": "array",
@@ -91,8 +103,20 @@ def _build_scale(ctx: BuildContext) -> cadquery.Shape:
         factors = (f, f, f)
     else:
         factors = (ctx.positive("factor_x", 1.0), ctx.positive("factor_y", 1.0), ctx.positive("factor_z", 1.0))
-    where = ctx.choice("center", ("centroid", "origin", "point"), "centroid")
-    if where == "origin":
+    where = ctx.choice("center", ("centroid", "origin", "point", "csys"), "centroid")
+    axes = None
+    if where == "csys":
+        from shincad.core.reference_features import resolve_plane_ref
+
+        if "csys" not in params:
+            raise _fail(ctx, "center=csys 時必須用 csys 指定座標系統（基準面參照）")
+        frame = resolve_plane_ref(ctx, params["csys"], "參數 csys")
+        x = np.array(frame.x_dir, dtype=float)
+        y = np.array(frame.y_dir, dtype=float)
+        z = np.cross(x, y)
+        axes = (tuple(x), tuple(y), tuple(z))
+        center = tuple(float(v) for v in frame.origin)
+    elif where == "origin":
         center = (0.0, 0.0, 0.0)
     elif where == "point":
         raw = params.get("point")
@@ -106,7 +130,7 @@ def _build_scale(ctx: BuildContext) -> cadquery.Shape:
         c = shape.Center()
         center = (c.x, c.y, c.z)
     try:
-        return deform.scale_shape(shape, factors, center)  # type: ignore[arg-type]
+        return deform.scale_shape(shape, factors, center, axes)  # type: ignore[arg-type]
     except KernelError as exc:
         raise _fail(ctx, f"縮放失敗：{exc}") from None
 
@@ -141,7 +165,7 @@ _SCALE_TYPE = FeatureType(
     build=_build_scale,
     description=(
         "比例縮放：把目前所有實體放大或縮小。mode=uniform 用 factor 均勻縮放；mode=per_axis 用 factor_x／y／z 三軸各自縮放"
-        "（非均勻會把圓柱面等變成自由曲面）。center 決定基準點：centroid 重心（預設）、origin 原點、point 指定座標。"
+        "（非均勻會把圓柱面等變成自由曲面）。center 決定基準點：centroid 重心（預設）、origin 原點、point 指定座標、csys 用座標系統（csys 參數，基準面參照）當基準，三軸比例沿該座標系的軸向。"
         "只改實體，不改前面的草圖與特徵。需要先有實體。"
     ),
 )

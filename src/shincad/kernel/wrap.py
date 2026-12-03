@@ -1,4 +1,4 @@
-"""Wrap planar sketch regions onto a cylindrical face (包覆) and project sketch curves onto faces (分割線).
+"""Wrap planar sketch regions onto a cylindrical, conical or planar face (包覆) and project sketch curves onto faces (分割線).
 
 A sketch region is described by plain 2D data (no sketch types), so this module stays below the sketch layer:
 a *region* is a list of loops (the first is the outer boundary, the others are holes) and a *loop* is a list of
@@ -23,9 +23,9 @@ from OCP.BRepFeat import BRepFeat_SplitShape
 from OCP.BRepLib import BRepLib
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
 from OCP.GCE2d import GCE2d_MakeSegment
-from OCP.Geom import Geom_CylindricalSurface
+from OCP.Geom import Geom_ConicalSurface, Geom_CylindricalSurface, Geom_Plane
 from OCP.Geom2dAPI import Geom2dAPI_Interpolate
-from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane
 from OCP.gp import gp_Ax3, gp_Dir, gp_Pnt, gp_Pnt2d
 from OCP.ShapeFix import ShapeFix_Face
 from OCP.TColgp import TColgp_HArray1OfPnt2d
@@ -36,11 +36,14 @@ from shincad.kernel.errors import KernelError
 from shincad.kernel.volume import measure_volume
 
 __all__ = [
+    "ConeMap",
     "CylinderMap",
     "Loop",
+    "PlaneMap",
     "Region",
     "cylinder_map",
     "emboss",
+    "wrap_map",
     "scribe",
     "split_faces_with_walls",
     "wrapped_faces",
@@ -116,6 +119,118 @@ class CylinderMap:
         """Widest sketch extent along the circumference that still fits (the full circle)."""
         return 2.0 * math.pi * self.radius
 
+    nonlinear = False
+
+    def surface_at(self, d: float) -> Geom_CylindricalSurface:
+        """The surface ``d`` mm along the (geometric, radial) normal from the face."""
+        return self.surface(self.radius + d)
+
+    def v_shift(self, d: float) -> float:
+        return 0.0
+
+    def check_offsets(self, *offsets: float) -> None:
+        if any(self.radius + d <= 1e-6 for d in offsets):
+            raise KernelError("包覆：深度超過圓柱半徑")
+
+    def check_regions(self, regions: list["Region"]) -> None:
+        us = [self.uv(p)[0] for region in regions for loop in region for points, _ in loop for p in points]
+        if us and (max(us) - min(us)) * self.radius >= self.width_limit() - 1e-6:
+            raise KernelError(
+                f"包覆：圖形繞圓柱的寬度（{(max(us) - min(us)) * self.radius:.2f} mm）超過圓周 {self.width_limit():.2f} mm"
+            )
+
+
+@dataclass(frozen=True)
+class ConeMap:
+    """A cone (apex, widening ``axis``) and the developable map from sketch coordinates to its ``(u, v)``.
+
+    ``u`` is the angle around the axis and ``v`` the distance from the apex along the generatrix. The sketch is
+    laid onto the unrolled cone: lengths and angles are kept (the sketch origin sits at slant distance ``s0`` from
+    the apex, at angle ``theta0``; sketch x/y are projected onto the circumferential/generatrix directions there).
+    """
+
+    apex: Vec3
+    axis: Vec3  # unit, the direction in which the cone widens
+    x_dir: Vec3  # unit, u = 0
+    y_dir: Vec3  # axis x x_dir
+    half_angle: float
+    sign: int  # +1: the face normal agrees with the geometric normal (cos(a) r - sin(a) axis); -1: opposite
+    theta0: float
+    s0: float
+    a: float  # tangential = a*x + b*y, along the generatrix = c*x + d*y
+    b: float
+    c: float
+    d: float
+
+    nonlinear = True
+
+    def uv(self, p: Vec2) -> Vec2:
+        s_along = self.s0 + self.c * p[0] + self.d * p[1]
+        tang = self.a * p[0] + self.b * p[1]
+        if s_along <= 1e-6:
+            raise KernelError("包覆：圖形超出圓錐頂點，無法展開到圓錐面上（請縮小圖形或把草圖原點移離頂點）")
+        phi = math.atan2(tang, s_along)
+        return (self.theta0 + phi / math.sin(self.half_angle), math.hypot(s_along, tang))
+
+    def point(self, u: float, v: float) -> Vec3:
+        sa, ca = math.sin(self.half_angle), math.cos(self.half_angle)
+        cu, su = math.cos(u), math.sin(u)
+        return tuple(  # type: ignore[return-value]
+            self.apex[i] + v * (sa * (cu * self.x_dir[i] + su * self.y_dir[i]) + ca * self.axis[i]) for i in range(3)
+        )
+
+    def surface_at(self, d: float) -> Geom_ConicalSurface:
+        """The offset cone ``d`` mm along the geometric normal: the same cone with its apex moved by ``-d / sin(a)``."""
+        apex = tuple(self.apex[i] - d / math.sin(self.half_angle) * self.axis[i] for i in range(3))
+        return Geom_ConicalSurface(gp_Ax3(gp_Pnt(*apex), gp_Dir(*self.axis), gp_Dir(*self.x_dir)), self.half_angle, 0.0)
+
+    def v_shift(self, d: float) -> float:
+        """Added to ``v`` to get the parameter on the offset cone (it is measured from the moved apex)."""
+        return d / math.tan(self.half_angle)
+
+    def check_offsets(self, *offsets: float) -> None:
+        return None
+
+    def check_regions(self, regions: list["Region"]) -> None:
+        us = [self.uv(p)[0] for region in regions for loop in region for points, _ in loop for p in points]
+        if us and max(us) - min(us) >= 2.0 * math.pi - 1e-6:
+            raise KernelError("包覆：圖形繞圓錐一圈以上，超過圓周")
+
+
+@dataclass(frozen=True)
+class PlaneMap:
+    """A planar face: the sketch is projected onto it along the face normal (``(u, v)`` = coordinates in the plane)."""
+
+    origin: Vec3
+    normal: Vec3  # unit, pointing out of the material
+    x_dir: Vec3
+    y_dir: Vec3
+    u0: float
+    v0: float
+    a: float
+    b: float
+    c: float
+    d: float
+    sign: int = 1
+
+    nonlinear = False
+
+    def uv(self, p: Vec2) -> Vec2:
+        return (self.u0 + self.a * p[0] + self.b * p[1], self.v0 + self.c * p[0] + self.d * p[1])
+
+    def surface_at(self, d: float) -> Geom_Plane:
+        o = tuple(self.origin[i] + d * self.normal[i] for i in range(3))
+        return Geom_Plane(gp_Ax3(gp_Pnt(*o), gp_Dir(*self.normal), gp_Dir(*self.x_dir)))
+
+    def v_shift(self, d: float) -> float:
+        return 0.0
+
+    def check_offsets(self, *offsets: float) -> None:
+        return None
+
+    def check_regions(self, regions: list["Region"]) -> None:
+        return None
+
 
 def cylinder_map(
     face: cadquery.Face, origin: Vec3, x_dir: Vec3, y_dir: Vec3, *, flip: bool = False
@@ -175,6 +290,123 @@ def cylinder_map(
     return CylinderMap(location, axis_v, x_axis, y_axis, radius, sign, u0, v0, a, b, c, d)
 
 
+def _surface_sign(face: cadquery.Face, geom_normal) -> int:  # type: ignore[no-untyped-def]
+    """+1 when the face's own (orientation-aware) normal agrees with the surface's geometric normal."""
+    try:
+        centre = face.Center()
+        n = face.normalAt(centre)
+        g = geom_normal((centre.x, centre.y, centre.z))
+        return 1 if n.x * g[0] + n.y * g[1] + n.z * g[2] >= 0.0 else -1
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def cone_map(face: cadquery.Face, origin: Vec3, x_dir: Vec3, y_dir: Vec3, *, flip: bool = False) -> ConeMap:
+    """Wrap map onto a conical ``face`` (the sketch is developed onto the cone like a paper pattern)."""
+    adaptor = BRepAdaptor_Surface(face.wrapped)
+    if adaptor.GetType() != GeomAbs_Cone:
+        raise KernelError("選到的面不是圓錐面")
+    cone = adaptor.Cone()
+    pos = cone.Position()
+    loc = pos.Location()
+    o = (loc.X(), loc.Y(), loc.Z())
+    z = pos.Direction()
+    axis = (z.X(), z.Y(), z.Z())
+    xd = pos.XDirection()
+    x_axis = (xd.X(), xd.Y(), xd.Z())
+    alpha = cone.SemiAngle()
+    ref_radius = cone.RefRadius()
+    if abs(math.sin(alpha)) < 1e-9:
+        raise KernelError("圓錐面的半頂角無效")
+    v_apex = -ref_radius / math.sin(alpha)
+    apex = tuple(o[i] + v_apex * math.cos(alpha) * axis[i] for i in range(3))
+    if alpha < 0.0:  # the cone widens against the stored axis
+        axis = _scale(axis, -1.0)
+        alpha = -alpha
+    y_axis = _cross(axis, x_axis)
+    sx, sy = _unit(x_dir), _unit(y_dir)
+    if sx is None or sy is None:
+        raise KernelError("草圖平面的方向無效")
+    normal = _cross(sx, sy)
+    off = _sub(origin, apex)
+    radial = _sub(off, _scale(axis, _dot(off, axis)))
+    r_hat = _unit(radial)
+    if r_hat is None:
+        r_hat = _unit(_sub(normal, _scale(axis, _dot(normal, axis))))
+        if r_hat is None:
+            raise KernelError("草圖平面垂直於圓錐的軸，無法包覆；請把草圖放在通過軸或與軸平行的平面上")
+    if flip:
+        r_hat = _scale(r_hat, -1.0)
+    theta0 = math.atan2(_dot(r_hat, y_axis), _dot(r_hat, x_axis))
+    sa, ca = math.sin(alpha), math.cos(alpha)
+    r0 = (math.cos(theta0) * x_axis[0] + math.sin(theta0) * y_axis[0],
+          math.cos(theta0) * x_axis[1] + math.sin(theta0) * y_axis[1],
+          math.cos(theta0) * x_axis[2] + math.sin(theta0) * y_axis[2])
+    t_hat = _cross(axis, r0)
+    g_hat = tuple(sa * r0[i] + ca * axis[i] for i in range(3))
+    s0 = _dot(off, g_hat)  # type: ignore[arg-type]
+    if s0 <= 1e-6:
+        raise KernelError("草圖原點落在圓錐頂點的另一側，無法包覆")
+    # Isometric map: the generatrix' image in the sketch plane becomes the development's generatrix axis, the
+    # circumferential axis is its perpendicular on the side the sketch sees the tangent.
+    gx, gy = _dot(sx, g_hat), _dot(sy, g_hat)  # type: ignore[arg-type]
+    tx, ty = _dot(sx, t_hat), _dot(sy, t_hat)
+    gn = math.hypot(gx, gy)
+    if gn < 1e-6 or math.hypot(tx, ty) < 1e-6:
+        raise KernelError("草圖平面與圓錐面的母線、圓周方向幾乎共線，無法包覆")
+    c, d = gx / gn, gy / gn
+    a, b = -d, c
+    if a * tx + b * ty < 0.0:
+        a, b = d, -c
+
+    def geom_normal(p: Vec3) -> Vec3:
+        rel = _sub(p, apex)
+        rad = _unit(_sub(rel, _scale(axis, _dot(rel, axis)))) or r0
+        return tuple(ca * rad[i] - sa * axis[i] for i in range(3))  # type: ignore[return-value]
+
+    return ConeMap(apex, axis, x_axis, y_axis, alpha, _surface_sign(face, geom_normal), theta0, s0, a, b, c, d)
+
+
+def plane_map(face: cadquery.Face, origin: Vec3, x_dir: Vec3, y_dir: Vec3) -> PlaneMap:
+    """Wrap map onto a planar ``face``: an orthogonal projection of the sketch along the face normal."""
+    adaptor = BRepAdaptor_Surface(face.wrapped)
+    if adaptor.GetType() != GeomAbs_Plane:
+        raise KernelError("選到的面不是平面")
+    centre = face.Center()
+    n = face.normalAt(centre)
+    normal = _unit((n.x, n.y, n.z))
+    if normal is None:
+        raise KernelError("平面的法向無效")
+    p0 = (centre.x, centre.y, centre.z)
+    pos = adaptor.Plane().Position()
+    xd = pos.XDirection()
+    px = (xd.X(), xd.Y(), xd.Z())
+    px = _unit(_sub(px, _scale(normal, _dot(px, normal))))
+    if px is None:
+        raise KernelError("平面的方向無效")
+    py = _cross(normal, px)
+    sx, sy = _unit(x_dir), _unit(y_dir)
+    if sx is None or sy is None:
+        raise KernelError("草圖平面的方向無效")
+    off = _sub(origin, p0)
+    a, b, c, d = _dot(sx, px), _dot(sy, px), _dot(sx, py), _dot(sy, py)
+    if abs(a * d - b * c) < 1e-6:
+        raise KernelError("草圖平面與所選平面垂直，投影後沒有面積；請把草圖放在與該平面平行的位置")
+    return PlaneMap(p0, normal, px, py, _dot(off, px), _dot(off, py), a, b, c, d)
+
+
+def wrap_map(face: cadquery.Face, origin: Vec3, x_dir: Vec3, y_dir: Vec3, *, flip: bool = False):  # type: ignore[no-untyped-def]
+    """The wrap map of ``face`` (cylinder, cone or plane) for a sketch plane given by origin and axes."""
+    kind = BRepAdaptor_Surface(face.wrapped).GetType()
+    if kind == GeomAbs_Cylinder:
+        return cylinder_map(face, origin, x_dir, y_dir, flip=flip)
+    if kind == GeomAbs_Cone:
+        return cone_map(face, origin, x_dir, y_dir, flip=flip)
+    if kind == GeomAbs_Plane:
+        return plane_map(face, origin, x_dir, y_dir)
+    raise KernelError("包覆只能用在圓柱面、圓錐面與平面（選到的面不是這三種）")
+
+
 # -- building faces on the cylinder ---------------------------------------------------------------------
 
 
@@ -191,10 +423,26 @@ def _interpolated(uv: list[Vec2], periodic: bool):  # type: ignore[no-untyped-de
     return interp.Curve()
 
 
-def _loop_wire(cmap: CylinderMap, surface: Geom_CylindricalSurface, loop: Loop):  # type: ignore[no-untyped-def]
+#: Sketch-space spacing of the points a straight piece is sampled at when the map is not linear.
+_NONLINEAR_STEP = 1.0
+
+
+def _densified(points: list[Vec2]) -> list[Vec2]:
+    out: list[Vec2] = [points[0]]
+    for p, q in zip(points, points[1:]):
+        n = max(6, min(120, int(math.ceil(math.dist(p, q) / _NONLINEAR_STEP))))
+        out.extend((p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n) for k in range(1, n + 1))
+    return out
+
+
+def _loop_wire(cmap, surface, loop: Loop, dv: float):  # type: ignore[no-untyped-def]
     maker = BRepBuilderAPI_MakeWire()
     for points, smooth in loop:
+        if cmap.nonlinear and not smooth:
+            points, smooth = _densified(points), True
         uv = [cmap.uv(p) for p in points]
+        if dv:
+            uv = [(u, v + dv) for u, v in uv]
         closed = math.dist(uv[0], uv[-1]) < _EPS
         if smooth and len(uv) > 3:
             curve = _interpolated(uv, closed)
@@ -208,9 +456,10 @@ def _loop_wire(cmap: CylinderMap, surface: Geom_CylindricalSurface, loop: Loop):
     return maker.Wire()
 
 
-def _region_face(cmap: CylinderMap, region: Region, radius: float) -> cadquery.Face:
-    surface = cmap.surface(radius)
-    wires = [_loop_wire(cmap, surface, loop) for loop in region]
+def _region_face(cmap, region: Region, d: float) -> cadquery.Face:  # type: ignore[no-untyped-def]
+    surface = cmap.surface_at(d)
+    dv = cmap.v_shift(d)
+    wires = [_loop_wire(cmap, surface, loop, dv) for loop in region]
     maker = BRepBuilderAPI_MakeFace(surface, wires[0], True)
     for hole in wires[1:]:
         maker.Add(hole)
@@ -220,24 +469,16 @@ def _region_face(cmap: CylinderMap, region: Region, radius: float) -> cadquery.F
     fixer.Perform()
     fixed = cadquery.Face(fixer.Face())
     if not fixed.isValid() or fixed.Area() < 1e-9:
-        raise KernelError("包覆：輪廓對應到圓柱面後無效（太大、自相交，或跨過太多圈）")
+        raise KernelError("包覆：輪廓對應到曲面後無效（太大、自相交，或跨過太多圈）")
     return fixed
 
 
-def _check_width(cmap: CylinderMap, regions: list[Region]) -> None:
-    us = [cmap.uv(p)[0] for region in regions for loop in region for points, _ in loop for p in points]
-    if us and (max(us) - min(us)) * cmap.radius >= cmap.width_limit() - 1e-6:
-        raise KernelError(
-            f"包覆：圖形繞圓柱的寬度（{(max(us) - min(us)) * cmap.radius:.2f} mm）超過圓周 {cmap.width_limit():.2f} mm"
-        )
-
-
-def wrapped_faces(cmap: CylinderMap, regions: list[Region], radius: float | None = None) -> list[cadquery.Face]:
-    """The regions as faces lying on the cylinder (of ``radius``, default the cylinder's own)."""
+def wrapped_faces(cmap, regions: list[Region], offset: float = 0.0) -> list[cadquery.Face]:  # type: ignore[no-untyped-def]
+    """The regions as faces lying on the wrapped surface (moved ``offset`` mm along its geometric normal)."""
     if not regions:
         raise KernelError("包覆：草圖沒有可用的輪廓")
-    _check_width(cmap, regions)
-    return [_region_face(cmap, region, cmap.radius if radius is None else radius) for region in regions]
+    cmap.check_regions(regions)
+    return [_region_face(cmap, region, offset) for region in regions]
 
 
 def _positive_solid(shape: cadquery.Shape) -> cadquery.Shape:
@@ -250,7 +491,7 @@ def _positive_solid(shape: cadquery.Shape) -> cadquery.Shape:
     return solid
 
 
-def _tool_solids(cmap: CylinderMap, regions: list[Region], depth: float, add: bool) -> list[cadquery.Shape]:
+def _tool_solids(cmap, regions: list[Region], depth: float, add: bool) -> list[cadquery.Shape]:  # type: ignore[no-untyped-def]
     """Solids filling the shell of thickness ``depth`` over each region (they start a little inside the body).
 
     The overlap with the body avoids coincident-face booleans: an emboss tool starts below the surface and ends
@@ -259,13 +500,12 @@ def _tool_solids(cmap: CylinderMap, regions: list[Region], depth: float, add: bo
     margin = min(0.5, 0.5 * depth)
     sign = cmap.sign
     if add:
-        start = cmap.radius - sign * margin  # inside the material
+        start = -sign * margin  # inside the material
         offset = sign * (depth + margin)
     else:
-        start = cmap.radius + sign * margin  # outside the material
+        start = sign * margin  # outside the material
         offset = -sign * (depth + margin)
-    if start <= 1e-6 or (start + offset) <= 1e-6:
-        raise KernelError("包覆：深度超過圓柱半徑")
+    cmap.check_offsets(start, start + offset)
     tools: list[cadquery.Shape] = []
     for face in wrapped_faces(cmap, regions, start):
         thick = BRepOffsetAPI_MakeThickSolid()
@@ -281,7 +521,7 @@ def emboss(shape: cadquery.Shape, cmap: CylinderMap, regions: list[Region], dept
     """Add (浮凸) or cut (刻蝕) the wrapped regions, ``depth`` mm high or deep, on ``shape``."""
     if not depth > 0.0:
         raise KernelError("包覆：深度必須大於 0")
-    _check_width(cmap, regions)
+    cmap.check_regions(regions)
     result = shape
     before = measure_volume(shape).value
     for tool in _tool_solids(cmap, regions, depth, add):

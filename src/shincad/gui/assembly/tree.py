@@ -40,6 +40,8 @@ KIND_SUBCOMP = "subcomp"
 KIND_AFEATURE = "afeature"
 KIND_PATTERN = "cpattern"
 KIND_CURVE = "curve"
+#: Wave AQ: a feature of the part that is being edited in context (value: ``"<component id>:<feature id>"``).
+KIND_EDIT_FEATURE = "editfeature"
 DATUM_KINDS = (KIND_ORIGIN, KIND_PLANE, KIND_CPLANE, KIND_CORIGIN, KIND_CREF_PLANE, KIND_CREF_AXIS)
 
 MATE_ICONS = {
@@ -63,10 +65,12 @@ _GREY = QBrush(QColor(140, 140, 140))
 _RED = QBrush(QColor(200, 30, 30))
 
 
-def component_prefix(fixed: bool, dof: int, solved: bool) -> str:
-    """SolidWorks marks fixed components 「(f)」 and under-defined ones 「(-)」."""
+def component_prefix(fixed: bool, dof: int, solved: bool, over: bool = False) -> str:
+    """SolidWorks marks fixed components 「(f)」, under-defined ones 「(-)」 and over-defined ones 「(+)」."""
     if fixed:
         return "(f) "
+    if over:
+        return "(+) "
     return "(-) " if dof > 0 or not solved else ""
 
 
@@ -92,6 +96,10 @@ class AssemblyTree(QTreeWidget):
     resolve_requested = Signal(str)
     new_part_requested = Signal()
     ext_refs_requested = Signal()
+    #: Wave AQ: SpeedPak of a subassembly component ("build" / "use" / "full", component id); a feature of the part that is
+    #: edited in context was double-clicked (component id, feature id).
+    speedpak_requested = Signal(str, str)
+    edit_feature_in_context_requested = Signal(str, str)
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -102,6 +110,8 @@ class AssemblyTree(QTreeWidget):
         self.itemSelectionChanged.connect(self._emit_chosen)
         self.itemDoubleClicked.connect(self._double_clicked)
         self._blocked = False
+        #: component id -> ``(feature id, name, state)`` of the part being edited in context (shown under the component).
+        self.editing: dict[str, list[tuple[str, str, str]]] = {}
         controller.changed.connect(self.rebuild)
         self.rebuild()
 
@@ -122,7 +132,8 @@ class AssemblyTree(QTreeWidget):
                 if component.derived:  # shown under its pattern
                     continue
                 state = status.components.get(component.id)
-                prefix = component_prefix(component.fixed, state.dof if state else 0, status.solved)
+                over = component.id in status.over_defined
+                prefix = component_prefix(component.fixed, state.dof if state else 0, status.solved, over)
                 label = f"{prefix}{component.name}" + (f" <{component.config}>" if component.config else "")
                 if component.flexible:
                     label += "（彈性）"
@@ -139,6 +150,18 @@ class AssemblyTree(QTreeWidget):
                     item.setForeground(0, _RED)
                     item.setIcon(0, overlay_icon("part", "status_error"))
                     item.setToolTip(0, state.message)
+                elif over:
+                    item.setForeground(0, _RED)
+                    item.setIcon(0, overlay_icon("assembly" if is_sub else "part", "status_error"))
+                    item.setToolTip(0, "過度定義：有結合互相衝突或重複（工具 → 結合診斷可以看原因）")
+                if component.id in self.editing:
+                    item.setText(0, item.text(0) + "（編輯中）")
+                    for feature_id, name, feature_state in self.editing[component.id]:
+                        child = self._item(item, KIND_EDIT_FEATURE, f"{component.id}:{feature_id}", name, "part")
+                        if feature_state == "error":
+                            child.setForeground(0, _RED)
+                        elif feature_state in ("suppressed", "rolled_back"):
+                            child.setForeground(0, _GREY)
             folder = self._item(root, KIND_FOLDER, "", "結合", "mate_folder")
             for mate in assembly.mates:
                 state_name, message = status.mates.get(mate.id, ("ok", ""))
@@ -150,6 +173,10 @@ class AssemblyTree(QTreeWidget):
                     item.setForeground(0, _RED)
                     item.setIcon(0, overlay_icon(MATE_ICONS[mate.type], "status_error"))
                     item.setToolTip(0, message)
+                elif mate.id in status.redundant_mates:
+                    item.setForeground(0, _RED)
+                    item.setIcon(0, overlay_icon(MATE_ICONS[mate.type], "status_error"))
+                    item.setToolTip(0, "這個結合與其他結合重複（過度定義）：工具 → 結合診斷")
             self._af_items(root, assembly)
             for motor in assembly.motors:
                 self._item(root, KIND_MOTOR, motor.id, motor.name, "motor")
@@ -159,7 +186,10 @@ class AssemblyTree(QTreeWidget):
             for i in range(root.childCount()):
                 child = root.child(i)
                 if child.data(0, KIND_ROLE) == KIND_COMPONENT:
-                    child.setExpanded(keep is not None and keep[1].split(":")[0] == child.data(0, VALUE_ROLE))
+                    child.setExpanded(
+                        (keep is not None and keep[1].split(":")[0] == child.data(0, VALUE_ROLE))
+                        or child.data(0, VALUE_ROLE) in self.editing  # the features of the part being edited
+                    )
                     if self._has_subcomponents(child):
                         child.setExpanded(True)
             for item in self._all_items():  # the copies of a pattern stay folded (their datums would fill the tree)
@@ -416,6 +446,20 @@ class AssemblyTree(QTreeWidget):
             self.edit_feature_requested.emit(value)
         elif kind == KIND_PATTERN:
             self.edit_pattern_requested.emit(value)
+        elif kind == KIND_EDIT_FEATURE:
+            component_id, _, feature_id = value.partition(":")
+            self.edit_feature_in_context_requested.emit(component_id, feature_id)
+
+    def set_editing(self, component_id: str, features: list[tuple[str, str, str]] | None) -> None:
+        """Show (or, with ``None``, stop showing) the features of the part edited in context under its component."""
+        if features is None:
+            if self.editing.pop(component_id, None) is None:
+                return
+        elif self.editing.get(component_id) == features:
+            return
+        else:
+            self.editing[component_id] = features
+        self.rebuild()
 
     # -- context menu -----------------------------------------------------------------------
 
@@ -446,6 +490,14 @@ class AssemblyTree(QTreeWidget):
                     "設為剛性子組合件" if component.flexible else "設為彈性子組合件",
                     lambda: self.act_toggle_flexible(value),
                 )
+                if not component.flexible:
+                    from shincad.assembly.library import SPEEDPAK
+
+                    menu.addAction("建立 SpeedPak（簡化外表面）", lambda: self.speedpak_requested.emit("build", value))
+                    if component.config == SPEEDPAK:
+                        menu.addAction("改用完整模型", lambda: self.speedpak_requested.emit("full", value))
+                    else:
+                        menu.addAction("使用 SpeedPak", lambda: self.speedpak_requested.emit("use", value))
             self._add_configuration_menu(menu, component)
             menu.addAction("解除抑制" if component.suppressed else "抑制", lambda: self.act_toggle_suppressed(value))
             menu.addAction("重新命名…", lambda: self.act_rename(value))

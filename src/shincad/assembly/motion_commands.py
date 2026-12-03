@@ -68,6 +68,7 @@ def _describe(assembly: Assembly) -> dict:
     timeline = assembly.timeline
     return {
         "interpolation": timeline.interpolation,
+        "solve_mates": timeline.solve_mates,
         "duration": timeline.duration,
         "keys": [{"id": k.id, "name": k.name, "time": k.time, "components": sorted(k.poses)} for k in timeline.sorted_keys()],
     }
@@ -122,6 +123,8 @@ def _cmd_settings(document: "Document", params: dict) -> dict:
         if params["interpolation"] not in INTERPOLATIONS:
             raise CommandError(f"插值方式必須是 {'、'.join(INTERPOLATIONS)} 之一")
         assembly.timeline.interpolation = params["interpolation"]
+    if "solve_mates" in params:
+        assembly.timeline.solve_mates = bool(params["solve_mates"])
     if params.get("clear"):
         assembly.timeline.keys = []
     set_assembly(document, assembly)
@@ -153,8 +156,11 @@ def _specs() -> list[CommandSpec]:
         spec("motion_key_update", "用零組件目前的位置（或 poses）重新記錄一個關鍵影格。", "更新關鍵影格", {"key_id": key_id, "poses": poses}, ["key_id"], _cmd_key_update),
         spec("motion_key_delete", "刪除一個關鍵影格。", "刪除關鍵影格", {"key_id": key_id}, ["key_id"], _cmd_key_delete),
         spec(
-            "motion_settings_set", "設定時間軸的插值方式（linear 線性／smooth 平順）；clear=true 刪除所有關鍵影格。", "動作研究設定",
-            {"interpolation": {"type": "string", "enum": list(INTERPOLATIONS)}, "clear": {"type": "boolean"}}, [], _cmd_settings,
+            "motion_settings_set",
+            "設定時間軸的插值方式（linear 線性／smooth 平順）；solve_mates=true 時播放會解算結合：位置在關鍵影格之間改變的零組件照關鍵影格走，"
+            "其他零組件（連桿、滑塊…）由結合帶動；clear=true 刪除所有關鍵影格。", "動作研究設定",
+            {"interpolation": {"type": "string", "enum": list(INTERPOLATIONS)}, "solve_mates": {"type": "boolean", "description": "是否解算結合"}, "clear": {"type": "boolean"}},
+            [], _cmd_settings,
         ),
     ]
 

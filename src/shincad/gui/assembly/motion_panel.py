@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from shincad.assembly import nested
 from shincad.assembly.interference import check_shapes
 from shincad.assembly.keyframes import INTERPOLATIONS, PROFILES, pose_at, profile_fraction
+from shincad.assembly.motion_solve import MotionSolver
 from shincad.assembly.motion import MotionError, MotionStudy
 from shincad.assembly.problem import component_shapes, world_shape
 from shincad.gui.assembly.controller import AssemblyController
@@ -62,6 +63,7 @@ class MotionPanel(QWidget):
         self._baseline: set[tuple[str, str]] = set()
         self._shapes: dict = {}
         self._poses_now: dict[str, np.ndarray] = {}
+        self._solver: MotionSolver | None = None
         self._updating = False
         self.stopped_by_collision = False
 
@@ -139,6 +141,12 @@ class MotionPanel(QWidget):
             self.interp_combo.addItem(label, key)
         trow.addWidget(QLabel("插值"))
         trow.addWidget(self.interp_combo)
+        self.solve_check = QCheckBox("解算結合")
+        self.solve_check.setToolTip(
+            "勾選後，位置有變動的零組件照關鍵影格走，其他零組件（連桿、滑塊…）由結合帶動。"
+            "加入關鍵影格時若有選取零組件，就只記錄所選的（當驅動）；沒選取就記錄全部。"
+        )
+        trow.addWidget(self.solve_check)
         column.addWidget(self.timeline_row)
         self.timeline_row.hide()
 
@@ -162,7 +170,8 @@ class MotionPanel(QWidget):
         self.delete_key_button.clicked.connect(lambda: self.delete_key())
         self.key_time_spin.editingFinished.connect(self._key_time_edited)
         self.interp_combo.currentIndexChanged.connect(self._interpolation_changed)
-        controller.changed.connect(self.refresh_drivers)
+        self.solve_check.toggled.connect(self._solve_toggled)
+        controller.changed.connect(self._assembly_changed)
         self.refresh_drivers()
 
     @staticmethod
@@ -346,6 +355,7 @@ class MotionPanel(QWidget):
                 self.message.emit("時間軸至少要兩個關鍵影格才能播放")
                 return False
             self._study = None
+            self._solver = None
             self._poses_now = self._timeline_poses(0.0)
         shapes, _ = component_shapes(assembly)
         self._shapes = shapes
@@ -357,10 +367,49 @@ class MotionPanel(QWidget):
         return self._study is not None or (self.is_timeline and bool(self._poses_now))
 
     def _timeline_poses(self, seconds: float) -> dict[str, np.ndarray]:
-        """The stored poses of every component, those named by keys replaced by the interpolated ones."""
-        poses = nested.stored_poses(self.controller.assembly)
-        poses.update(pose_at(self.controller.assembly.timeline, seconds))
+        """The stored poses of every component, those named by keys replaced by the interpolated ones
+        (with 解算結合: the keyed components drive and the mates move the rest)."""
+        assembly = self.controller.assembly
+        poses = nested.stored_poses(assembly)
+        if assembly.timeline.solve_mates:
+            solver = self._timeline_solver()
+            if solver is not None:
+                before = len(solver.unsatisfied)
+                poses.update(solver.solve_at(seconds))
+                if len(solver.unsatisfied) > before:
+                    self.message.emit("關鍵影格與結合無法同時成立，已取最接近的位置")
+                return poses
+        poses.update(pose_at(assembly.timeline, seconds))
         return poses
+
+    def _timeline_solver(self) -> MotionSolver | None:
+        if self._solver is None:
+            try:
+                self._solver = MotionSolver(self.controller.assembly)
+            except MotionError as exc:
+                self.message.emit(str(exc))
+                return None
+        return self._solver
+
+    def _assembly_changed(self) -> None:
+        self._solver = None  # keys, mates or poses changed: start the solve again from the stored poses
+        self.refresh_drivers()
+
+    def _solve_toggled(self, on: bool) -> None:
+        if self._updating:
+            return
+        self.controller.execute("motion_settings_set", {"solve_mates": on})
+
+    def _key_poses(self) -> dict[str, list[float]]:
+        """The poses a new key records: the selected components with 解算結合 (they are the drivers), else all."""
+        poses = self.current_poses()
+        if self.controller.assembly.timeline.solve_mates:
+            window = self.window()
+            selection = getattr(window, "selection", None)
+            chosen = {p.key for p in selection.items() if p.key} if selection is not None else set()
+            if chosen & set(poses):
+                poses = {cid: pose for cid, pose in poses.items() if cid in chosen}
+        return {cid: np.asarray(p).reshape(-1).tolist() for cid, p in poses.items()}
 
     def play(self) -> bool:
         """Start (or resume) playing from the current position; False when it cannot start."""
@@ -486,6 +535,7 @@ class MotionPanel(QWidget):
         self._updating = True
         try:
             self.interp_combo.setCurrentIndex(max(self.interp_combo.findData(timeline.interpolation), 0))
+            self.solve_check.setChecked(timeline.solve_mates)
         finally:
             self._updating = False
         self._key_selected(self.timeline.selected or "")
@@ -535,7 +585,7 @@ class MotionPanel(QWidget):
             seconds = self._value if self.is_timeline else 0.0
             if any(abs(k.time - seconds) < 1e-6 for k in timeline.keys):
                 seconds = timeline.duration + 1.0
-        poses = {cid: np.asarray(p).reshape(-1).tolist() for cid, p in self.current_poses().items()}
+        poses = self._key_poses()
         result = self.controller.execute("motion_key_add", {"time": seconds, "poses": poses, "name": name})
         if not result.ok:
             return None
@@ -548,7 +598,7 @@ class MotionPanel(QWidget):
         key_id = key_id or self.timeline.selected
         if key_id is None:
             return False
-        poses = {cid: np.asarray(p).reshape(-1).tolist() for cid, p in self.current_poses().items()}
+        poses = self._key_poses()
         return self.controller.execute("motion_key_update", {"key_id": key_id, "poses": poses}).ok
 
     def delete_key(self, key_id: str | None = None) -> bool:

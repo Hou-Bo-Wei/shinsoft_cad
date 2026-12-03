@@ -31,7 +31,7 @@ KEY_LABELS = {
 
 LABEL_OVERRIDES = {
     ("wrap", "sketch"): "包覆的草圖",
-    ("wrap", "face"): "包覆的圓柱面",
+    ("wrap", "face"): "包覆的面（圓柱/圓錐/平面）",
     ("wrap", "mode"): "包覆方式",
     ("wrap", "depth"): "高度／深度 (mm)",
     ("wrap", "flip"): "反向（包到另一側）",
@@ -39,6 +39,7 @@ LABEL_OVERRIDES = {
     ("scale", "factor"): "比例",
     ("scale", "center"): "縮放基準點",
     ("scale", "point"): "基準點座標 (x, y, z)",
+    ("scale", "csys"): "座標系統（基準面）",
     ("flex", "axis"): "長度方向軸",
     ("flex", "start"): "修剪平面 1 座標 (mm)",
     ("flex", "end"): "修剪平面 2 座標 (mm)",
@@ -52,7 +53,7 @@ _AXES = {"x": "X 軸", "y": "Y 軸", "z": "Z 軸"}
 TYPE_VALUE_LABELS = {
     ("wrap", "mode"): {"emboss": "浮凸", "deboss": "蝕雕", "scribe": "刻畫"},
     ("scale", "mode"): {"uniform": "均勻", "per_axis": "各軸獨立"},
-    ("scale", "center"): {"centroid": "重心", "origin": "原點", "point": "指定座標"},
+    ("scale", "center"): {"centroid": "重心", "origin": "原點", "point": "指定座標", "csys": "座標系統"},
     ("flex", "axis"): _AXES,
     ("flex", "bend_axis"): _AXES,
     ("split_line", "direction"): {"one": "單向（沿草圖法向）", "reverse": "反向", "both": "兩個方向"},
@@ -62,7 +63,7 @@ CONDITIONAL_FIELDS = {
     "wrap": [("mode", {"emboss": {"depth"}, "deboss": {"depth"}, "scribe": set()})],
     "scale": [
         ("mode", {"uniform": {"factor"}, "per_axis": {"factor_x", "factor_y", "factor_z"}}),
-        ("center", {"centroid": set(), "origin": set(), "point": {"point"}}),
+        ("center", {"centroid": set(), "origin": set(), "point": {"point"}, "csys": {"csys"}}),
     ],
 }
 
@@ -70,8 +71,9 @@ CONDITIONAL_FIELDS = {
 def reference_fields(ref_spec, plane_kinds: tuple[str, ...]) -> dict:  # type: ignore[no-untyped-def]
     """Selection boxes of the wave AI feature types, built with the panel's ``RefSpec``."""
     return {
+        ("scale", "csys"): ref_spec(plane_kinds, hint="選取座標系統：基準面或實體的平面（原點與 X 軸方向；Z＝法向）"),
         ("wrap", "sketch"): ref_spec(("sketch",), id_kind="sketch", hint="選取要包覆的草圖（封閉輪廓或文字）"),
-        ("wrap", "face"): ref_spec(("face",), hint="點選要包覆的圓柱面（外圓柱或孔壁）"),
+        ("wrap", "face"): ref_spec(("face",), hint="點選要包覆的圓柱面、圓錐面或平面（平面＝正投影）"),
         ("split_line", "sketch"): ref_spec(("sketch",), id_kind="sketch", hint="選取要投影的草圖（線或封閉輪廓）"),
         ("split_line", "faces"): ref_spec(("face",), multi=True, hint="選填：只分割這些面（省略＝投影碰到的所有面）"),
     }

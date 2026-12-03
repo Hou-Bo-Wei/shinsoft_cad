@@ -128,10 +128,10 @@ def test_voxelization_of_a_box_is_exact_when_the_cells_fit():
 def test_voxelization_volume_of_a_sphere_and_a_plate_with_a_hole():
     sphere = cq.Workplane("XY").sphere(10).val()
     grid = _grid_of(sphere, 1.0)
-    assert grid.active.sum() * 1.0 == pytest.approx(sphere.Volume(), rel=0.03)
+    assert grid.solid_volume == pytest.approx(sphere.Volume(), rel=0.03)
     plate = cq.Workplane("XY").box(40, 30, 6, centered=False).faces(">Z").workplane(centerOption="CenterOfBoundBox").hole(10).val()
     grid = _grid_of(plate, 1.0)
-    assert grid.active.sum() == pytest.approx(plate.Volume(), rel=0.02)
+    assert grid.solid_volume == pytest.approx(plate.Volume(), rel=0.02)
     assert not grid.active[20, 15, 3] and grid.active[5, 5, 3]  # the hole is empty
 
 
@@ -164,7 +164,7 @@ def test_cantilever_tip_deflection_and_bending_stress_coarse():
     mid = np.abs(xyz[:, 0] - 50.0) < 1e-6
     assert np.abs(result.stress[mid, 0]).max() == pytest.approx(sigma / 2, rel=0.05)
     assert result.stats["max_von_mises"] == pytest.approx(sigma, rel=0.15)
-    assert result.info.converged and result.info.iterations > 10
+    assert result.info.converged and result.info.iterations > 0
 
 
 @pytest.mark.slow

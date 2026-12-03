@@ -632,6 +632,10 @@ class Assembly:
     display_states: dict[str, Any] = field(default_factory=dict)
     #: 動作研究 keyframes (stored only when there are some); see ``assembly/keyframes.py``.
     timeline: MotionTimeline = field(default_factory=MotionTimeline)
+    #: SpeedPak of this assembly when it is used as a subassembly (see ``speedpak``): raw dict, stored only when built.
+    speedpak: dict[str, Any] = field(default_factory=dict)
+    #: Revision tokens of the part files the assembly's commands rewrote (see ``filesnap``); what makes their undo work.
+    file_revs: dict[str, str] = field(default_factory=dict)
 
     def feature(self, feature_id: str) -> AsmFeature:
         for f in self.features:
@@ -691,6 +695,10 @@ class Assembly:
             data["display_states"] = copy.deepcopy(self.display_states)
         if not self.timeline.is_empty():
             data["motion"] = self.timeline.to_dict()
+        if self.speedpak:
+            data["speedpak"] = copy.deepcopy(self.speedpak)
+        if self.file_revs:
+            data["file_revs"] = dict(self.file_revs)
         return data
 
     @classmethod
@@ -727,6 +735,11 @@ class Assembly:
                 raise ValueError(f"組合件的 {key} 必須是物件")
             setattr(out, key, copy.deepcopy(raw))
         out.timeline = MotionTimeline.from_dict(d.get("motion"))
+        for key in ("speedpak", "file_revs"):
+            raw = d.get(key, {})
+            if not isinstance(raw, dict):
+                raise ValueError(f"組合件的 {key} 必須是物件")
+            setattr(out, key, copy.deepcopy(raw))
         ids = [
             x.id
             for x in (

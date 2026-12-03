@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any
 import cadquery
 import numpy as np
 
-from shincad.assembly import nested
+from shincad.assembly import ext_faces, filesnap, nested
 from shincad.assembly import poses as P
-from shincad.assembly.commands import _assembly, _component
+from shincad.assembly.commands import _assembly, _commit, _component
 from shincad.assembly.library import library
 from shincad.assembly.model import Assembly
 from shincad.core.commands import CommandError, CommandRegistry, CommandSpec, DuplicateCommandError
@@ -232,12 +232,45 @@ def update_part(session: Any, part_id: str, assembly: Assembly, owner_id: str, *
             if entry["id"] == item["id"]:
                 entry["source"] = new
         changes.append(RefChange(feature.id, feature.name, item["id"], state, new))
+    face_edits = _follow_faces(part, assembly, owner_id, changes, edits)
     if apply:
-        for feature_id, sketch in edits.items():
-            result = session.execute("feature_edit", {"part_id": part_id, "feature_id": feature_id, "params": {"sketch": sketch}})
+        for feature_id in dict.fromkeys([*edits, *face_edits]):
+            params: dict[str, Any] = {}
+            if feature_id in edits:
+                params["sketch"] = edits[feature_id]
+            params.update(face_edits.get(feature_id, {}))
+            result = session.execute("feature_edit", {"part_id": part_id, "feature_id": feature_id, "params": params})
             if not result.ok:
                 raise ExtRefError(result.message)
     return changes
+
+
+def _follow_faces(part: Any, assembly: Assembly, owner_id: str, changes: list[RefChange], sketches: dict[str, dict]) -> dict[str, dict]:
+    """Recompute the face references (sketch on a face of another component, plane offset from one); the new
+    parameters per feature. A sketch that follows also gets its stored plane moved (into ``sketches``)."""
+    out: dict[str, dict] = {}
+    for feature, slot, ref in ext_faces.list_face_refs(part):
+        if ref.get("locked") or ref.get("detached"):
+            changes.append(RefChange(feature.id, feature.name, slot, "locked" if ref.get("locked") else "kept_broken", ref))
+            continue
+        fresh = ext_faces.refresh_face_source(assembly, owner_id, ref)
+        if fresh is None:
+            if ref.get("broken"):
+                changes.append(RefChange(feature.id, feature.name, slot, "kept_broken", ref))
+                continue
+            new, state = {**ref, "broken": True}, "broken"
+        else:
+            fresh.pop("broken", None)
+            if ext_faces.frame_matches(fresh["frame"], ref["frame"]) and not ref.get("broken"):
+                changes.append(RefChange(feature.id, feature.name, slot, "unchanged", ref))
+                continue
+            new, state = fresh, "moved"
+        out.setdefault(feature.id, {})[slot] = new
+        if feature.type == "sketch" and state == "moved":
+            sketch = sketches.setdefault(feature.id, copy.deepcopy(feature.params["sketch"]))
+            sketch["plane"] = {k: list(v) for k, v in new["frame"].items()}
+        changes.append(RefChange(feature.id, feature.name, slot, state, new))
+    return out
 
 
 # -- commands on the part files -------------------------------------------------------------------------------
@@ -250,17 +283,19 @@ def _part_path(assembly: Assembly, component_id: str) -> tuple[Any, Path]:
     return record, Path(record.part_path)
 
 
-def _with_part_file(path: Path, work):  # type: ignore[no-untyped-def]
-    """Load the part file, run ``work(session, part)``, save when it reports a change (``(result, changed)``)."""
+def _with_part_file(document: "Document", assembly: Assembly, path: Path, work):  # type: ignore[no-untyped-def]
+    """Load the part file, run ``work(session, part)``, save when it reports a change (``(result, changed)``).
+
+    The file is written through ``filesnap`` so the assembly's undo brings it back; the caller commits ``assembly``.
+    """
     from shincad.core.fileio import load_document, save_document
     from shincad.core.session import Session
 
-    document = load_document(path)
-    session = Session(document)
-    result, changed = work(session, document.parts[0])
+    part_document = load_document(path)
+    session = Session(part_document)
+    result, changed = work(session, part_document.parts[0])
     if changed:
-        save_document(document, path)
-        library.invalidate(path)
+        filesnap.write_file(document, assembly, path, lambda target: save_document(part_document, target))
     return result
 
 
@@ -294,6 +329,16 @@ def _cmd_ext_ref_list(document: "Document", params: dict) -> dict:
                 "entity_id": item["id"], "source_component": source.get("component"), "source_name": source.get("component_name"),
                 "local": source.get("local"), "state": state,
             })
+        for feature, slot, ref in ext_faces.list_face_refs(part):
+            fresh = None if ref.get("locked") or ref.get("broken") or ref.get("detached") else ext_faces.refresh_face_source(assembly, component.id, ref)
+            state = "locked" if ref.get("locked") else "broken" if ref.get("broken") or ref.get("detached") or fresh is None else (
+                "out_of_date" if not ext_faces.frame_matches(fresh["frame"], ref["frame"]) else "ok"
+            )
+            out.append({
+                "owner": component.id, "owner_name": component.name, "feature_id": feature.id, "sketch": feature.name,
+                "entity_id": slot, "source_component": ref.get("component"), "source_name": ref.get("component_name"),
+                "local": "face", "state": state, "feature_type": feature.type,
+            })
     return {"references": out}
 
 
@@ -310,16 +355,29 @@ def _cmd_ext_ref_update(document: "Document", params: dict) -> dict:
             found = update_part(session, part.id, assembly, owner)
             return found, any(c.state in ("moved", "broken") for c in found)
 
-        changes.extend(_change_dict(c, owner) for c in _with_part_file(path, work))
+        changes.extend(_change_dict(c, owner) for c in _with_part_file(document, assembly, path, work))
+    if any(c["state"] in ("moved", "broken") for c in changes):
+        _commit(document, assembly)
     return {"updated": sum(1 for c in changes if c["state"] in ("moved", "broken")), "changes": changes}
 
 
-def _edit_ref(document: "Document", params: dict, fn):  # type: ignore[no-untyped-def]
+def _edit_ref(document: "Document", params: dict, fn, face_fn=None):  # type: ignore[no-untyped-def]
+    """Edit one external reference of an owner's part file: an edge reference of a sketch (``fn(sketch, entry)``) or
+    a face reference (``face_fn(feature, slot, ref)`` returns the new parameters of the feature)."""
     assembly = _assembly(document)
     record, path = _part_path(assembly, params["owner"])
 
     def work(session, part):  # type: ignore[no-untyped-def]
         feature = next((f for f in part.features if f.id == params["feature_id"]), None)
+        slot = ext_faces.SLOTS.get(feature.type) if feature is not None else None
+        if feature is not None and slot == params["entity_id"] and isinstance(feature.params.get(slot), dict) and feature.params[slot].get("kind") == ext_faces.KIND:
+            if face_fn is None:
+                raise CommandError("這個動作不適用於面的外部參考")
+            result, new_params = face_fn(feature, slot, copy.deepcopy(feature.params[slot]))
+            res = session.execute("feature_edit", {"part_id": part.id, "feature_id": feature.id, "params": new_params})
+            if not res.ok:
+                raise CommandError(res.message)
+            return result, True
         if feature is None or feature.type != "sketch":
             raise CommandError(f"零件「{record.name}」沒有草圖特徵 '{params['feature_id']}'")
         sketch = copy.deepcopy(feature.params["sketch"])
@@ -332,7 +390,9 @@ def _edit_ref(document: "Document", params: dict, fn):  # type: ignore[no-untype
             raise CommandError(res.message)
         return result, True
 
-    return _with_part_file(path, work)
+    result = _with_part_file(document, assembly, path, work)
+    _commit(document, assembly)
+    return result
 
 
 def _cmd_ext_ref_lock(document: "Document", params: dict) -> dict:
@@ -345,7 +405,14 @@ def _cmd_ext_ref_lock(document: "Document", params: dict) -> dict:
             entry["source"].pop("locked", None)
         return {"locked": locked}
 
-    return _edit_ref(document, params, fn)
+    def face_fn(feature, slot, ref):  # type: ignore[no-untyped-def]
+        if locked:
+            ref["locked"] = True
+        else:
+            ref.pop("locked", None)
+        return {"locked": locked}, {slot: ref}
+
+    return _edit_ref(document, params, fn, face_fn)
 
 
 def _cmd_ext_ref_break(document: "Document", params: dict) -> dict:
@@ -355,7 +422,15 @@ def _cmd_ext_ref_break(document: "Document", params: dict) -> dict:
             del sketch["externals"]
         return {"broken": params["entity_id"]}
 
-    return _edit_ref(document, params, fn)
+    def face_fn(feature, slot, ref):  # type: ignore[no-untyped-def]
+        if feature.type == "sketch":  # the sketch keeps its plane as an ordinary plane
+            sketch = copy.deepcopy(feature.params["sketch"])
+            sketch["plane"] = {k: list(v) for k, v in ref["frame"].items()}
+            return {"broken": params["entity_id"]}, {"sketch": sketch, "face_ref": None}
+        ref["detached"] = True  # a plane feature needs its base: it stays where it is, nothing drives it any more
+        return {"broken": params["entity_id"]}, {slot: ref}
+
+    return _edit_ref(document, params, fn, face_fn)
 
 
 def _cmd_ext_ref_add(document: "Document", params: dict) -> dict:
@@ -385,13 +460,39 @@ def _cmd_ext_ref_add(document: "Document", params: dict) -> dict:
             raise CommandError(res.message)
         return {"sketch": feature.name, "entity_id": entity}, True
 
-    return _with_part_file(path, work)
+    result = _with_part_file(document, assembly, path, work)
+    _commit(document, assembly)
+    return result
+
+
+def _cmd_ext_ref_add_face(document: "Document", params: dict) -> dict:
+    """A sketch on a face of another component, or a plane offset from it (in the owner's part file)."""
+    assembly = _assembly(document)
+    record, path = _part_path(assembly, params["owner"])
+    try:
+        ref = ext_faces.make_face_source(assembly, params["owner"], params["source_component"], params["face"])
+    except (ext_faces.FaceRefError, KeyError) as exc:
+        raise CommandError(str(exc.args[0] if isinstance(exc, KeyError) else exc)) from None
+    as_plane = params["as"] == "offset_plane"
+    offset = float(params.get("offset", 0.0))
+    if as_plane and offset < 0:
+        raise CommandError("偏移距離不可為負數（要朝反側請勾反向 flip）")
+
+    def work(session, part):  # type: ignore[no-untyped-def]
+        try:
+            return ext_faces.add_face_feature(session, part, ref, params["as"], offset, bool(params.get("flip")), params.get("name", "")), True
+        except ext_faces.FaceRefError as exc:
+            raise CommandError(str(exc)) from None
+
+    result = _with_part_file(document, assembly, path, work)
+    _commit(document, assembly)
+    return result
 
 
 _OWNER = {"type": "string", "description": "擁有草圖的零組件 id（編輯它的零件檔）"}
 _REF_ID = {
     "owner": _OWNER, "feature_id": {"type": "string", "description": "草圖特徵 id"},
-    "entity_id": {"type": "string", "description": "草圖裡外部參考圖元的 id（ext_ref_list 列出）"},
+    "entity_id": {"type": "string", "description": "草圖裡外部參考圖元的 id（ext_ref_list 列出）；面的外部參考填 face_ref（草圖）或 base（基準面）"},
 }
 
 
@@ -450,6 +551,30 @@ def register_commands(registry: CommandRegistry) -> None:
                 "required": ["owner", "sketch", "source_component", "local", "index"],
             },
             handler=_cmd_ext_ref_add, assembly_only=True,
+        ),
+        CommandSpec(
+            name="ext_ref_add_face",
+            description=(
+                "外部參考到另一個零組件的「面」（上而下設計）：在零組件 owner 的零件檔裡，以 source_component 的平面 face（面編號）建立"
+                "一張面上的草圖（as=sketch，草圖的平面跟著那個面）或一個從那個面偏移 offset mm 的基準面（as=offset_plane）。"
+                "來源零組件移動或改變後，用 ext_ref_update 更新；也可以 ext_ref_lock 鎖定、ext_ref_break 中斷（entity_id 填 ext_ref_list 回報的 face_ref 或 base）。"
+                "會改寫零件檔，但可以用組合件的復原還原。"
+            ),
+            label="加入面的外部參考",
+            schema={
+                "type": "object",
+                "properties": {
+                    "owner": {"type": "string", "description": "擁有新草圖／基準面的零組件 id（編輯它的零件檔）"},
+                    "source_component": {"type": "string", "description": "被參考的零組件 id"},
+                    "face": {"type": "integer", "minimum": 0, "description": "來源零件的面編號（必須是平面）"},
+                    "as": {"type": "string", "enum": ["sketch", "offset_plane"], "default": "sketch", "description": "sketch＝面上的草圖；offset_plane＝從面偏移的基準面"},
+                    "offset": {"type": "number", "default": 0, "description": "as=offset_plane 的偏移距離 (mm，沿面的法向)"},
+                    "flip": {"type": "boolean", "default": False, "description": "偏移朝法向反側"},
+                    "name": {"type": "string", "description": "新特徵的名稱（選填）"},
+                },
+                "required": ["owner", "source_component", "face"],
+            },
+            handler=_cmd_ext_ref_add_face, assembly_only=True,
         ),
     ]
     for spec in specs:

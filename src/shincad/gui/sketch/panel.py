@@ -96,6 +96,10 @@ class SketchPanel(QWidget):
     spline_closed_toggled = Signal(str, bool)
     #: A field of the text form was changed: (text id, key, new value).
     text_edited = Signal(str, str, object)
+    #: A field of the block instance form was changed: (instance id, "angle" or "scale", new value).
+    instance_edited = Signal(str, str, float)
+    #: A button of the block instance form was pressed: (instance id, "edit" or "explode").
+    instance_action = Signal(str, str)
     #: The ✓ / ✗ at the top of the property manager.
     confirm_requested = Signal()
     cancel_requested = Signal()
@@ -172,6 +176,7 @@ class SketchPanel(QWidget):
         self.sketch_provider: Callable[[], Sketch | None] = lambda: None
 
         self._build_text_form(layout)
+        self._build_instance_form(layout)
 
         self.title_label = QLabel("加入限制條件")
         layout.addWidget(self.title_label)
@@ -182,6 +187,61 @@ class SketchPanel(QWidget):
         self.list.setIconSize(QSize(24, 24))
         self.list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list, 1)
+
+    # -- block instance form -------------------------------------------------------------------
+
+    def _build_instance_form(self, layout: QVBoxLayout) -> None:
+        """The form of a block instance: its rotation and scale (editable after the insert) and the block's buttons."""
+        self.instance_box = QGroupBox("區塊實例")
+        form = QFormLayout(self.instance_box)
+        self.instance_label = QLabel("")
+        self.instance_angle = self._text_spin(QDoubleSpinBox(), -3600.0, 3600.0, 3, " °")
+        self.instance_angle.setObjectName("instance_angle")
+        self.instance_scale = self._text_spin(QDoubleSpinBox(), 0.001, 1000.0, 4, " ×")
+        self.instance_scale.setObjectName("instance_scale")
+        self.instance_edit_button = QPushButton("編輯區塊")
+        self.instance_explode_button = QPushButton("分解區塊")
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.instance_edit_button)
+        buttons.addWidget(self.instance_explode_button)
+        form.addRow("區塊", self.instance_label)
+        form.addRow("旋轉角度", self.instance_angle)
+        form.addRow("縮放比例", self.instance_scale)
+        form.addRow(buttons)
+        self.instance_box.setVisible(False)
+        layout.addWidget(self.instance_box)
+        self._instance_id: str | None = None
+        self._filling_instance = False
+        self.instance_angle.editingFinished.connect(lambda: self._emit_instance("angle", self.instance_angle.value()))
+        self.instance_scale.editingFinished.connect(lambda: self._emit_instance("scale", self.instance_scale.value()))
+        self.instance_edit_button.clicked.connect(lambda: self._instance_button("edit"))
+        self.instance_explode_button.clicked.connect(lambda: self._instance_button("explode"))
+
+    def _emit_instance(self, key: str, value: float) -> None:
+        if self._filling_instance or self._instance_id is None:
+            return
+        self.instance_edited.emit(self._instance_id, key, float(value))
+
+    def _instance_button(self, key: str) -> None:
+        if self._instance_id is not None:
+            self.instance_action.emit(self._instance_id, key)
+
+    def set_instance(self, inst_id: str | None, values: dict | None = None) -> None:
+        """Show the form of block instance ``inst_id`` (``values``: name, angle, scale); None hides it."""
+        if inst_id is None:
+            self._instance_id = None
+            self.instance_box.setVisible(False)
+            return
+        values = values or {}
+        self._filling_instance = True
+        try:
+            self._instance_id = inst_id
+            self.instance_label.setText(str(values.get("name", inst_id)))
+            self.instance_angle.setValue(float(values.get("angle", 0.0)))
+            self.instance_scale.setValue(float(values.get("scale", 1.0)))
+            self.instance_box.setVisible(True)
+        finally:
+            self._filling_instance = False
 
     # -- text form -----------------------------------------------------------------------------
 

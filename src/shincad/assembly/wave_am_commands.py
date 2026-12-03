@@ -275,3 +275,6 @@ def register_wave_am_commands(registry: CommandRegistry) -> None:
     smart_mates.register_commands(registry)
     ext_refs.register_commands(registry)
     in_context.register_commands(registry)
+    from shincad.assembly.wave_aq_commands import register_wave_aq_commands
+
+    register_wave_aq_commands(registry)

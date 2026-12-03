@@ -162,9 +162,15 @@ def _frame_from_resolved(data: dict) -> PlaneFrame:
 
 def resolve_plane_ref(ctx: BuildContext, ref: object, what: str = "平面參照") -> PlaneFrame:
     """Frame of a plane reference (see the module docstring); FeatureError when it fails."""
-    ref = _check_ref(ctx, ref, ("datum", "face", "plane_feature"), what)
+    ref = _check_ref(ctx, ref, ("datum", "face", "plane_feature", "asm_face"), what)
     kind = ref["kind"]
     try:
+        if kind == "asm_face":  # a face of another component of the assembly; its frame is kept up to date by the assembly
+            frame = ref.get("frame")
+            try:
+                return PlaneFrame(tuple(frame["origin"]), tuple(frame["x_dir"]), tuple(frame["y_dir"]))  # type: ignore[index,arg-type]
+            except (KeyError, TypeError):
+                raise _fail(ctx, f"{what}（其他零組件的面）沒有位置資料") from None
         if kind == "datum":
             return refs.standard_plane_frame(ref.get("name"))
         if kind == "face":
@@ -342,6 +348,9 @@ def describe_reference(ref: object, feature_name: Callable[[str], str] | None = 
             if not detail and selector.get("filters"):
                 detail = str(next(iter(selector["filters"][0].values())))
         return f"{label}（{detail}）" if detail else label
+    if kind == "asm_face":
+        state = "（已鎖定）" if ref.get("locked") else "（已中斷）" if ref.get("broken") or ref.get("detached") else ""
+        return f"零組件「{ref.get('component_name') or ref.get('component')}」的面{state}"
     if kind in ("vertex", "point"):
         xyz = ref.get("near") if kind == "vertex" else ref.get("xyz")
         try:

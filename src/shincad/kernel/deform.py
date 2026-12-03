@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 
 import cadquery
+import numpy as np
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepBuilderAPI import BRepBuilderAPI_GTransform, BRepBuilderAPI_NurbsConvert, BRepBuilderAPI_Transform
@@ -41,8 +42,18 @@ _DIVISION_MM = 1.0
 # -- scale ---------------------------------------------------------------------------------------------------
 
 
-def scale_shape(shape: cadquery.Shape, factors: Vec3, center: Vec3) -> cadquery.Shape:
-    """Scale ``shape`` by ``factors`` along x, y, z about ``center`` (one factor for all three = uniform)."""
+def scale_shape(
+    shape: cadquery.Shape,
+    factors: Vec3,
+    center: Vec3,
+    axes: tuple[Vec3, Vec3, Vec3] | None = None,
+) -> cadquery.Shape:
+    """Scale ``shape`` by ``factors`` along x, y, z about ``center`` (one factor for all three = uniform).
+
+    ``axes`` = three orthonormal directions of a coordinate system at ``center``: the factors then apply along
+    those directions instead of the global axes (only matters for non-uniform factors). This is the one scaling
+    routine shared by the ``scale`` and ``shrink`` features.
+    """
     for f in factors:
         if not math.isfinite(f) or not _MIN_SCALE <= f <= _MAX_SCALE:
             raise KernelError(f"縮放比例必須在 {_MIN_SCALE:g} 到 {_MAX_SCALE:g} 之間，目前為 {f!r}")
@@ -53,10 +64,13 @@ def scale_shape(shape: cadquery.Shape, factors: Vec3, center: Vec3) -> cadquery.
         builder.Build()
         result = cadquery.Shape.cast(builder.Shape())
     else:
-        # x' = f * (x - c) + c  as a general (non-rigid) transformation
+        # x' = A (x - c) + c with A = R diag(f) R^T  (R's columns = the coordinate system's axes)
+        rot = np.eye(3) if axes is None else np.array(axes, dtype=float).T
+        a = rot @ np.diag([float(f) for f in factors]) @ rot.T
         gt = gp_GTrsf()
-        gt.SetVectorialPart(gp_Mat(factors[0], 0, 0, 0, factors[1], 0, 0, 0, factors[2]))
-        gt.SetTranslationPart(gp_XYZ(*(center[i] * (1.0 - factors[i]) for i in range(3))))
+        gt.SetVectorialPart(gp_Mat(*[float(a[i, j]) for i in range(3) for j in range(3)]))
+        c = np.array(center, dtype=float)
+        gt.SetTranslationPart(gp_XYZ(*[float(v) for v in (c - a @ c)]))
         builder = BRepBuilderAPI_GTransform(shape.wrapped, gt, True)
         builder.Build()
         if not builder.IsDone():
@@ -120,6 +134,26 @@ def _move_poles(poles: list[tuple[int, int | None, gp_Pnt]], setter, tr, inv, be
         setter(i, q) if j is None else setter(i, j, q)
 
 
+def _radius_check(box, h_idx: int, start: float, end: float, neutral: float, angle: float) -> str:  # type: ignore[no-untyped-def]
+    """Raise when the material would reach through the bend centre; otherwise return a hint for later failures."""
+    lo, hi = (box.xmin, box.ymin, box.zmin)[h_idx], (box.xmax, box.ymax, box.zmax)[h_idx]
+    alpha = math.radians(abs(angle))
+    radius = (end - start) / alpha
+    inner = (hi - neutral) if angle > 0 else (neutral - lo)  # material on the side the part curls toward
+    thickness = hi - lo
+    min_length = alpha * max(inner, 0.0)
+    detail = (
+        f"彎曲半徑（區域長度 {end - start:.2f} mm ÷ 角度 {abs(angle):g}° ＝ {radius:.2f} mm）"
+        f"{'小於' if radius <= inner else '太接近'}材料從中性層往彎曲內側的厚度 {max(inner, 0.0):.2f} mm（零件在彎曲方向總厚 {thickness:.2f} mm）"
+    )
+    fix = f"請把彎曲區域加長到至少 {min_length * 1.1 + 0.01:.2f} mm、減小彎曲角度，或把中性層移到彎曲內側以外"
+    if inner > 0.0 and radius <= inner * 1.0000001:
+        raise KernelError(f"{detail}，材料會穿過彎曲中心而自相交。{fix}")
+    if inner > 0.0 and radius < 1.2 * inner:
+        return f"{detail}。{fix}"
+    return f"（彎曲半徑 {radius:.2f} mm，零件厚度 {thickness:.2f} mm；若失敗請加長彎曲區域或減小角度）"
+
+
 def bend_shape(shape: cadquery.Shape, axis: str, bend_axis: str, start: float, end: float, angle: float, neutral: float) -> cadquery.Shape:
     """Bend ``shape`` between the planes ``axis = start`` and ``axis = end`` by ``angle`` degrees toward ``bend_axis``.
 
@@ -136,6 +170,7 @@ def bend_shape(shape: cadquery.Shape, axis: str, bend_axis: str, start: float, e
     mapping = _Bend(s_idx, h_idx, start, end, neutral, angle)
     before = measure_volume(shape).value
     box = shape.BoundingBox()
+    hint = _radius_check(box, h_idx, start, end, neutral, angle)
     reach = max(box.DiagonalLength, 1.0)
     converted = BRepBuilderAPI_NurbsConvert(shape.wrapped, True)
     converted.Build()
@@ -206,8 +241,8 @@ def bend_shape(shape: cadquery.Shape, axis: str, bend_axis: str, start: float, e
     fixer.Perform()
     result = cadquery.Shape.cast(fixer.Shape())
     if not result.isValid() or not result.Solids():
-        raise KernelError("彎曲後的實體無效（彎曲半徑可能小於零件的厚度，請減小角度或加長彎曲區域）")
+        raise KernelError(f"彎曲後的實體無效。{hint}")
     after = measure_volume(result).value
     if abs(after - before) > 0.02 * before + 1e-6:
-        raise KernelError("彎曲後的體積與原來相差太多（彎曲半徑可能太小，請減小角度或加長彎曲區域）")
+        raise KernelError(f"彎曲後的體積與原來相差太多。{hint}")
     return result

@@ -43,6 +43,7 @@ FORMING_LABELS = {
     "rib": "壓筋",
     "extruded_hole": "抽牙孔",
     "lance": "卡榫",
+    "custom": "自訂成形工具",
 }
 
 _NUMBER = {"type": ["number", "string"]}
@@ -59,14 +60,15 @@ _SCHEMA: dict = {
         },
         "tool": {
             "type": "string",
-            "enum": list(forming.FORMING_TOOLS),
+            "enum": list(forming.ALL_TOOLS),
             "default": "dimple",
             "description": (
                 "成形工具種類：louver＝百葉窗（切一道槽、板厚的片翹起 angle 度，用 length、width、angle）；"
                 "dimple＝凸點（球冠形，用 diameter、height，高度不可超過半徑）；"
                 "rib＝壓筋（長圓形的凸起，兩端封閉，用 length、width、height）；"
                 "extruded_hole＝抽牙孔／沖孔（孔邊拉出一圈管狀的壁，用 diameter＝孔徑、height＝壁高）；"
-                "lance＝卡榫（拱橋形的帶狀凸起，兩端切開，用 length＝橋長、width＝橋寬、height）"
+                "lance＝卡榫（拱橋形的帶狀凸起，兩端切開，用 length＝橋長、width＝橋寬、height）；"
+                "custom＝自訂成形工具（由另一個零件做成，用 tool_data／tool_faces／tool_frame；建議用 forming_tool_from_part 指令建立）"
             ),
         },
         "position": {
@@ -100,6 +102,23 @@ _SCHEMA: dict = {
             "default": 15,
             "description": "rib／lance 壁面的傾斜角（度，0 = 垂直，預設 15）；" + _NUMBER_TEXT,
         },
+        "tool_data": {
+            "type": "string",
+            "description": "tool=custom：工具本體（來源零件的實體）的 BREP 壓縮文字，由 forming_tool_from_part 指令填入，不要手寫",
+        },
+        "tool_faces": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "tool=custom：工具本體上的移除面（保持開口的面，停止面一律開口），面參照 {\"kind\": \"face\", \"selector\": ...}（選取器對 tool_data 的本體解析）",
+        },
+        "tool_frame": {
+            "type": "object",
+            "description": (
+                "tool=custom：定位草圖的座標系 {\"origin\": [x,y,z], \"x_dir\": [x,y,z], \"normal\": [x,y,z]}（來源零件座標）："
+                "它所在的平面就是鈑金表面，本體要朝法向那一側長出去；省略＝來源零件自己的原點平面（上視，+Z）"
+            ),
+        },
+        "tool_name": {"type": "string", "description": "tool=custom：來源零件的名稱（僅顯示用）"},
     },
     "required": ["face", "tool"],
     "additionalProperties": False,
@@ -119,6 +138,32 @@ def _position(ctx: BuildContext) -> tuple[float, float, float] | None:
     return values[0], values[1], values[2]
 
 
+def _custom_tool(ctx: BuildContext) -> forming.CustomTool:
+    from shincad.kernel import imported
+
+    params = ctx.feature.params
+    name = ctx.feature.name
+    data = params.get("tool_data")
+    if not isinstance(data, str) or not data:
+        raise FeatureError(f"特徵 {name!r}：自訂成形工具需要 tool_data（請用 forming_tool_from_part 從零件建立）")
+    try:
+        body = imported.unpack_shape(data)
+    except KernelError as exc:
+        raise FeatureError(f"特徵 {name!r}：自訂成形工具的本體無法讀取：{exc}") from None
+    remove: list[int] = []
+    for ref in params.get("tool_faces") or []:
+        try:
+            remove.append(refs.resolve_face_reference(body, ref.get("selector")))
+        except (StaleReferenceError, AttributeError) as exc:
+            raise FeatureError(f"特徵 {name!r}：自訂成形工具的移除面失效：{exc}") from None
+    frame = params.get("tool_frame")
+    try:
+        parsed = None if frame is None else tuple(tuple(float(c) for c in frame[key]) for key in ("origin", "x_dir", "normal"))
+    except (KeyError, TypeError, ValueError):
+        raise FeatureError(f"特徵 {name!r}：tool_frame 必須有 origin、x_dir、normal 三個向量") from None
+    return forming.CustomTool(body, parsed, remove)  # type: ignore[arg-type]
+
+
 def _build_forming_tool(ctx: BuildContext) -> object:
     ctx = _build_context(ctx, _SCHEMA)
     name = ctx.feature.name
@@ -133,7 +178,8 @@ def _build_forming_tool(ctx: BuildContext) -> object:
         face_index = refs.resolve_face_reference(shape, ref.get("selector"))
     except StaleReferenceError as exc:
         raise FeatureError(f"特徵 {name!r} 的面參照失效：{exc}") from None
-    tool = ctx.choice("tool", forming.FORMING_TOOLS, "dimple")
+    tool = ctx.choice("tool", forming.ALL_TOOLS, "dimple")
+    custom = _custom_tool(ctx) if tool == forming.CUSTOM_TOOL else None
     try:
         result, info = forming.apply_forming(
             shape,
@@ -149,6 +195,7 @@ def _build_forming_tool(ctx: BuildContext) -> object:
             angle=ctx.num("angle"),
             diameter=ctx.num("diameter"),
             taper=ctx.num("wall_angle"),
+            custom=custom,
         )
     except KernelError as exc:
         raise FeatureError(f"特徵 {name!r}：{exc}") from None
@@ -176,7 +223,8 @@ _TYPE = FeatureType(
         "成形工具（鈑金）：在鈑金的平面上壓出 louver 百葉窗、dimple 凸點、rib 壓筋、extruded_hole 抽牙孔、lance 卡榫。"
         "face 是要壓的鈑金表面，position 是工具中心 [x,y,z]（省略＝面中心），rotation 繞面法線旋轉，flip 往另一側壓。"
         "各工具的尺寸：louver 用 length／width／angle；dimple 用 diameter／height；rib 用 length／width／height／wall_angle；"
-        "extruded_hole 用 diameter／height；lance 用 length／width／height／wall_angle。工具必須整個落在所選的面內。"
+        "extruded_hole 用 diameter／height；lance 用 length／width／height／wall_angle；custom＝由另一個零件做成的自訂工具"
+        "（工具本體站在定位草圖的平面上、可指定移除面，用 forming_tool_from_part 指令建立）。工具必須整個落在所選的面內。"
         "展平圖樣不會把成形處展平，只在平板上畫出它的外形輪廓與中心標記（DXF 的 FORMING 圖層）。板厚取自鈑金特徵。"
     ),
     label_for=lambda params: FORMING_LABELS.get(str(params.get("tool", "")), "成形工具"),

@@ -1,4 +1,7 @@
-"""Keyframe motion study: component poses at key times, interpolated in between (no mates are solved, gravity-free).
+"""Keyframe motion study: component poses at key times, interpolated in between (gravity-free).
+
+With ``solve_mates`` the components that are keyed to move drive the assembly solver and the others follow their mates
+(see ``motion_solve``); without it every pose is interpolated and no mate is looked at.
 
 A pose is a 4x4 rigid transform. Positions are interpolated linearly, rotations by quaternion slerp; the 平順 setting
 eases in and out of every segment. Data is plain JSON so it lives in ``Document.assembly_data["motion"]`` (undoable).
@@ -120,9 +123,11 @@ class Keyframe:
 class MotionTimeline:
     keys: list[Keyframe] = field(default_factory=list)
     interpolation: str = "linear"
+    #: solve the mates at every time instead of only interpolating the poses
+    solve_mates: bool = False
 
     def is_empty(self) -> bool:
-        return not self.keys and self.interpolation == "linear"
+        return not self.keys and self.interpolation == "linear" and not self.solve_mates
 
     @property
     def duration(self) -> float:
@@ -148,6 +153,8 @@ class MotionTimeline:
         data: dict[str, Any] = {"keys": [k.to_dict() for k in self.sorted_keys()]}
         if self.interpolation != "linear":
             data["interpolation"] = self.interpolation
+        if self.solve_mates:
+            data["solve_mates"] = True
         return data
 
     @classmethod
@@ -162,7 +169,7 @@ class MotionTimeline:
         keys = [Keyframe.from_dict(k) for k in d.get("keys", [])]
         if len({k.id for k in keys}) != len(keys):
             raise ValueError("時間軸內有重複的關鍵影格 id")
-        return cls(keys, interpolation)
+        return cls(keys, interpolation, bool(d.get("solve_mates", False)))
 
 
 def pose_at(timeline: MotionTimeline, t: float) -> dict[str, np.ndarray]:

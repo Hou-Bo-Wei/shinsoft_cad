@@ -163,9 +163,15 @@ def _make_ref(assembly: Assembly, shapes: dict, spec: dict) -> MateRef:
     if record is not None and component_id in nested.flexible_ids(assembly) and spec.get("kind") in ("face", "edge", "vertex"):
         raise CommandError("彈性子組合件本身沒有幾何，請改選它裡面的零組件（例如 comp3/comp1）的面、邊或頂點")
     try:
-        return make_ref(shape, component_id, spec, datums)
+        ref = make_ref(shape, component_id, spec, datums)
     except MateReferenceError as exc:
         raise CommandError(str(exc)) from None
+    from shincad.assembly import speedpak
+
+    reason = speedpak.check_ref(assembly, ref)  # a SpeedPak subassembly mates to the faces it keeps only
+    if reason:
+        raise CommandError(reason)
+    return ref
 
 
 def _placement_offset(assembly: Assembly, shape: Any, shapes: dict) -> float:
@@ -729,7 +735,13 @@ def _schema(*required: str, **properties: dict) -> dict:
 _POSE_PROPERTIES = {
     "position": {**_VECTOR3, "description": "零組件原點在組合件座標的位置 [x, y, z]（mm）"},
     "rotation": {**_VECTOR3, "description": "繞 X、Y、Z 軸的旋轉角 [rx, ry, rz]（度）"},
-    "transform": {"type": "array", "description": "4×4 變換矩陣（進階；給了就忽略 position／rotation）"},
+    "transform": {
+        "type": "array",
+        "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+        "minItems": 4,
+        "maxItems": 4,
+        "description": "4×4 變換矩陣（4 列、每列 4 個數字；進階；給了就忽略 position／rotation）",
+    },
 }
 
 

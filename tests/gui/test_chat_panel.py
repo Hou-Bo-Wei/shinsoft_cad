@@ -424,3 +424,22 @@ def test_enter_sends_and_shift_enter_makes_a_newline(env):
     assert panel.busy
     finish(panel)
     assert dict(panel.transcript())["user"] == "第一行\n第二行"
+
+
+# -- lazy tool set (Wave AO) ----------------------------------------------------------------------------
+
+
+def test_the_panel_offers_core_tools_and_enables_a_category_through_more_tools(env):
+    controller, _, panel = env
+    client = StreamingClient(
+        tools_reply(call("more_tools", {"category": "sheet_metal"})),
+        tools_reply(call("model_state", {})),
+        text_reply("好了"),
+    )
+    send(panel, client)
+    finish(panel)
+    assert panel._assistant.toolset.lazy
+    sent = [{t["function"]["name"] for t in request["tools"]} for request in client.requests]
+    assert "feature_add__box" in sent[0] and "more_tools" in sent[0] and "feature_add__base_flange" not in sent[0]
+    assert "feature_add__base_flange" in sent[1] and "flat_pattern_info" in sent[1]
+    assert not any(name.startswith("route_") for name in sent[1])

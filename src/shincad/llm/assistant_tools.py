@@ -26,12 +26,16 @@ from typing import TYPE_CHECKING, Any
 from shincad.core.commands import CommandRegistry, CommandSpec
 from shincad.core.features import list_feature_types
 
+from .tool_docs import describe_parameters
+from .tool_groups import MORE_TOOLS_TOOL, OTHER_GROUP, ToolGroup, classify, group_definitions
+
 if TYPE_CHECKING:
     from shincad.core.document import Document, Part
     from shincad.core.session import Session
 
 __all__ = [
     "MODEL_STATE_TOOL",
+    "MORE_TOOLS_TOOL",
     "ToolBinding",
     "ToolOutcome",
     "ToolSet",
@@ -141,22 +145,74 @@ class ToolOutcome:
 
 
 class ToolSet:
-    """Fixed tool list plus the tool-name → command mapping."""
+    """Tool list plus the tool-name → command mapping.
 
-    def __init__(self, tools: list[dict[str, Any]], bindings: dict[str, ToolBinding]) -> None:
+    A lazy tool set (``build_toolset(lazy=True)``) offers its core tools and the groups enabled so
+    far with ``enable``; the other tools are bound (so a call can be answered helpfully) but not
+    part of ``tools``. Without groups every tool is always offered.
+    """
+
+    def __init__(
+        self,
+        tools: list[dict[str, Any]],
+        bindings: dict[str, ToolBinding],
+        groups: dict[str, tuple[ToolGroup, list[str]]] | None = None,
+    ) -> None:
         self._tools = copy.deepcopy(tools)
         self._bindings = dict(bindings)
+        # key -> (group, names of the tools that are really in this tool set)
+        self._groups = dict(groups or {})
+        self._group_of = {name: key for key, (_, names) in self._groups.items() for name in names}
+        self._enabled: set[str] = set()
+
+    def _active(self, name: str) -> bool:
+        key = self._group_of.get(name)
+        return key is None or key in self._enabled
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        """OpenAI-format tool definitions (a fresh copy)."""
-        return copy.deepcopy(self._tools)
+        """OpenAI-format definitions of the tools offered now (a fresh copy)."""
+        return copy.deepcopy([t for t in self._tools if self._active(t["function"]["name"])])
+
+    @property
+    def lazy(self) -> bool:
+        return bool(self._groups)
 
     def names(self) -> list[str]:
+        """Names of the tools offered now."""
+        return [tool["function"]["name"] for tool in self._tools if self._active(tool["function"]["name"])]
+
+    def all_names(self) -> list[str]:
+        """Names of every tool, offered or not."""
         return [tool["function"]["name"] for tool in self._tools]
 
     def binding(self, name: str) -> ToolBinding | None:
         return self._bindings.get(name) if isinstance(name, str) else None
+
+    def is_active(self, name: str) -> bool:
+        return name in self._bindings and self._active(name)
+
+    def group_of(self, name: str) -> str | None:
+        """Key of the on-demand group a tool belongs to (None: always offered)."""
+        return self._group_of.get(name)
+
+    def groups(self) -> dict[str, tuple[ToolGroup, list[str]]]:
+        """Group key → (definition, names of its tools in this tool set)."""
+        return {key: (group, list(names)) for key, (group, names) in self._groups.items()}
+
+    def enabled_groups(self) -> list[str]:
+        return [key for key in self._groups if key in self._enabled]
+
+    def enable(self, key: str) -> list[str]:
+        """Offer a group's tools from the next model call on; returns their names. KeyError for an unknown key."""
+        if key not in self._groups:
+            raise KeyError(key)
+        self._enabled.add(key)
+        return list(self._groups[key][1])
+
+    def reset(self) -> None:
+        """Back to the core tools only (a new conversation)."""
+        self._enabled.clear()
 
 
 def _tool(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:
@@ -220,13 +276,57 @@ def _model_state_tool() -> dict[str, Any]:
     )
 
 
+def _group_table(mode: str, members: dict[str, list[str]]) -> dict[str, tuple[ToolGroup, list[str]]]:
+    table: dict[str, tuple[ToolGroup, list[str]]] = {}
+    for group in group_definitions(mode):
+        if group.key in members:
+            table[group.key] = (group, members[group.key])
+    if OTHER_GROUP in members:
+        other = ToolGroup(OTHER_GROUP, "其他", "尚未歸類的其他工具", frozenset(members[OTHER_GROUP]))
+        table[OTHER_GROUP] = (other, members[OTHER_GROUP])
+    return table
+
+
+def _more_tools_tool(mode: str, members: dict[str, list[str]]) -> dict[str, Any]:
+    table = _group_table(mode, members)
+    lines = []
+    for key, (group, names) in table.items():
+        shown = "、".join(name.removeprefix(f"feature_add{VARIANT_SEPARATOR}") for name in names)
+        lines.append(f"- {key}（{group.label}）：{group.description}。工具：{shown}")
+    description = (
+        "啟用較少用的工具類別（唯讀、不會修改模型）。為了節省成本，目前只提供常用工具；需要下列功能時，"
+        "先用這個工具啟用該類別，從下一次工具呼叫起就能使用。已啟用的類別在這段對話中持續有效。"
+        "名稱含 feature_add__ 的特徵工具在下表只列型別名，例如 base_flange 對應工具 feature_add__base_flange。\n"
+        + "\n".join(lines)
+    )
+    return _tool(
+        MORE_TOOLS_TOOL,
+        description,
+        {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": list(table), "description": "要啟用的工具類別代號（見工具說明）"}
+            },
+            "required": ["category"],
+            "additionalProperties": False,
+        },
+    )
+
+
 def build_toolset(
-    registry: CommandRegistry | None = None, *, include_assembly: bool = False, include_drawing: bool = False
+    registry: CommandRegistry | None = None,
+    *,
+    include_assembly: bool = False,
+    include_drawing: bool = False,
+    lazy: bool = False,
 ) -> ToolSet:
     """Generate the assistant's tools from ``registry`` (default: the built-in registry).
 
     Loads the feature type plugins (sketch/extrude) on first use. Raises
     ValueError when a generated name breaks Claude's tool name rule or collides.
+
+    ``lazy=True`` offers only the core tools of the document kind plus ``more_tools``, which
+    enables the other tools by category (see ``tool_groups``); the default offers everything.
     """
     if registry is None:
         from shincad.core.commands import default_registry
@@ -245,9 +345,21 @@ def build_toolset(
             entries.extend(_variant_tools(spec))
             continue
         entries.append(
-            (_tool(spec.name, spec.description, _closed(spec.get_schema())), ToolBinding(spec.name, spec.name))
+            (
+                _tool(spec.name, spec.description, _closed(describe_parameters(spec.name, spec.get_schema()))),
+                ToolBinding(spec.name, spec.name),
+            )
         )
     entries.append((_model_state_tool(), ToolBinding(MODEL_STATE_TOOL, None)))
+    mode = "drawing" if include_drawing else "assembly" if include_assembly else "part"
+    members: dict[str, list[str]] = {}
+    if lazy:
+        for _, binding in entries:
+            key = classify(mode, binding.name)
+            if key is not None:
+                members.setdefault(key, []).append(binding.name)
+        if members:
+            entries.append((_more_tools_tool(mode, members), ToolBinding(MORE_TOOLS_TOOL, None)))
     tools: list[dict[str, Any]] = []
     bindings: dict[str, ToolBinding] = {}
     for tool, binding in entries:
@@ -257,7 +369,7 @@ def build_toolset(
             raise ValueError(f"duplicate tool name {binding.name!r}")
         bindings[binding.name] = binding
         tools.append(tool)
-    return ToolSet(tools, bindings)
+    return ToolSet(tools, bindings, _group_table(mode, members))
 
 
 # --------------------------------------------------------------------- state
@@ -441,6 +553,17 @@ def ensure_built(document: "Document") -> None:
             part.rebuild()
 
 
+def _more_tools(toolset: ToolSet, args: dict[str, Any]) -> ToolOutcome:
+    category = args.get("category")
+    groups = toolset.groups()
+    if not isinstance(category, str) or category not in groups:
+        return _fail(f"category 必須是下列之一：{', '.join(groups)}")
+    names = toolset.enable(category)
+    group = groups[category][0]
+    data = {"category": category, "label": group.label, "tools": names}
+    return ToolOutcome(True, {"ok": True, "data": data, "note": "這些工具從下一次呼叫起可以使用。"})
+
+
 def _model_state(document: "Document", args: dict[str, Any]) -> ToolOutcome:
     part_id = args.get("part_id")
     feature_id = args.get("feature_id")
@@ -524,7 +647,17 @@ def run_tool(session: "Session", toolset: ToolSet, name: str, arguments: dict[st
     if not isinstance(arguments, dict):
         return _fail("工具參數必須是 JSON 物件")
     if binding.command is None:
+        if name == MORE_TOOLS_TOOL:
+            return _more_tools(toolset, arguments)
         return _model_state(session.document, arguments)
+    if not toolset.is_active(name):
+        key = toolset.group_of(name)
+        if key is not None:
+            toolset.enable(key)
+        return _fail(
+            f"工具 {name} 屬於尚未啟用的類別 {key}，現在已啟用，其完整參數說明會在下一步提供；請重新呼叫一次"
+            f"（之後可先用 more_tools 啟用需要的類別）。"
+        )
     clash = sorted(set(binding.fixed) & set(arguments))
     if clash:
         return _fail(f"工具 {name} 不接受參數 {', '.join(clash)}（已由工具固定）")

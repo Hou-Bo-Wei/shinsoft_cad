@@ -2,8 +2,10 @@
 
 The flange is the normal edge flange over the width of the profile's lowest points (the bend), and the flat part
 of the flange is then trimmed to the profile polygon: everything of the flange outside the polygon (seen face-on,
-``s`` along the edge and ``h`` along the flange from the outer virtual sharp) is cut away. Only ``material_inside``
-flanges are supported.
+``s`` along the edge and ``h`` along the flange from the outer virtual sharp) is cut away. ``position`` places the
+flange like the plain edge flange does: ``material_inside`` (the outer virtual sharp is on the end face),
+``material_outside`` (the flange sits outside the sheet's edge, its inner face on the end face's extension) or
+``bend_outside`` (the bend starts right at the edge); the outline always is measured from the outer virtual sharp.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from OCP.TopAbs import TopAbs_REVERSED
 
 from shincad.kernel.booleans import cut
 from shincad.kernel.errors import KernelError
-from shincad.kernel.sheetmetal import _check_angle, _check_sheet, _cq, _unit, _vec, tangent_length
+from shincad.kernel.sheetmetal import FLANGE_POSITIONS, _check_angle, _check_sheet, _cq, _start_offset, _unit, _vec, tangent_length
 from shincad.kernel.sheetmetal_ext import _chain, _frames, flange_chain
 
 __all__ = ["face_polygon", "profile_flange"]
@@ -56,12 +58,16 @@ def profile_flange(  # noqa: PLR0913
     flip: bool = False,
     relief_type: str = "rectangular",
     relief_width: float = 0.0,
+    position: str = "material_inside",
 ) -> cq.Shape:
     """Edge flange along ``edge_index`` whose flat part is trimmed to the 3D ``polygon`` (a closed outline)."""
     _check_sheet(thickness, bend_radius)
     _check_angle(angle)
+    if position not in FLANGE_POSITIONS:
+        raise KernelError(f"未知的凸緣位置 {position!r}（可用：{'、'.join(FLANGE_POSITIONS)}）")
     seg = _chain(_frames(shape, [edge_index], thickness, flip))[0]
-    origin = seg.outer(0.0)
+    # the outer virtual sharp: on the end face for material_inside, further out for the other two positions
+    origin = seg.outer(0.0) + seg.d * (_start_offset(position, thickness, bend_radius, angle) + tangent_length(bend_radius + thickness, angle))
     a = math.radians(angle)
     w = _unit(seg.d * math.cos(a) + seg.u * math.sin(a))
     s_vals, h_vals = [], []
@@ -82,7 +88,7 @@ def profile_flange(  # noqa: PLR0913
         raise KernelError(f"輪廓不夠高：它必須超過彎折（從虛擬交點起 {t_len:.4g} mm）才有平的凸緣")
     flange = flange_chain(
         shape, [edge_index], thickness=thickness, bend_radius=bend_radius, angle=angle, length=h_max,
-        length_from="outer_virtual", position="material_inside", flip=flip,
+        length_from="outer_virtual", position=position, flip=flip,
         start_offset=s0, end_offset=max(length_edge - s1, 0.0), relief_type=relief_type, relief_width=relief_width,
     )
     # the trimming tool: the rectangle that covers the flat flange minus the profile, thick enough in the flange normal

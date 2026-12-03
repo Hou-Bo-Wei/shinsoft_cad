@@ -16,10 +16,9 @@ from dataclasses import dataclass, field
 import cadquery as cq
 import numpy as np
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Splitter
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
 from OCP.TopTools import TopTools_ListOfShape
-from OCP.gp import gp_Pnt, gp_Trsf
 
+from shincad.kernel import deform
 from shincad.kernel.booleans import cut
 from shincad.kernel.errors import KernelError
 from shincad.kernel.sheetmetal import _box, _unit, _vec
@@ -48,15 +47,10 @@ _SAMPLES = 4
 
 
 def scale_shape(shape: cq.Shape, factor: float, center: Vec3 = (0.0, 0.0, 0.0)) -> cq.Shape:
-    """``shape`` scaled uniformly by ``factor`` about ``center`` (topology and face order are kept)."""
+    """``shape`` scaled uniformly by ``factor`` about ``center``: the same routine as the ``scale`` feature's."""
     if not (math.isfinite(factor) and factor > 0):
         raise KernelError(f"縮放比例必須是有限的正數，目前為 {factor!r}")
-    trsf = gp_Trsf()
-    trsf.SetScale(gp_Pnt(*[float(c) for c in center]), float(factor))
-    result = cq.Shape.cast(BRepBuilderAPI_Transform(shape.wrapped, trsf, True).Shape())
-    if not result.isValid():
-        raise KernelError("縮放後的形狀無效")
-    return result
+    return deform.scale_shape(shape, (float(factor),) * 3, tuple(float(c) for c in center))  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -203,9 +197,9 @@ def _fresh_edge(edge: cq.Edge) -> cq.Edge:
         raise KernelError(f"無法重建邊的幾何：{exc}") from exc
 
 
-def _wire_of(chain: list[cq.Edge]) -> cq.Wire:
+def _wire_of(chain: list[cq.Edge], *, fresh: bool = True) -> cq.Wire:
     try:
-        return cq.Wire.assembleEdges([_fresh_edge(e) for e in chain])
+        return cq.Wire.assembleEdges([_fresh_edge(e) if fresh else e for e in chain])
     except Exception as exc:  # noqa: BLE001
         raise KernelError(f"無法把邊接成一條線：{exc}") from exc
 
@@ -259,6 +253,63 @@ def _edge_index(shape: cq.Shape, edge: cq.Edge) -> int:
     return edge_index_of(shape, edge)
 
 
+def _face_wires(shape: cq.Shape, face_index: int) -> list[tuple[bool, list[int]]]:
+    """``(is_inner, edge indices)`` of every wire of the face."""
+    face = get_face(shape, face_index)
+    outer = face.outerWire()
+    return [(not w.isSame(outer), [_edge_index(shape, e) for e in w.Edges()]) for w in face.Wires()]
+
+
+def complete_loops(shape: cq.Shape, edge_indices: list[int]) -> list[list[int]]:
+    """Group picked edges into closed loops; a chain that is only part of a face boundary is completed to that boundary.
+
+    This lets a user click a single edge of a hole's rim: the whole rim becomes the loop. Chains that cannot be
+    completed are returned as they are (the caller reports them as open).
+    """
+    edges = list_edges(shape)
+    objs = [get_edge(shape, i) for i in edge_indices]
+    loops: list[list[int]] = []
+    for chain in edge_loops(objs):
+        chain_idx = [_edge_index(shape, e) for e in chain]
+        if _closed(_wire_of(chain, fresh=False)) if _assemblable(chain) else False:
+            loops.append(chain_idx)
+            continue
+        found: list[int] | None = None
+        faces = set.intersection(*[set(edges[i].face_indices) for i in chain_idx]) if chain_idx else set()
+        candidates = sorted(faces)
+        for want_inner in (True, False):
+            for fi in candidates:
+                for inner, wire_idx in _face_wires(shape, fi):
+                    if inner == want_inner and set(chain_idx) <= set(wire_idx):
+                        found = wire_idx
+                        break
+                if found:
+                    break
+            if found:
+                break
+        loops.append(found if found else chain_idx)
+    return loops
+
+
+def _assemblable(chain: list[cq.Edge]) -> bool:
+    try:
+        cq.Wire.assembleEdges(chain)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _hole_face(shape: cq.Shape, loop_idx: list[int]) -> cq.Face | None:
+    """The face in which ``loop_idx`` is an inner wire (the surface a hole is cut in), if any."""
+    edges = list_edges(shape)
+    candidates = set.intersection(*[set(edges[i].face_indices) for i in loop_idx]) if loop_idx else set()
+    for fi in sorted(candidates):
+        for inner, wire_idx in _face_wires(shape, fi):
+            if inner and set(wire_idx) == set(loop_idx):
+                return get_face(shape, fi)
+    return None
+
+
 def shut_off_surfaces(
     shape: cq.Shape,
     pull: Vec3,
@@ -266,36 +317,53 @@ def shut_off_surfaces(
     edges: list[int] | None = None,
     mode: str = "planar",
 ) -> list[cq.Face]:
-    """Faces that close the holes: ``planar`` (flat patch of a planar loop) or ``filled`` (a fill surface).
+    """Faces that close the holes: ``planar`` (flat patch of a planar loop), ``filled`` (a fill surface that
+    continues the surrounding face where the loop is a hole in a face) or ``auto`` (planar when the loop is flat).
 
-    ``edges`` (edge indices forming closed loops) picks the loops by hand; without them every through hole along
-    ``pull`` is closed on its pull-facing side.
+    ``edges`` (edge indices; one edge of a loop is enough, the loop is completed along its face) picks the loops by
+    hand; without them every through hole along ``pull`` is closed on its pull-facing side.
     """
-    if mode not in ("planar", "filled"):
-        raise KernelError(f"關閉曲面的方式必須是 planar 或 filled，目前為 {mode!r}")
+    if mode not in ("planar", "filled", "auto"):
+        raise KernelError(f"關閉曲面的方式必須是 planar、filled 或 auto，目前為 {mode!r}")
     if edges:
-        objs = [get_edge(shape, i) for i in edges]
-        loops = [chain for chain in edge_loops(objs)]
+        loops_idx = complete_loops(shape, edges)
     else:
         loops = _through_hole_loops(shape, pull)
         if not loops:
             raise KernelError("沒有找到沿拔模方向的貫穿孔：請改用「邊」選取要關閉的封閉邊線")
+        loops_idx = [[_edge_index(shape, e) for e in loop] for loop in loops]
     faces: list[cq.Face] = []
-    for loop in loops:
-        wire = _wire_of(loop)
+    for loop_idx in loops_idx:
+        loop = [get_edge(shape, i) for i in loop_idx]
+        try:
+            wire = _wire_of(loop, fresh=False)
+        except KernelError:
+            raise KernelError("所選的邊沒有形成封閉的迴路，無法做關閉曲面") from None
         if not _closed(wire):
             raise KernelError("所選的邊沒有形成封閉的迴路，無法做關閉曲面")
-        if mode == "planar":
+        flat = None
+        if mode in ("planar", "auto"):
             try:
-                face = cq.Face.makeFromWires(wire)
-            except Exception as exc:  # noqa: BLE001
-                raise KernelError("這個迴路不在同一個平面上，請改用 filled（填補）") from exc
-            if not face.isValid() or face.Area() < 1e-9:
-                raise KernelError("這個迴路不在同一個平面上，請改用 filled（填補）")
-            faces.append(face)
-        else:
+                flat = cq.Face.makeFromWires(wire)
+                if not flat.isValid() or flat.Area() < 1e-9:
+                    flat = None
+            except Exception:  # noqa: BLE001
+                flat = None
+            if flat is None and mode == "planar":
+                raise KernelError("這個迴路不在同一個平面上，請改用 filled（填補）或 auto")
+        if flat is not None:
+            faces.append(flat)
+            continue
+        host = _hole_face(shape, loop_idx)
+        patch = None
+        if host is not None:
+            try:
+                patch = fill_surface(loop, [host] * len(loop))
+            except KernelError:
+                patch = None
+        if patch is None:
             patch = fill_surface(loop)
-            faces.extend(patch.Faces())
+        faces.extend(patch.Faces())
     return faces
 
 

@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 
 from shincad.assembly import poses as P
-from shincad.assembly.library import ASSEMBLY_SUFFIX, library
+from shincad.assembly.library import ASSEMBLY_SUFFIX, SPEEDPAK, library
 from shincad.assembly.model import Assembly, Component, Mate, MateRef
 from shincad.assembly.solver import Entity
 
@@ -403,7 +403,7 @@ def transform_entity(entity: Entity, matrix: np.ndarray) -> Entity:
     rot, shift = matrix[:3, :3], matrix[:3, 3]
     path = None if entity.path is None else entity.path @ rot.T + shift
     direction = None if entity.direction is None else rot @ entity.direction
-    return Entity(entity.kind, rot @ entity.point + shift, direction, entity.radius, path)
+    return Entity(entity.kind, rot @ entity.point + shift, direction, entity.radius, path, entity.circle)
 
 
 @dataclass(frozen=True)
@@ -415,12 +415,18 @@ class Leaf:
     faces: tuple[int, int]
     edges: tuple[int, int]
     vertices: tuple[int, int]
+    #: SpeedPak shells only: the index in the full part of each face / edge / vertex of the shell (empty = the same index).
+    face_map: tuple[int, ...] = ()
+    edge_map: tuple[int, ...] = ()
+    vertex_map: tuple[int, ...] = ()
 
 
 def leaves_of(component: Component) -> list[Leaf]:
     """The parts of a rigid subassembly in the order their faces appear in the compound shape."""
     if component.suppressed or not is_subassembly(component.part_path):
         return []
+    if component.config == SPEEDPAK:
+        return _shell_leaves(component)
     out: list[Leaf] = []
     face_at = edge_at = vertex_at = 0
     for node in walk(component.id, component.part_path):
@@ -432,6 +438,21 @@ def leaves_of(component: Component) -> list[Leaf]:
         nf, ne, nv = len(shape.Faces()), len(shape.Edges()), len(shape.Vertices())
         out.append(
             Leaf(node.id, node.name, (face_at, face_at + nf), (edge_at, edge_at + ne), (vertex_at, vertex_at + nv))
+        )
+        face_at, edge_at, vertex_at = face_at + nf, edge_at + ne, vertex_at + nv
+    return out
+
+
+def _shell_leaves(component: Component) -> list[Leaf]:
+    out: list[Leaf] = []
+    face_at = edge_at = vertex_at = 0
+    for piece in library.shell_leaves(component.part_path):
+        nf, ne, nv = len(piece.faces), len(piece.edges), len(piece.vertices)
+        out.append(
+            Leaf(
+                f"{component.id}{SEP}{piece.local_id}", piece.name, (face_at, face_at + nf), (edge_at, edge_at + ne),
+                (vertex_at, vertex_at + nv), piece.faces, piece.edges, piece.vertices,
+            )
         )
         face_at, edge_at, vertex_at = face_at + nf, edge_at + ne, vertex_at + nv
     return out
@@ -458,5 +479,6 @@ def leaf_of_face(component: Component, kind: str, index: int) -> tuple[str, int]
     for leaf in leaves_of(component):
         lo, hi = getattr(leaf, slot)
         if lo <= index < hi:
-            return leaf.id, index - lo
+            mapping = getattr(leaf, {"faces": "face_map", "edges": "edge_map", "vertices": "vertex_map"}[slot])
+            return leaf.id, mapping[index - lo] if mapping else index - lo
     return None

@@ -58,7 +58,7 @@ def test_visibility_submenu_has_the_checkable_items(window):
     menu = _submenu(window)
     texts = [a.text() for a in menu.actions() if a.text()]
     assert texts == ["檢視基準面", *list(ITEM_LABELS.values()), "檢視草圖限制條件"]
-    assert menu is window.hud.buttons[-1].menu()  # the Heads-up toolbar opens the very same menu
+    assert any(b.menu() is menu for b in window.hud.buttons)  # the Heads-up toolbar opens the very same menu
     assert set(window.visibility_actions) == set(ITEM_LABELS)
     for token, action in window.visibility_actions.items():
         assert action.text() == ITEM_LABELS[token]

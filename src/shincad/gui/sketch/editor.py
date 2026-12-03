@@ -245,6 +245,8 @@ class SketchEditor(QObject):
         self.panel.property_entered.connect(self._on_property_entered)
         self.panel.spline_edited.connect(self._on_spline_edited)
         self.panel.text_edited.connect(self._on_text_edited)
+        self.panel.instance_edited.connect(self._on_instance_edited)
+        self.panel.instance_action.connect(self._on_instance_action)
         self.panel.spline_closed_toggled.connect(self._on_spline_closed)
         self.panel.sketch_provider = lambda: self.ws.sketch if self.ws is not None else None
         self.panel.set_evaluator(self._evaluate_number)
@@ -432,6 +434,7 @@ class SketchEditor(QObject):
         self.ws = SketchWorkspace(sketch)
         self.ws.external_items = self._external_items_provider(feature_id)
         self.ws.model_shape = self._model_shape_provider(feature_id)
+        self.ws.model_faces = self._selected_face_specs
         self.ws.ask_image = self.ask_image
         self.ws.show_relations = self.relations_action.isChecked()
         self._apply_document_properties()
@@ -998,6 +1001,21 @@ class SketchEditor(QObject):
 
         return ConvertContext(items=items, selected_keys=selected, face_keys=face_edges)
 
+    def _selected_face_specs(self) -> list[dict]:
+        """Face selectors of the faces selected in the 3D view (for an 交叉曲線 limited to faces)."""
+        shape = self.controller.display_shape
+        if shape is None:
+            return []
+        specs: list[dict] = []
+        for pick_ in self.window.selection.items():  # type: ignore[attr-defined]
+            if pick_.kind != "face":
+                continue
+            try:
+                specs.append(refs.face_reference(shape, pick_.index))
+            except refs.StaleReferenceError:
+                continue
+        return specs
+
     def _model_shape_provider(self, feature_id: str | None):  # type: ignore[no-untyped-def]
         """The solid built before this sketch (what an 交叉曲線 cuts), looked up when asked."""
 
@@ -1181,9 +1199,19 @@ class SketchEditor(QObject):
             if live is not None:
                 self.panel.set_spline(None, [])
                 self.panel.set_text(None)
+                self.panel.set_instance(None)
                 self.panel.set_properties("drawing_line", "drawing", {"length": live[0], "angle": live[1]})
                 return
         selected_constraints = [i for i in ws.selection if i not in ws.sketch.entities]
+        inst = ws.instance_of(entities[0]) if len(entities) == 1 and not selected_constraints else None
+        if inst is not None and ws.instances[inst]["anchor"] == entities[0]:
+            # the anchor point of a block instance: its rotation and scale are editable
+            self.panel.set_spline(None, [])
+            self.panel.set_text(None)
+            self.panel.set_properties(None, None, {})
+            self.panel.set_instance(inst, ws.instance_values(inst))
+            return
+        self.panel.set_instance(None)
         if len(entities) != 1 or selected_constraints:
             self.panel.set_spline(None, [])
             self.panel.set_text(None)
@@ -1285,6 +1313,31 @@ class SketchEditor(QObject):
                 ws.set_ellipse_value(target, key, values[key], lambda: self.ask_reference())
                 if ws.message:
                     self._message(ws.message)
+        except SketchError as exc:
+            self._message(str(exc))
+        self._panel_key = None
+        self.refresh()
+
+    def _on_instance_edited(self, inst_id: str, key: str, value: float) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            ws.set_instance(inst_id, **{key: value})
+        except SketchError as exc:
+            self._message(str(exc))
+        self._panel_key = None
+        self.refresh()
+
+    def _on_instance_action(self, inst_id: str, key: str) -> None:
+        ws = self.ws
+        if ws is None:
+            return
+        try:
+            if key == "edit":
+                ws.begin_block_edit(ws.instances[inst_id]["block"])
+            else:
+                ws.explode_block(inst_id)
         except SketchError as exc:
             self._message(str(exc))
         self._panel_key = None

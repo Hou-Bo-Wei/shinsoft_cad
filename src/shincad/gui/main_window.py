@@ -49,6 +49,8 @@ from shincad.gui.surface_tools import SURFACE_TAB, SurfaceTools
 from shincad.gui.material_ui import MaterialTools
 from shincad.gui.appearance_ui import APPEARANCE_TAB, AppearanceTools
 from shincad.gui.face_handle import FaceHandle
+from shincad.gui.sketch_picture_display import SketchPictureView
+from shincad.gui.forming_ui import FormingPlacement
 from shincad.gui.thread_ui import ThreadTools
 from shincad.gui.weldment_ui import WELDMENT_TAB, WeldmentTools
 from shincad.gui.config_tools import ConfigurationTools
@@ -128,16 +130,19 @@ class MainWindow(QMainWindow):
         self.picker = ModelPicker(self.viewport, self.selection, self.viewport_sync)
         self.viewport_sync.after_update.append(self.picker.refresh)
         self.analysis.attach(self.viewport_sync)
+        self.mold.attach(self.viewport_sync)  # Wave AR: parting line drawn in 3D
         self.picker.refresh()
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         step("建立草圖編輯器…")
         self.sketch_editor = SketchEditor(self)
+        self.sketch_pictures = SketchPictureView(self)  # Wave AR: sketch pictures in the 3D view
         self.sketch3d_editor = Sketch3DEditor(self)  # Wave AC
         for menu_action in self.menuBar().actions():
             if menu_action.text() == "插入" and menu_action.menu() is not None:
                 menu_action.menu().insertAction(self.extrude_boss_action, self.sketch3d_editor.insert_action)
         self.graphics_context = GraphicsContext(self)
         self.face_handle = FaceHandle(self)  # Wave AE: drag arrow for 移動面 / 偏移面
+        self.forming_placement = FormingPlacement(self)  # Wave AR: click placement + rotation handle of 成形工具
         self.dimension_overlay = self.graphics_context.overlay
         self.left_pane.add_property_page(self.property_panel)
         self.left_pane.add_property_page(self.sketch_editor.panel)
