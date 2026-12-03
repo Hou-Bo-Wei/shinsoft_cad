@@ -44,7 +44,7 @@ def test_form_is_generated_from_schema(setup):
     assert panel.mode == "edit"
     assert panel.field_keys() == [
         "__name__", "sketch", "mode", "end", "depth", "depth2", "up_to", "reverse", "direction_ref",
-        "thin", "thin_thickness", "thin_side",
+        "thin", "thin_thickness", "thin_side", "merge", "scope", "scope_bodies",
     ]
     assert isinstance(panel.field_widget("sketch"), QComboBox)
     assert panel.field_widget("sketch").currentData() == sketch_id

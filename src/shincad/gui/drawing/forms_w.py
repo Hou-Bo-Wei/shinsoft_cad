@@ -58,6 +58,12 @@ def view_feature_rows(panel, form: QFormLayout, view: dict[str, Any]) -> None:  
         flip.clicked.connect(lambda checked: run("view_edit", {"view_id": view_id, "flip": bool(checked)}))
         panel.fields["aux_flip"] = flip
         form.addRow(flip)
+        horizontal = QCheckBox("旋轉到水平")
+        horizontal.setToolTip("勾選：把視圖轉到參考邊呈水平；不勾：視圖跟著參考邊傾斜，箭頭方向就是圖形的垂直軸")
+        horizontal.setChecked(bool((view.get("aux") or {}).get("horizontal", True)))
+        horizontal.clicked.connect(lambda checked: run("view_edit", {"view_id": view_id, "horizontal": bool(checked)}))
+        panel.fields["aux_horizontal"] = horizontal
+        form.addRow(horizontal)
     for index, entry in enumerate(view.get("breaks") or []):
         axis = "水平" if entry["axis"] == "x" else "垂直"
         form.addRow(QLabel(f"<b>斷裂 {index + 1}</b>　{axis} {entry['from']:g} → {entry['to']:g}"))

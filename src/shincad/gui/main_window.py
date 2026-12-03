@@ -39,7 +39,9 @@ from shincad.gui.flyout_tree import FlyoutTree
 from shincad.gui.graphics_context import GraphicsContext
 from shincad.gui.icons import icon
 from shincad.gui.sheetmetal import SheetMetalTools
+from shincad.gui.body_tools import DIRECT_TAB, BodyTools
 from shincad.gui.material_ui import MaterialTools
+from shincad.gui.config_tools import ConfigurationTools
 from shincad.gui.left_pane import LeftPane
 from shincad.gui.model_picker import ModelPicker
 from shincad.gui.param_table import ParamTable
@@ -96,6 +98,7 @@ class MainWindow(QMainWindow):
         self.view_actions = ViewActions(self)
         self.evaluate = EvaluateTools(self)
         self.sheetmetal = SheetMetalTools(self)
+        self.bodies = BodyTools(self)
         self.material_tools = MaterialTools(self)
         self._build_menus()
         step("建立選單與選取工具…")
@@ -130,7 +133,8 @@ class MainWindow(QMainWindow):
         self.property_panel = PropertyPanel(self.controller)
         self.property_panel.set_selection_model(self.selection)
         self.param_table = ParamTable(self.controller)
-        self.left_pane = LeftPane(self.feature_tree, self.param_table)
+        self.config_tools = ConfigurationTools(self, self.controller)
+        self.left_pane = LeftPane(self.feature_tree, self.param_table, self.config_tools.manager)
         self.left_pane.setMinimumWidth(LEFT_PANE_MIN_WIDTH)
         self.chat_panel = ChatPanel(self.controller, self.selection)
         self.task_pane = TaskPane()
@@ -365,7 +369,9 @@ class MainWindow(QMainWindow):
         self.ref_axis_action = self._add_enabled(
             reference_menu, "基準軸", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
         )
+        self.bodies.add_to_menu(insert_menu)
         self.sheetmetal.add_to_menu(insert_menu)
+        self.config_tools.add_to_menu(insert_menu)
 
         routing_menu = insert_menu.addMenu("電氣佈線")
         self.cpoint_action = self._add_enabled(
@@ -424,6 +430,7 @@ class MainWindow(QMainWindow):
                 ),
                 CommandStack(self.draft_action, self.shell_action),
                 CommandGroup(self.rib_action, self.dome_action),
+                *self.bodies.feature_items(),
                 None,
                 CommandMenu(
                     "參考幾何", "ref_plane", self.ref_plane_action, self.ref_axis_action,
@@ -434,6 +441,7 @@ class MainWindow(QMainWindow):
         manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items])
         manager.add_tab("鈑金", self.sheetmetal.command_items())
         manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action])
+        manager.add_tab(DIRECT_TAB, self.bodies.direct_items())
         manager.set_current_tab("特徵")
 
     def _load_view_animation_setting(self) -> None:
@@ -631,6 +639,8 @@ class MainWindow(QMainWindow):
         controller = self.controller
         self.setWindowTitle(controller.window_title())
         self.sheetmetal.refresh_state()
+        self.bodies.refresh_state()
+        self.config_tools.refresh_state()
         evaluate = self.evaluate
         if self.sketch_editor.active or controller.locked:
             # The document is frozen while a sketch is open or the AI assistant is editing it.

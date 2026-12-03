@@ -192,9 +192,15 @@ def _store_param(controller, feature_id: str, key: str, value: float, integer: b
     if not math.isfinite(stored):
         return "請輸入有限的數值"
     result = controller.execute_checked(
-        "feature_edit", {"part_id": controller.part_id, "feature_id": feature_id, "params": {key: stored}}
+        "feature_edit",
+        {"part_id": controller.part_id, "feature_id": feature_id, "params": {key: stored}, "config_scope": _scope(controller)},
     )
     return "" if result.ok else result.message
+
+
+def _scope(controller) -> str:  # type: ignore[no-untyped-def]
+    """The 此組態／所有組態 answer the overlay stored for the edit in progress ("auto" without one)."""
+    return getattr(controller, "edit_scope", "auto")
 
 
 def _sketch_items(controller, part, feature) -> list[DimItem]:  # type: ignore[no-untyped-def]
@@ -250,7 +256,10 @@ def _store_sketch_dimension(controller, feature_id: str, constraint_id: str, val
         return "這個數值使草圖無解，請改用其他數值"
     result = controller.execute_checked(
         "feature_edit",
-        {"part_id": controller.part_id, "feature_id": feature_id, "params": {"sketch": workspace.sketch.to_dict()}},
+        {
+            "part_id": controller.part_id, "feature_id": feature_id, "params": {"sketch": workspace.sketch.to_dict()},
+            "config_scope": _scope(controller),
+        },
     )
     return "" if result.ok else result.message
 

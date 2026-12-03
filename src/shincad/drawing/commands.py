@@ -400,8 +400,11 @@ def _section_from(params: dict, flip: bool, key: str = "path", aligned: bool = F
     if len(path) == 2 and math.dist(path[0], path[1]) < 1e-6:
         raise CommandError("剖面線的兩個端點不可相同")
     if aligned:
-        if len(path) != 3:
-            raise CommandError("對齊剖面的剖面線必須是三個點：起點、旋轉中心、終點")
+        if len(path) < 3:
+            raise CommandError("對齊剖面的剖面線至少要三個點：起點、旋轉中心（可有多個）、終點")
+        for a, b in zip(path, path[1:]):
+            if math.dist(a, b) < 1e-6:
+                raise CommandError("對齊剖面的剖面線不可有重合的相鄰兩點")
         section = {"p1": path[0], "p2": path[-1], "flip": flip, "path": path, "aligned": True}
         return section
     if len(path) > 2:
@@ -506,6 +509,11 @@ def _cmd_view_edit(document: "Document", params: dict) -> dict:
             raise CommandError("只有剖面視圖與輔助視圖可以反向")
         else:
             view["section"]["flip"] = bool(params["flip"])
+    if params.get("horizontal") is not None:
+        if view["kind"] != "auxiliary":
+            raise CommandError("只有輔助視圖可以「旋轉到水平」")
+        view["aux"]["horizontal"] = bool(params["horizontal"])
+        _recentre_auxiliary(drawing, view)
     if params.get("section_line") is not None or params.get("section_path") is not None:
         if view["kind"] != "section":
             raise CommandError("只有剖面視圖有剖面線")
@@ -514,7 +522,7 @@ def _cmd_view_edit(document: "Document", params: dict) -> dict:
                 {"path": params["section_path"]}, bool(view["section"].get("flip")), aligned=bool(view["section"].get("aligned"))
             )
         elif view["section"].get("aligned"):
-            raise CommandError("對齊剖面請用 section_path 改三個點（起點、旋轉中心、終點）")
+            raise CommandError("對齊剖面請用 section_path 改剖面線的點（至少三個：起點、旋轉中心、終點）")
         else:
             view["section"] = _section_from(
                 {"p1": params["section_line"][0], "p2": params["section_line"][1]}, bool(view["section"].get("flip"))
@@ -677,7 +685,7 @@ def _cmd_dimension_add(document: "Document", params: dict) -> dict:
 def _model_for(drawing: dict[str, Any], view: dict[str, Any]) -> ModelSource | None:
     """The model as ``view`` shows it, when it has geometry a dimension can be tied to (a part or an assembly)."""
     source = source_for(drawing)
-    if source.shape is None or (source.part is None and source.assembly is None) or view.get("kind") == "harness":
+    if source.shape is None or (source.part is None and source.assembly is None) or view.get("kind") in ("harness", "flat"):
         return None
     return view_source(drawing, view, source)
 
@@ -988,6 +996,17 @@ def _cmd_harness_view_add(document: "Document", params: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# flat pattern (平板型式) of a sheet-metal part
+
+
+def _cmd_flat_view_add(document: "Document", params: dict) -> dict:
+    from shincad.drawing.flat_view import add_flat_view
+
+    drawing = _drawing(document)
+    return add_flat_view(document, drawing, params)
+
+
+# ---------------------------------------------------------------------------
 # export
 
 
@@ -1117,12 +1136,13 @@ def _specs() -> list[CommandSpec]:
         spec(
             "view_edit",
             "修改視圖：position（移動；投影／剖面視圖會維持與父視圖對齊）、scale、display、tangent、name；"
-            "模型視角可改 orientation；剖面視圖可改 flip、section_line=[[x,y],[x,y]]、section_path（偏移剖面折線）、hatch_angle、hatch_spacing；細部放大圖可改 detail_circle={center, radius}。",
+            "模型視角可改 orientation；輔助視圖可改 flip、horizontal（旋轉到水平）；剖面視圖可改 flip、section_line=[[x,y],[x,y]]、section_path（偏移剖面折線或對齊剖面的點）、hatch_angle、hatch_spacing；細部放大圖可改 detail_circle={center, radius}。",
             "編輯視圖",
             _schema(
                 "view_id", view_id=_VIEW_ID, position=_POSITION, scale=_SCALE, display=_DISPLAY, tangent={"type": "boolean"},
                 name={"type": "string"}, orientation={"type": "string", "enum": list(ORIENTATIONS)}, flip={"type": "boolean"},
 section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
+                horizontal={"type": "boolean", "description": "輔助視圖的「旋轉到水平」：true＝參考邊呈水平；false＝跟著參考邊傾斜"},
                 section_path={"type": "array", "items": _VEC2, "minItems": 2, "description": "偏移剖面的折線（父視圖模型座標 mm）"},
                 hatch_angle={"type": "number", "description": "剖面線角度（度）"},
                 hatch_spacing={"type": "number", "minimum": 0.5, "description": "剖面線間距（圖紙 mm）"},
@@ -1236,6 +1256,18 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
             "攤平佈線視圖",
             _schema(sheet_id=_SHEET_ID, new_sheet={"type": "boolean", "description": "是否新增一張圖頁（預設 true）"}, scale=_SCALE, with_wire_list={"type": "boolean", "description": "是否附電線清單表（預設 true）"}),
             _cmd_harness_view_add,
+        ),
+        spec(
+            "flat_view_add",
+            "平板型式：把鈑金零件的展開圖（外形與孔、每道彎折的中心線標 B1、B2…並註明方向／角度／半徑）放到工程圖上，並附彎折表（彎折、方向、角度、內半徑、展開量 BA、板厚與展開尺寸）。"
+            "只能用在鈑金零件的工程圖。sheet_id 省略＝第一張圖頁，scale 省略＝自動選能放得下的比例，position 是視圖中心在圖紙上的座標。"
+            "回傳 data.view_id、table_id、sheet_id、bends（彎折數）、size（展開長寬）。",
+            "平板型式視圖",
+            _schema(
+                sheet_id=_SHEET_ID, scale=_SCALE, position=_POSITION,
+                with_bend_table={"type": "boolean", "description": "是否附彎折表（預設 true）"},
+            ),
+            _cmd_flat_view_add,
         ),
         spec(
             "drawing_export_dxf",

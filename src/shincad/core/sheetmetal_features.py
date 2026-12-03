@@ -14,6 +14,7 @@ from shincad.core.feature_types import _build_context
 from shincad.core.features import BuildContext, FeatureError, FeatureType, register_feature_type
 from shincad.kernel import references as refs
 from shincad.kernel import sheetmetal as sm
+from shincad.kernel import sheetmetal_ext as sme
 from shincad.kernel.errors import KernelError
 from shincad.kernel.references import StaleReferenceError
 
@@ -31,7 +32,7 @@ __all__ = [
 SHEET_METAL = "sheet_metal"
 EDGE_FLANGE = "edge_flange"
 
-RELIEF_TYPES = ("rectangular", "none")
+RELIEF_TYPES = ("rectangular", "obround", "tear", "none")
 _NUMBER = {"type": ["number", "string"]}
 _NUMBER_TEXT = "數值（mm）或引用零件參數的運算式字串"
 
@@ -52,8 +53,8 @@ class SheetSettings:
 
     @property
     def relief_width(self) -> float:
-        """Width of the rectangular relief notch beside a flange (0 when the relief is off)."""
-        return self.thickness * self.relief_ratio if self.relief_type == "rectangular" else 0.0
+        """Width of the relief notch beside a flange (0 when the relief is off or a tear)."""
+        return self.thickness * self.relief_ratio if self.relief_type in ("rectangular", "obround") else 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -94,7 +95,10 @@ _SHEET_METAL_SCHEMA: dict = {
             "type": "string",
             "enum": list(RELIEF_TYPES),
             "default": "rectangular",
-            "description": "彎折釋放槽：rectangular＝矩形（凸緣兩端的鈑金多切一小段）；none＝不做",
+            "description": (
+                "彎折釋放槽（凸緣沒有佔滿整條邊時，凸緣兩端旁邊的鈑金）：rectangular＝矩形；obround＝長圓形（槽底是半圓）；"
+                "tear＝撕裂（極窄的切縫）；none＝不做"
+            ),
         },
         "relief_ratio": {
             **_NUMBER,
@@ -186,6 +190,25 @@ _EDGE_FLANGE_SCHEMA: dict = {
             **_NUMBER,
             "description": "選填：這個凸緣的彎折內側半徑（mm）；省略＝使用鈑金特徵的彎折半徑",
         },
+        "start_offset": {
+            **_NUMBER,
+            "default": 0,
+            "description": "部分寬度：凸緣從邊的起點內縮多少（mm，預設 0＝佔滿整條邊）；" + _NUMBER_TEXT,
+        },
+        "end_offset": {
+            **_NUMBER,
+            "default": 0,
+            "description": "部分寬度：凸緣從邊的終點內縮多少（mm，預設 0）；" + _NUMBER_TEXT,
+        },
+        "width": {
+            **_NUMBER,
+            "description": "選填：凸緣寬度（mm，從 start_offset 起算）；有填時忽略 end_offset；" + _NUMBER_TEXT,
+        },
+        "relief_type": {
+            "type": "string",
+            "enum": list(RELIEF_TYPES),
+            "description": "選填：這個凸緣兩端的釋放槽類型；省略＝使用鈑金特徵的設定（只有部分寬度的凸緣才看得到）",
+        },
     },
     "required": ["edge", "length"],
     "additionalProperties": False,
@@ -207,18 +230,36 @@ def _build_edge_flange(ctx: BuildContext) -> object:
     except StaleReferenceError as exc:
         raise FeatureError(f"特徵 {name!r} 的邊參照失效：{exc}") from None
     radius = ctx.num("bend_radius") if "bend_radius" in ctx.feature.params else settings.bend_radius
+    params = ctx.feature.params
+    relief_type = ctx.choice("relief_type", RELIEF_TYPES, settings.relief_type) if "relief_type" in params else settings.relief_type
+    start = ctx.num("start_offset")
+    end = ctx.num("end_offset")
     try:
-        return sm.edge_flange(
-            shape,
-            index,
-            thickness=settings.thickness,
-            bend_radius=radius,
-            angle=ctx.num("angle"),
-            length=ctx.positive("length"),
-            length_from=ctx.choice("length_from", sm.LENGTH_FROM, "outer_virtual"),
-            position=ctx.choice("position", sm.FLANGE_POSITIONS, "material_inside"),
-            flip=bool(ctx.feature.params.get("flip", False)),
-            relief=settings.relief_width,
+        if "width" in params:
+            edge_len = sme.edge_length(shape, index)
+            width = ctx.positive("width")
+            end = edge_len - start - width
+            if end < -1e-9:
+                raise FeatureError(f"特徵 {name!r}：起點偏移 {start:g} 加上寬度 {width:g} 超過邊長 {edge_len:g} mm")
+            end = max(end, 0.0)
+        partial = start > 0 or end > 0
+        common = {
+            "thickness": settings.thickness,
+            "bend_radius": radius,
+            "angle": ctx.num("angle"),
+            "length": ctx.positive("length"),
+            "length_from": ctx.choice("length_from", sm.LENGTH_FROM, "outer_virtual"),
+            "position": ctx.choice("position", sm.FLANGE_POSITIONS, "material_inside"),
+            "flip": bool(params.get("flip", False)),
+        }
+        if not partial and relief_type in ("rectangular", "none"):
+            return sm.edge_flange(
+                shape, index, relief=settings.relief_width if relief_type == "rectangular" else 0.0, **common
+            )
+        width_mm = settings.thickness * settings.relief_ratio
+        return sme.flange_chain(
+            shape, [index], start_offset=start, end_offset=end, relief_type=relief_type,
+            relief_width=width_mm, **common,
         )
     except KernelError as exc:
         raise FeatureError(f"特徵 {name!r}：{exc}") from None
@@ -270,7 +311,7 @@ _SHEET_METAL_TYPE = FeatureType(
     produces_geometry=False,
     description=(
         "鈑金參數（不產生幾何）：板厚 thickness、彎折內側半徑 bend_radius、K 係數 k_factor、釋放槽。"
-        "同一零件放在基材凸緣之前一次；之後的基材凸緣、邊線凸緣、繪製的彎折都使用這組參數。"
+        "同一零件放在基材凸緣之前一次；之後的基材凸緣、邊線凸緣、斜接凸緣、摺邊、繪製的彎折都使用這組參數。"
     ),
 )
 _EDGE_FLANGE_TYPE = FeatureType(
@@ -281,7 +322,8 @@ _EDGE_FLANGE_TYPE = FeatureType(
     description=(
         "邊線凸緣：在鈑金端面的長直線邊加一段折起的凸緣（含彎折），角度 angle、長度 length；"
         "position 決定材料在內／材料在外／彎折在外，length_from 決定長度從外部虛擬交點、內部虛擬交點或彎折相切處量起。"
-        "板厚與彎折半徑取自鈑金特徵。"
+        "板厚與彎折半徑取自鈑金特徵。部分寬度：start_offset／end_offset（從兩端內縮）或 width（從 start_offset 起算的寬度），"
+        "兩端旁邊的鈑金依釋放槽類型（矩形／長圓形／撕裂）切開。"
     ),
 )
 

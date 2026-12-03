@@ -65,7 +65,7 @@ def test_main_window_shell(qapp):
         assert window.statusBar().currentMessage() == "就緒"
 
         # SolidWorks layout: left pane tabs, the graphics area, a collapsed task pane at the right edge
-        assert [window.left_pane.tabs.tabText(i) for i in range(3)] == ["特徵管理員", "屬性管理員", "參數"]
+        assert [window.left_pane.tabs.tabText(i) for i in range(4)] == ["特徵管理員", "屬性管理員", "組態管理員", "參數"]
         assert window.left_pane.current_tab() == "特徵管理員" and not window.left_pane.property_manager_open
         assert window.task_pane.tab_names() == ["AI 助手"] and not window.task_pane.expanded
         assert not window.findChildren(QDockWidget)  # no dock widgets any more

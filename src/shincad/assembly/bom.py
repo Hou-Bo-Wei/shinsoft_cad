@@ -41,11 +41,11 @@ class BomRow:
         return [self.item, f"{indent}{self.name}", str(self.qty), self.description, self.material, self.file]
 
 
-def _row(item: str, path: str, qty: int, level: int = 0) -> BomRow:
-    props = library.properties(path) if path else {}
+def _row(item: str, path: str, qty: int, level: int = 0, config: str = "") -> BomRow:
+    props = library.properties(path, config) if path else {}
     return BomRow(
         item=item,
-        name=Path(path).stem or path,
+        name=(Path(path).stem or path) + (f"〔{config}〕" if config else ""),
         qty=qty,
         description=props.get("description", ""),
         material=props.get("material", ""),
@@ -56,40 +56,40 @@ def _row(item: str, path: str, qty: int, level: int = 0) -> BomRow:
     )
 
 
-def _counted(paths: list[str]) -> list[tuple[str, int]]:
-    """``[(path, count)]`` in order of first appearance."""
-    counts: dict[str, int] = {}
+def _counted(paths: list) -> list[tuple]:
+    """``[(key, count)]`` in order of first appearance (a key is a path, or ``(path, configuration)``)."""
+    counts: dict = {}
     for path in paths:
         counts[path] = counts.get(path, 0) + 1
     return list(counts.items())
 
 
-def _leaves(nodes: tuple[SubNode, ...], times: int, into: dict[str, int]) -> None:
+def _leaves(nodes: tuple[SubNode, ...], times: int, into: dict) -> None:
     for node in nodes:
         if node.suppressed:
             continue
         if node.kind == "assembly":
             _leaves(node.children, times, into)
         else:
-            into[node.path] = into.get(node.path, 0) + times
+            into[(node.path, node.config)] = into.get((node.path, node.config), 0) + times
 
 
 def build_bom(assembly: Assembly, mode: str = "top") -> list[BomRow]:
     """The BOM rows of ``assembly`` (suppressed components are left out)."""
     if mode not in BOM_MODES:
         raise ValueError(f"未知的明細表方式 {mode!r}（可用：{'、'.join(BOM_MODES)}）")
-    active = [c.part_path for c in assembly.components if not c.suppressed]
+    active = [(c.part_path, c.config) for c in assembly.components if not c.suppressed]
     rows: list[BomRow] = []
     if mode == "parts":
-        leaves: dict[str, int] = {}
-        for path, count in _counted(active):
+        leaves: dict = {}
+        for (path, config), count in _counted(active):
             if path.lower().endswith(ASSEMBLY_SUFFIX):
                 _leaves(library.children(path), count, leaves)
             else:
-                leaves[path] = leaves.get(path, 0) + count
-        return [_row(str(i), path, qty) for i, (path, qty) in enumerate(leaves.items(), start=1)]
-    for i, (path, qty) in enumerate(_counted(active), start=1):
-        row = _row(str(i), path, qty)
+                leaves[(path, config)] = leaves.get((path, config), 0) + count
+        return [_row(str(i), path, qty, config=config) for i, ((path, config), qty) in enumerate(leaves.items(), start=1)]
+    for i, ((path, config), qty) in enumerate(_counted(active), start=1):
+        row = _row(str(i), path, qty, config=config)
         rows.append(row)
         if mode == "indented" and row.is_assembly:
             rows.extend(_nested(library.children(path), str(i), 1))
@@ -98,10 +98,10 @@ def build_bom(assembly: Assembly, mode: str = "top") -> list[BomRow]:
 
 def _nested(nodes: tuple[SubNode, ...], prefix: str, level: int) -> list[BomRow]:
     rows: list[BomRow] = []
-    counted = _counted([n.path for n in nodes if not n.suppressed])
+    counted = _counted([(n.path, n.config) for n in nodes if not n.suppressed])
     by_path = {n.path: n for n in nodes}
-    for i, (path, qty) in enumerate(counted, start=1):
-        row = _row(f"{prefix}.{i}", path, qty, level)
+    for i, ((path, config), qty) in enumerate(counted, start=1):
+        row = _row(f"{prefix}.{i}", path, qty, level, config)
         rows.append(row)
         if row.is_assembly:
             rows.extend(_nested(by_path[path].children, row.item, level + 1))

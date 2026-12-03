@@ -14,15 +14,20 @@ from PySide6.QtWidgets import QLabel, QStackedWidget, QTabWidget, QTreeWidget, Q
 FEATURE_MANAGER = "特徵管理員"
 PROPERTY_MANAGER = "屬性管理員"
 PARAMETERS = "參數"
+CONFIGURATION_MANAGER = "組態管理員"
 IDLE_TEXT = "選取特徵或開啟特徵／草圖時，\n這裡會顯示屬性管理員。"
 
 
 class LeftPane(QWidget):
     """Tab strip with the feature tree, the property manager pages and the global parameters."""
 
-    def __init__(self, tree: QTreeWidget, parameters: QWidget, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, tree: QTreeWidget, parameters: QWidget, configurations: QWidget | None = None, parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
         self.tree = tree
+        self.parameters = parameters
+        self.configurations = configurations
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget(self)
@@ -42,6 +47,8 @@ class LeftPane(QWidget):
         self.idle_page = idle
         self.property_stack.addWidget(idle)
         self.tabs.addTab(self.property_stack, PROPERTY_MANAGER)
+        if configurations is not None:  # SolidWorks order: feature, property, configuration manager
+            self.tabs.addTab(configurations, CONFIGURATION_MANAGER)
         self.tabs.addTab(parameters, PARAMETERS)
         self.tabs.setTabEnabled(1, False)
         self._tree_in_pane = True
@@ -56,6 +63,10 @@ class LeftPane(QWidget):
     def property_manager_open(self) -> bool:
         return self.tabs.isTabEnabled(1)
 
+    def _configurations_enabled(self, enabled: bool) -> None:
+        if self.configurations is not None:
+            self.tabs.setTabEnabled(self.tabs.indexOf(self.configurations), enabled)
+
     def current_page(self) -> QWidget:
         return self.property_stack.currentWidget()
 
@@ -67,6 +78,7 @@ class LeftPane(QWidget):
         self.property_stack.setCurrentWidget(page)
         self.tabs.setTabEnabled(1, True)
         self.tabs.setTabEnabled(0, False)
+        self._configurations_enabled(False)  # switching configuration under an open form would change the data it edits
         self.tabs.setCurrentIndex(1)
 
     def show_feature_manager(self) -> None:
@@ -75,6 +87,7 @@ class LeftPane(QWidget):
         self.tabs.setTabEnabled(0, True)
         self.tabs.setCurrentIndex(0)
         self.tabs.setTabEnabled(1, False)
+        self._configurations_enabled(True)
 
     # -- the tree moves to the fly-out while a form is open -----------------------------------------
 
@@ -93,4 +106,4 @@ class LeftPane(QWidget):
             self._tree_in_pane = True
 
     def show_parameters(self) -> None:
-        self.tabs.setCurrentIndex(2)
+        self.tabs.setCurrentWidget(self.parameters)

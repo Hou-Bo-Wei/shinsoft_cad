@@ -287,21 +287,33 @@ def aux_directions(aux: dict[str, Any]) -> tuple[Vec2, Vec2]:
 
 
 def auxiliary_frame(parent: Frame, aux: dict[str, Any], projection: str) -> Frame:
-    """The frame of a 輔助視圖: looks perpendicular to the picked edge (inside the parent's view plane), with the edge
-    horizontal. The view is seen from the side it is placed on (third angle) or from the opposite side (first angle)."""
+    """The frame of a 輔助視圖: looks perpendicular to the picked edge (inside the parent's view plane). The view is seen
+    from the side it is placed on (third angle) or from the opposite side (first angle).
+
+    By default the view is drawn *tilted*: its picture is the true-shape view turned about its centre by the angle of the
+    reference edge in the parent view, so the edge keeps its slant and the parent arrow runs along the picture's vertical axis
+    (projection lines are perpendicular to the edge). With ``aux["horizontal"]`` (旋轉到水平) the picture is turned back so
+    that the edge is horizontal; drawings saved before the option existed have no key and stay horizontal."""
     d, p = aux_directions(aux)
     eye2 = p if projection == "third" else (-p[0], -p[1])
     sign = 1.0 if (eye2[0] * -d[1] + eye2[1] * d[0]) > 0 else -1.0  # eye relative to the left normal of the edge
     eye = parent.direction_to_world(eye2)
-    up = tuple(-sign * c for c in parent.eye)
+    if aux.get("horizontal", True):
+        up = tuple(-sign * c for c in parent.eye)
+        return frame_for(eye, up)  # type: ignore[arg-type]
+    theta = math.atan2(d[1], d[0])
+    side = 1.0 if (p[0] * -d[1] + p[1] * d[0]) > 0 else -1.0  # is the view placed on the left of the edge?
+    sigma = -side if projection == "third" else side  # the parent's depth axis runs towards (first) or away from (third) the new view
+    d_world = parent.direction_to_world(d)
+    up = tuple(math.sin(theta) * d_world[k] + sigma * math.cos(theta) * parent.eye[k] for k in range(3))
     return frame_for(eye, up)  # type: ignore[arg-type]
 
 
 def aligned_section_points(section: dict[str, Any]) -> tuple[Vec2, Vec2, Vec2]:
-    """``(p1, center, p2)`` of an aligned section: the first cut runs ``p1`` to the centre, the second from there to ``p2``."""
+    """``(p1, center, p2)`` of a three-point aligned section: the first cut runs ``p1`` to the centre, the second from there to ``p2``."""
     path = section_path(section)
     if len(path) != 3:
-        raise ValueError("對齊剖面的剖面線必須是三個點：起點、旋轉中心、終點")
+        raise ValueError("這個函式只處理三個點的對齊剖面；多個點請用 section_path")
     return path[0], path[1], path[2]
 
 
@@ -330,7 +342,7 @@ def section_frame(parent: Frame, section: dict[str, Any]) -> Frame:
 def resolve_frame(drawing: dict[str, Any], view: dict[str, Any]) -> Frame:
     """The viewing frame of a view (parents are resolved recursively)."""
     kind = view.get("kind", "model")
-    if kind in ("model", "harness"):
+    if kind in ("model", "harness", "flat"):
         return orientation_frame(view.get("orientation", "front"))
     parent = item_by_id(drawing, "views", view["parent"])
     parent_frame = resolve_frame(drawing, parent)

@@ -49,6 +49,16 @@ DXF_FILTER = "DXF 檔 (*.dxf)"
 PDF_FILTER = "PDF 檔 (*.pdf)"
 
 
+def _is_sheet_metal(part: Any) -> bool:
+    """Whether the loaded part has a built sheet-metal feature (so it has a flat pattern)."""
+    from shincad.core.sheetmetal_features import part_settings
+
+    try:
+        return part_settings(part) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _pick_open_path(parent: QWidget) -> str:
     path, _ = QFileDialog.getOpenFileName(parent, "開啟", "", file_ui.OPEN_FILTER + f";;工程圖 (*{FILE_EXTENSION})")
     return path
@@ -209,6 +219,7 @@ class DrawingWindow(QMainWindow):
         self.revision_table_action = action("修訂表", "revision_table", "放置修訂表（版次、說明、日期、核准）", lambda: self.set_tool("revision_table"))
         self.general_table_action = action("一般表格", "table", "放置可編輯儲存格的一般表格", lambda: self.set_tool("general_table"))
         self.harness_action = action("攤平佈線", "harness", "把組合件的線束攤平成 2D 線束圖並附電線清單", self.add_harness)
+        self.flat_view_action = action("平板型式", "flat_view", "把鈑金零件的展開圖（含彎折線與彎折表）放到工程圖上", self.add_flat_view)
         self.add_sheet_action = action("新增圖頁", "sheet", "在工程圖加一張圖頁", self.add_sheet)
         self.delete_sheet_action = action("刪除圖頁", "delete", "刪除目前的圖頁", self.delete_sheet)
         self.task_pane_action = action("任務窗格", "task_pane", "顯示或收合右側的任務窗格（AI 助手）", self.toggle_task_pane)
@@ -251,6 +262,7 @@ class DrawingWindow(QMainWindow):
             insert_menu.addAction(item)
         insert_menu.addSeparator()
         insert_menu.addAction(self.harness_action)
+        insert_menu.addAction(self.flat_view_action)
         sheet_menu = menus.addMenu("圖頁")
         sheet_menu.addAction(self.add_sheet_action)
         sheet_menu.addAction(self.delete_sheet_action)
@@ -282,6 +294,7 @@ class DrawingWindow(QMainWindow):
                 self.bom_action,
                 None,
                 self.harness_action,
+                self.flat_view_action,
             ],
         )
         manager.add_tab(
@@ -600,6 +613,7 @@ class DrawingWindow(QMainWindow):
         self.balloon_action.setEnabled(assembly and has_views)
         self.bom_action.setEnabled(assembly)
         self.harness_action.setEnabled(source.assembly is not None and bool(source.assembly.routing.routes))
+        self.flat_view_action.setEnabled(source.part is not None and _is_sheet_metal(source.part))
         self.delete_sheet_action.setEnabled(len(self._sheets()) > 1)
 
     def fit(self) -> None:
@@ -629,6 +643,11 @@ class DrawingWindow(QMainWindow):
         result = self.run("harness_view_add", {})
         if result.ok:
             self._switch_sheet(result.data["sheet_id"])
+
+    def add_flat_view(self) -> None:
+        result = self.run("flat_view_add", {})
+        if result.ok:
+            self.status(f"平板型式：{result.data['bends']} 道彎折，展開 {result.data['size'][0]:.2f} x {result.data['size'][1]:.2f} mm")
 
     def rebuild(self) -> None:
         self.controller.recompute()

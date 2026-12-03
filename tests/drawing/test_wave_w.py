@@ -111,7 +111,7 @@ def test_break_map_roundtrip_and_gap():
 
 def test_auxiliary_view_looks_perpendicular_to_the_picked_edge(drawing):
     front = drawing.ids["front"]
-    aux_id = ok(drawing.execute("view_auxiliary_add", {"parent_id": front, "p1": [-50, -5], "p2": [0, 45]}))["view_id"]
+    aux_id = ok(drawing.execute("view_auxiliary_add", {"parent_id": front, "p1": [-50, -5], "p2": [0, 45], "horizontal": True}))["view_id"]
     d = data(drawing)
     aux, parent = item_by_id(d, "views", aux_id), item_by_id(d, "views", front)
     frame, pframe = resolve_frame(d, aux), resolve_frame(d, parent)
@@ -205,7 +205,7 @@ def test_aligned_section_rejects_collinear_or_degenerate_lines(drawing):
     assert drawing.execute("view_aligned_section_add", {"parent_id": top, "p1": [-40, 0], "center": [0, 0], "p2": [40, 0]}).ok is False
     assert drawing.execute("view_aligned_section_add", {"parent_id": top, "p1": [0, 0], "center": [0, 0], "p2": [40, 10]}).ok is False
     assert not [v for v in data(drawing)["views"] if v["kind"] == "section"]  # nothing half-created
-    assert drawing.execute("view_aligned_section_add", {"parent_id": top, "p1": [-40, 0], "center": [200, 200], "p2": [300, 250]}).ok is False
+    assert drawing.execute("view_aligned_section_add", {"parent_id": top, "p1": [300, 300], "center": [400, 400], "p2": [500, 450]}).ok is False
 
 
 def test_aligned_section_flip_keeps_the_other_side_and_parent_marks_have_two_arrows(drawing):
@@ -557,7 +557,7 @@ def test_hole_table_groups_sizes_and_falls_back_to_circles(tmp_path):
     ok(session.execute("hole_table_add", {"view_id": top}))
     d = data(session)
     entries = hole_entries(d, item_by_id(d, "views", top), source_for(d))
-    assert [e.tag for e in entries] == ["A1", "A2"] and entries[0].size == "Ø10"
+    assert [e.tag for e in entries] == ["A1", "A2"] and entries[0].size == "Ø10 通孔"
     front = ok(session.execute("view_add", {"orientation": "front", "position": [100, 60]}))["view_id"]
     assert not session.execute("hole_table_add", {"view_id": front}).ok  # no round holes seen from the front
 

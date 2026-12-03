@@ -36,7 +36,7 @@ class AuxiliaryViewTool(Tool):
     def press(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         if self.edge is None:
             view = self.view_here(x, y)
-            if view is None or view["kind"] in ("detail", "harness"):
+            if view is None or view["kind"] in ("detail", "harness", "flat"):
                 self.win.status("請在模型視角、投影視圖或剖面視圖上按一下參考邊")
                 return
             pick = self.pick(view, x, y)
@@ -85,7 +85,7 @@ class AlignedSectionTool(Tool):
     title = "對齊剖面"
     hint = (
         "在視圖上依序按三點：剖面線起點、旋轉中心、斜切面的終點；再往箭頭要指的那一側按一下放置。"
-        "斜切面會繞旋轉中心轉到與第一段切面同一平面。"
+        "斜切面會繞旋轉中心轉到與第一段切面同一平面。要多折幾段（3 點以上）時，第三點之後按住 Shift 繼續按點。"
     )
 
     def __init__(self, window: "DrawingWindow") -> None:
@@ -100,23 +100,28 @@ class AlignedSectionTool(Tool):
     def press(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         if not self.points:
             view = self.view_here(x, y)
-            if view is None or view["kind"] in ("detail", "harness", "section"):
+            if view is None or view["kind"] in ("detail", "harness", "section", "flat"):
                 self.win.status("請在模型視角、投影視圖或輔助視圖上按一下，作為剖面線的起點")
                 return
             self.view, self.points = view, [(x, y)]
             return
-        if len(self.points) < 3:
+        extend = bool(mods & Qt.KeyboardModifier.ShiftModifier) and len(self.points) >= 3
+        if len(self.points) < 3 or extend:
             if math.dist((x, y), self.points[-1]) < 1.0:
                 return
             self.points.append((x, y))
-            if len(self.points) == 3:
-                self.win.status("往箭頭要指的那一側按一下放置剖面視圖")
+            if len(self.points) >= 3:
+                self.win.status("往箭頭要指的那一側按一下放置剖面視圖（按住 Shift 再按＝再加一個轉折點）")
             return
         assert self.view is not None
         (ax, ay), (bx, by) = self.points[0], self.points[1]
         flip = (bx - ax) * (y - ay) - (by - ay) * (x - ax) < 0
         local = [list(self.local(self.view, px, py)) for px, py in self.points]
-        params = {"parent_id": self.view["id"], "p1": local[0], "center": local[1], "p2": local[2], "flip": flip, "position": [x, y]}
+        params: dict[str, Any] = {"parent_id": self.view["id"], "flip": flip, "position": [x, y]}
+        if len(local) == 3:
+            params.update({"p1": local[0], "center": local[1], "p2": local[2]})
+        else:
+            params["path"] = local
         if self.win.run("view_aligned_section_add", params).ok:
             self.win.set_tool("select")
 
@@ -125,15 +130,15 @@ class AlignedSectionTool(Tool):
         scene.clear_preview()
         for p, q in zip(self.points, self.points[1:]):
             scene.add_preview_line(p, q)
-        if 1 <= len(self.points) < 3:
+        if 1 <= len(self.points) < 3 or (len(self.points) >= 3 and mods & Qt.KeyboardModifier.ShiftModifier):
             scene.add_preview_line(self.points[-1], (x, y))
-        elif len(self.points) == 3:
+        elif len(self.points) >= 3:
             (ax, ay), (bx, by) = self.points[0], self.points[1]
             length = math.hypot(bx - ax, by - ay) or 1.0
             nx, ny = (-(by - ay) / length, (bx - ax) / length)
             if (bx - ax) * (y - ay) - (by - ay) * (x - ax) < 0:
                 nx, ny = -nx, -ny
-            for px, py in (self.points[0], self.points[2]):
+            for px, py in (self.points[0], self.points[-1]):
                 scene.add_preview_line((px, py), (px + nx * 10, py + ny * 10))
 
     def cancel(self) -> bool:
@@ -167,7 +172,7 @@ class ProfileTool(Tool):
     def press(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         if self.view is None:
             view = self.view_here(x, y)
-            if view is None or view["kind"] == "harness":
+            if view is None or view["kind"] in ("harness", "flat"):
                 self.win.status("請在視圖上按一下")
                 return
             self.view = view

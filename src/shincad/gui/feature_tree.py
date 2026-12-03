@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem,
 
 from shincad.core.features import get_feature_type
 from shincad.core.sheetmetal_features import part_settings
+from shincad.kernel.bodies import body_reference, list_bodies
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.icons import faded_icon, icon, overlay_icon
 
@@ -21,6 +22,8 @@ KIND_FEATURE = "feature"
 KIND_ROLLBACK = "rollback"
 KIND_FLAT = "flat_pattern"
 KIND_MATERIAL = "material"
+KIND_BODIES = "bodies_folder"  # the 實體 folder of a multibody part
+KIND_BODY = "body"  # one body in it (value = its index in the part's shape)
 
 #: Fixed datum items; the plane names are the ones the sketch plane API uses.
 DATUM_ITEMS = (
@@ -50,6 +53,19 @@ _DATUM_ICONS = {
 }
 
 
+#: Icons of the wave AB feature types (imported bodies, multibody editing, direct face editing).
+BODY_FEATURE_ICONS = {
+    "imported_body": "import_body",
+    "combine": "body_combine",
+    "split_body": "body_split",
+    "move_body": "body_move",
+    "delete_body": "body_delete",
+    "move_face": "face_move",
+    "offset_face": "face_offset",
+    "delete_face": "face_delete",
+}
+
+
 def feature_icon_name(type_name: str, params: dict | None = None) -> str:
     """Icon name of a feature type ('' for types without an icon)."""
     cut = (params or {}).get("mode") == "cut"
@@ -73,6 +89,9 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
         "base_flange": "base_flange",
         "edge_flange": "edge_flange",
         "sketched_bend": "sketched_bend",
+        "miter_flange": "miter_flange",
+        "hem": "hem",
+        "closed_corner": "closed_corner",
         "sketch": "sketch",
         "ref_plane": "ref_plane",
         "ref_axis": "ref_axis",
@@ -83,7 +102,7 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
         "hole": "hole",
         "shell": "shell",
         "draft": "draft",
-    }.get(type_name, "")
+    }.get(type_name) or BODY_FEATURE_ICONS.get(type_name, "")
 
 
 def blank_icon() -> QIcon:
@@ -168,7 +187,8 @@ class FeatureTree(QTreeWidget):
             self.selection_changed.emit()
 
     def _fill(self, part) -> None:  # type: ignore[no-untyped-def]
-        root = QTreeWidgetItem(self, [part.name])
+        multi = part.configs.multi  # SolidWorks shows the active configuration next to the part name
+        root = QTreeWidgetItem(self, [f"{part.name} <{part.configs.active}>" if multi else part.name])
         root.setData(0, KIND_ROLE, KIND_PART)
         root.setIcon(0, icon("part"))
         document = self.controller.document
@@ -181,6 +201,7 @@ class FeatureTree(QTreeWidget):
             if hidden:
                 item.setForeground(0, _GREY)
         self._add_material(root, part)
+        self._add_bodies(root, part)
         for index, feature in enumerate(part.features):
             if part.rollback is not None and index == part.rollback:
                 self._add_rollback_marker(root)
@@ -207,6 +228,22 @@ class FeatureTree(QTreeWidget):
         if name is None:
             item.setForeground(0, _GREY)
 
+    def _add_bodies(self, root: QTreeWidgetItem, part) -> None:  # type: ignore[no-untyped-def]
+        """SolidWorks' 實體 folder; shown once the part has more than one body."""
+        bodies = list_bodies(part.shape)
+        if len(bodies) < 2:
+            return
+        folder = QTreeWidgetItem(root, [f"實體({len(bodies)})"])
+        folder.setData(0, KIND_ROLE, KIND_BODIES)
+        folder.setIcon(0, icon("bodies"))
+        folder.setToolTip(0, "零件裡的所有本體；點選本體可在組合、分割、移動等表單中使用")
+        for info in bodies:
+            item = QTreeWidgetItem(folder, [f"本體{info.index + 1}（{info.volume:.0f} mm³）"])
+            item.setData(0, KIND_ROLE, KIND_BODY)
+            item.setData(0, VALUE_ROLE, str(info.index))
+            item.setIcon(0, icon("body"))
+        folder.setExpanded(True)
+
     def _add_rollback_marker(self, root: QTreeWidgetItem) -> None:
         marker = QTreeWidgetItem(root, [ROLLBACK_TEXT])
         marker.setData(0, KIND_ROLE, KIND_ROLLBACK)
@@ -220,7 +257,7 @@ class FeatureTree(QTreeWidget):
         state = status.state if status is not None else "ok"
         tooltip = f"{label}：{feature.name}"
         if state == "suppressed":
-            text += " （已抑制）"
+            text += " （已壓縮）"
         item = QTreeWidgetItem(root, [text])
         item.setData(0, KIND_ROLE, KIND_FEATURE)
         item.setData(0, VALUE_ROLE, feature.id)
@@ -267,7 +304,12 @@ class FeatureTree(QTreeWidget):
 
     def item_for_key(self, key: Key) -> QTreeWidgetItem | None:
         """Tree item of ``(kind, value)`` (datum item or feature), else None."""
-        return next((i for i in self._items() if _key_of(i) == key), None)
+        found = next((i for i in self._items() if _key_of(i) == key), None)
+        if found is not None or key is None or key[0] != KIND_BODY:
+            return found
+        folder = next((i for i in self._items() if _key_of(i) == (KIND_BODIES, "")), None)
+        children = [folder.child(n) for n in range(folder.childCount())] if folder is not None else []
+        return next((c for c in children if _key_of(c) == key), None)
 
     def selected_key(self) -> Key | None:
         return _key_of(self.currentItem())
@@ -304,6 +346,18 @@ class FeatureTree(QTreeWidget):
 
     def act_delete(self, feature_id: str) -> bool:
         return self._run("feature_delete", feature_id=feature_id)
+
+    def act_delete_body(self, index: int, *, keep: bool) -> bool:
+        """Add a 刪除／保留本體 feature for body ``index`` of the part."""
+        part = self.controller.part
+        if part is None or part.shape is None:
+            return False
+        reference = body_reference(part.shape, index)
+        result = self.controller.execute(
+            "feature_add",
+            {"part_id": part.id, "type": "delete_body", "params": {"bodies": [reference], "keep": keep}},
+        )
+        return result.ok
 
     def act_set_suppressed(self, feature_id: str, suppressed: bool) -> bool:
         return self._run("feature_suppress", feature_id=feature_id, suppressed=suppressed)
@@ -390,6 +444,11 @@ class FeatureTree(QTreeWidget):
             if part is not None and part.material is not None:
                 menu.addAction("不指定材質", lambda: self._run("part_material_set", part_id=part.id, name=""))
             return menu
+        if kind == KIND_BODY and part is not None:
+            index = int(item.data(0, VALUE_ROLE))
+            menu.addAction(icon("body_delete"), "刪除本體", lambda: self.act_delete_body(index, keep=False))
+            menu.addAction(icon("body"), "保留本體（刪除其他本體）", lambda: self.act_delete_body(index, keep=True))
+            return menu
         if kind in (KIND_PLANE, KIND_ORIGIN):
             token = item.data(0, VALUE_ROLE) or "origin"
             hidden = self.controller.document.is_hidden(token)
@@ -409,7 +468,8 @@ class FeatureTree(QTreeWidget):
             menu.addAction("顯示" if hidden else "隱藏", lambda: self.act_set_visible(feature_id, hidden))
         menu.addAction("重新命名", lambda: self._rename_interactively(feature_id))
         menu.addAction("刪除", lambda: self.act_delete(feature_id))
-        suppress_text = "解除抑制" if feature.suppressed else "抑制"
+        # SolidWorks 壓縮／恢復壓縮: applies to the active configuration
+        suppress_text = "恢復壓縮" if feature.suppressed else "壓縮"
         menu.addAction(suppress_text, lambda: self.act_set_suppressed(feature_id, not feature.suppressed))
         menu.addSeparator()
         up = menu.addAction("上移", lambda: self.act_move(feature_id, -1))

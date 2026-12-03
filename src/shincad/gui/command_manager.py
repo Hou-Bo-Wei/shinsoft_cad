@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QAction
-from shincad.gui.icons import icon
+from shincad.gui.icons import icon, icon_path
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -36,6 +36,20 @@ STACK_BUTTON_HEIGHT = 21
 PAGE_MARGIN = 6
 PAGE_SPACING = 3
 MIN_WIDTH = 320
+
+
+def _split_button_style() -> str:
+    """Style sheet that draws the drop-down half of a split button as a clear 「▾」 (the native arrow is a faint chevron)."""
+    on, off = icon_path("menu_arrow"), icon_path("menu_arrow_off")
+    if on is None or off is None:
+        return ""
+    return (
+        "QToolButton:hover { background: #e8f1fc; }"
+        "QToolButton::menu-button { border-left: 1px solid #c4c4c4; width: 14px; }"
+        f"QToolButton::menu-button:hover {{ background: #dbe9fa; }}"
+        f"QToolButton::menu-arrow {{ image: url({on.as_posix()}); width: 10px; height: 10px; }}"
+        f"QToolButton::menu-arrow:disabled {{ image: url({off.as_posix()}); }}"
+    )
 
 
 class CommandGroup:
@@ -193,6 +207,7 @@ class CommandManager(QWidget):
         button.setMenu(menu)
         button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         button.setDefaultAction(group.actions[0])
+        button.setStyleSheet(_split_button_style())
         self._groups[button] = group
 
     # -- tabs -------------------------------------------------------------------------------------

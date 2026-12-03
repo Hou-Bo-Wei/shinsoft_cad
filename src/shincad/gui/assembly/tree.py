@@ -108,7 +108,9 @@ class AssemblyTree(QTreeWidget):
             for component in assembly.components:
                 state = status.components.get(component.id)
                 prefix = component_prefix(component.fixed, state.dof if state else 0, status.solved)
-                label = f"{prefix}{component.name}"
+                label = f"{prefix}{component.name}" + (f" <{component.config}>" if component.config else "")
+                if component.flexible:
+                    label += "（彈性）"
                 is_sub = component.part_path.lower().endswith(ASSEMBLY_SUFFIX)
                 item = self._item(root, KIND_COMPONENT, component.id, label, "assembly" if is_sub else "part")
                 if is_sub and not component.suppressed:
@@ -360,6 +362,12 @@ class AssemblyTree(QTreeWidget):
             sub = component.part_path.lower().endswith(ASSEMBLY_SUFFIX)
             menu.addAction("開啟子組合件" if sub else "開啟零件", lambda: self.open_part_requested.emit(value))
             menu.addAction("浮動" if component.fixed else "固定", lambda: self.act_toggle_fixed(value))
+            if sub:
+                menu.addAction(
+                    "設為剛性子組合件" if component.flexible else "設為彈性子組合件",
+                    lambda: self.act_toggle_flexible(value),
+                )
+            self._add_configuration_menu(menu, component)
             menu.addAction("解除抑制" if component.suppressed else "抑制", lambda: self.act_toggle_suppressed(value))
             menu.addAction("重新命名…", lambda: self.act_rename(value))
             menu.addSeparator()
@@ -395,11 +403,31 @@ class AssemblyTree(QTreeWidget):
             return None
         return menu
 
+    def _add_configuration_menu(self, menu: QMenu, component) -> None:  # type: ignore[no-untyped-def]
+        """「組態」 submenu: which configuration of the part file the component uses (only parts with several)."""
+        if component.part_path.lower().endswith(ASSEMBLY_SUFFIX):
+            return
+        names = library.configurations(component.part_path)
+        if len(names) < 2:
+            return
+        submenu = menu.addMenu("組態")
+        for name, text in (("", "零件檔存檔時的組態"), *((n, n) for n in names)):
+            action = submenu.addAction(text, lambda n=name: self.act_set_configuration(component.id, n))
+            action.setCheckable(True)
+            action.setChecked(name == component.config)
+
+    def act_set_configuration(self, component_id: str, config: str) -> None:
+        self.controller.execute("component_config_set", {"component_id": component_id, "config": config})
+
     # -- actions (also used by tests) ---------------------------------------------------------
 
     def act_toggle_fixed(self, component_id: str) -> None:
         fixed = self.controller.assembly.component(component_id).fixed
         self.controller.execute("component_float" if fixed else "component_fix", {"component_id": component_id})
+
+    def act_toggle_flexible(self, component_id: str) -> None:
+        flexible = self.controller.assembly.component(component_id).flexible
+        self.controller.execute("component_flexible", {"component_id": component_id, "flexible": not flexible})
 
     def act_toggle_suppressed(self, component_id: str) -> None:
         suppressed = self.controller.assembly.component(component_id).suppressed

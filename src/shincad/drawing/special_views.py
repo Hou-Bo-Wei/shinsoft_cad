@@ -12,7 +12,7 @@ import cadquery
 
 from shincad.drawing import clip2d
 from shincad.drawing.breaks import break_map
-from shincad.drawing.model import aligned_section_points, section_arrow
+from shincad.drawing.model import section_arrow, section_path
 from shincad.kernel.errors import KernelError
 from shincad.kernel.hlr import Frame
 
@@ -43,52 +43,125 @@ def _solids_of(shape: cadquery.Shape | None) -> bool:
     return shape is not None and not shape.isNull() and bool(shape.Solids())
 
 
+def _clip_halfplane(poly: list[Vec2], point: Vec2, normal: Vec2) -> list[Vec2]:
+    """``poly`` (convex) cut to ``{x : (x - point) . normal >= 0}`` (Sutherland-Hodgman)."""
+    out: list[Vec2] = []
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        da = (a[0] - point[0]) * normal[0] + (a[1] - point[1]) * normal[1]
+        db = (b[0] - point[0]) * normal[0] + (b[1] - point[1]) * normal[1]
+        if da >= 0:
+            out.append(a)
+        if (da > 0 > db) or (da < 0 < db):
+            t = da / (da - db)
+            out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+    return out
+
+
+def aligned_zones(path: list[Vec2], flip: bool, reach: float) -> list[list[Vec2]]:
+    """The convex zone polygon of every cutting segment of an aligned section line (parent view coordinates).
+
+    Segment ``i`` keeps the part of the arrow side that is closer to it than to its neighbours: the zones are
+    divided by the bisectors (into the retained region) of the vertices, which are the rotation centres.
+    """
+    n = len(path)
+    dirs: list[Vec2] = []
+    for i in range(n - 1):
+        dx, dy = path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            raise KernelError("對齊剖面的剖面線不可有長度為 0 的線段")
+        dirs.append((dx / length, dy / length))
+    side = -1.0 if flip else 1.0
+    bisectors: list[Vec2] = []  # at vertex k = 1 .. n - 2 (index k - 1)
+    for k in range(1, n - 1):
+        d_in, d_out = dirs[k - 1], dirs[k]
+        if abs(d_in[0] * d_out[1] - d_in[1] * d_out[0]) < 1e-6 and d_in[0] * d_out[0] + d_in[1] * d_out[1] > 0:
+            raise KernelError("對齊剖面的兩段剖面線不可共線（共線請用一般剖面視圖）")
+        a_ang = math.degrees(math.atan2(-d_in[1], -d_in[0]))  # back along the previous segment
+        b_ang = math.degrees(math.atan2(d_out[1], d_out[0]))  # forward along the next one
+        if side > 0:  # the retained side is the left of the path: from the forward ray counter-clockwise to the back ray
+            sweep = (a_ang - b_ang) % 360.0
+            mid = b_ang + sweep / 2.0
+        else:
+            sweep = (b_ang - a_ang) % 360.0
+            mid = a_ang + sweep / 2.0
+        bisectors.append((math.cos(math.radians(mid)), math.sin(math.radians(mid))))
+    cx = sum(p[0] for p in path) / n
+    cy = sum(p[1] for p in path) / n
+    zones: list[list[Vec2]] = []
+    for i in range(n - 1):
+        poly = [(cx - reach, cy - reach), (cx + reach, cy - reach), (cx + reach, cy + reach), (cx - reach, cy + reach)]
+        arrow = (-dirs[i][1] * side, dirs[i][0] * side)
+        poly = _clip_halfplane(poly, path[i], arrow)
+        for k, vertex_index in ((i, i), (i + 1, i + 1)):
+            if not 1 <= vertex_index <= n - 2:
+                continue
+            b = bisectors[vertex_index - 1]
+            v = path[vertex_index]
+            forward = dirs[vertex_index]
+            sign = 1.0 if (b[0] * forward[1] - b[1] * forward[0]) > 0 else -1.0  # side of the bisector the next segment is on
+            # segment i is on the forward side at its start vertex, on the other side at its end vertex
+            wanted = sign if vertex_index == i else -sign
+            normal = (-b[1] * wanted, b[0] * wanted)
+            poly = _clip_halfplane(poly, v, normal)
+        if len(poly) < 3:
+            raise KernelError("對齊剖面的剖面線形狀不合理（保留區域是空的）")
+        zones.append(poly)
+    return zones
+
+
 def aligned_section_shape(
     shape: cadquery.Shape, parent: Frame, section: dict[str, Any], origin: Vec3, size: float
 ) -> tuple[cadquery.Shape, list[tuple[Vec3, Vec3]], list[tuple[Vec3, Vec3]]]:
-    """The model cut along an aligned section line, the second cut rotated into the plane of the first.
+    """The model cut along an aligned section line of three or more points, every later cut rotated into the first.
 
-    The retained region is the sector between the two cutting half-planes on the arrow side. It is split in two along
-    its bisector; the half next to the second cutting plane is turned about the axis through the centre (parallel to the
-    parent's view direction) until that plane continues the first, so everything the section shows lies in one plane.
-    Returns the shape, the cutting plane ``(point, normal)`` of the first cut and the rotation axis as a "jog" line
-    (the two halves touch along it, which must not show as an edge).
+    The section line ``P0 - P1 - ... - Pn`` is a chain of cutting segments; its interior vertices are the rotation
+    centres (axes parallel to the parent's view direction). The retained region is split into one zone per segment
+    (see :func:`aligned_zones`); zone ``k`` is turned about ``P_k``, then ``P_k-1`` ... down to ``P_1`` until its cutting plane
+    continues the first one, so everything the section shows lies in one plane. Returns the shape, the cutting plane
+    ``(point, normal)`` of the first cut and the rotation axes as "jog" lines (zones touch along them, which must not
+    show as an edge).
     """
-    p1, centre, p2 = aligned_section_points(section)
-    r1 = (p1[0] - centre[0], p1[1] - centre[1])
-    r2 = (p2[0] - centre[0], p2[1] - centre[1])
-    if math.hypot(*r1) < 1e-9 or math.hypot(*r2) < 1e-9:
-        raise KernelError("對齊剖面的三個點不可重合")
-    a1 = math.degrees(math.atan2(r1[1], r1[0]))
-    a2 = math.degrees(math.atan2(r2[1], r2[0]))
-    cross = (centre[0] - p1[0]) * (p2[1] - centre[1]) - (centre[1] - p1[1]) * (p2[0] - centre[0])
-    if abs(cross) < 1e-6 * math.hypot(*r1) * math.hypot(*r2):
-        raise KernelError("對齊剖面的兩段剖面線不可共線（共線請用一般剖面視圖）")
+    path = [tuple(map(float, p)) for p in section_path(section)]
+    if len(path) < 3:
+        raise ValueError("對齊剖面的剖面線至少要有三個點：起點、旋轉中心（可以多個）、終點")
+    for p, q in zip(path, path[1:]):
+        if math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-9:
+            raise KernelError("對齊剖面的剖面線不可有長度為 0 的線段")
     flip = bool(section.get("flip"))
-    # the side to the left of the path p1 -> centre -> p2 is the sector swept clockwise from r1 to r2
-    left_sweep = -((a1 - a2) % 360.0)
-    sweep = (360.0 + left_sweep) if flip else left_sweep  # clockwise from r1 to r2 (negative) or the rest, counter-clockwise
-    bisector_start = a1
-    first = _sector_polygon(centre, bisector_start, sweep / 2.0, size)
-    second = _sector_polygon(centre, bisector_start + sweep / 2.0, sweep / 2.0, size)
+    zones = aligned_zones(path, flip, size)
+    dirs_deg = [math.degrees(math.atan2(path[i + 1][1] - path[i][1], path[i + 1][0] - path[i][0])) for i in range(len(path) - 1)]
     half = size * 2.0
-    near = shape.intersect(_prism(first, parent, origin, half))
-    far = shape.intersect(_prism(second, parent, origin, half))
-    # turn the far half so that the second cutting plane continues the first one beyond the centre
-    angle = (a1 + 180.0) - a2
-    centre_w = parent.to_world(centre, origin)
-    axis_end = (centre_w[0] + parent.eye[0], centre_w[1] + parent.eye[1], centre_w[2] + parent.eye[2])
+    eye = parent.eye
+
+    def turn(piece: cadquery.Shape, index: int) -> cadquery.Shape:
+        """Rotate ``piece`` (a zone of segment ``index``) into the plane of the first cut."""
+        for j in range(index, 0, -1):
+            centre_w = parent.to_world(path[j], origin)
+            axis_end = (centre_w[0] + eye[0], centre_w[1] + eye[1], centre_w[2] + eye[2])
+            piece = piece.rotate(cadquery.Vector(*centre_w), cadquery.Vector(*axis_end), dirs_deg[j - 1] - dirs_deg[j])
+        return piece
+
     pieces = []
-    if _solids_of(near):
-        pieces.append(near)
-    if _solids_of(far):
-        pieces.append(far.rotate(cadquery.Vector(*centre_w), cadquery.Vector(*axis_end), angle))
+    for index, polygon in enumerate(zones):
+        part = shape.intersect(_prism(polygon, parent, origin, half))
+        if _solids_of(part):
+            pieces.append(turn(part, index) if index else part)
     if not pieces:
         raise KernelError("剖面線沒有穿過模型，請把剖面線拉到模型上")
     combined = pieces[0] if len(pieces) == 1 else cadquery.Compound.makeCompound(pieces)
     ax, ay = section_arrow(section)
     normal = parent.direction_to_world((ax, ay))
-    return combined, [(centre_w, normal)], [(centre_w, parent.eye)]
+    first_w = parent.to_world(path[1], origin)
+    jogs: list[tuple[Vec3, Vec3]] = []
+    for j in range(1, len(path) - 1):
+        point = parent.to_world(path[j], origin)
+        probe = cadquery.Vertex.makeVertex(*point)
+        probe = turn(probe, j - 1) if j > 1 else probe
+        jogs.append(((probe.X, probe.Y, probe.Z), eye))
+    return combined, [(first_w, normal)], jogs
 
 
 def broken_out_shape(

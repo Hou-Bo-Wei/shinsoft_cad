@@ -11,12 +11,12 @@ import cadquery
 
 from shincad.drawing import geom2d
 from shincad.drawing.model import item_by_id, resolve_frame, section_arrow, section_path, section_steps
-from shincad.drawing.source import ModelSource, exploded_source
+from shincad.drawing.source import ModelSource, configured_source, exploded_source
 from shincad.drawing.special_views import aligned_section_shape, apply_post, broken_out_shape, post_signature
 from shincad.kernel.errors import KernelError
 from shincad.kernel.hlr import Curve, Frame, hlr_project
 
-__all__ = ["ViewGeometry", "clear_cache", "compute_view", "is_exploded", "view_extent", "view_source"]
+__all__ = ["ViewGeometry", "clear_cache", "compute_view", "is_exploded", "view_configuration", "view_extent", "view_source"]
 
 Vec2 = tuple[float, float]
 Vec3 = tuple[float, float, float]
@@ -39,6 +39,8 @@ class ViewGeometry:
     #: View coordinates that sit at the view's reference point on the sheet (a detail view: the circle centre).
     offset: Vec2 = (0.0, 0.0)
     error: str = ""
+    #: Bend centre lines of a flat pattern view (view coordinates), drawn as thin centre lines.
+    bend_lines: list[tuple[Vec2, Vec2]] = field(default_factory=list)
     #: A crop view with a polygon / spline profile shows only what lies inside this polygon (view coordinates).
     crop_polygon: list[Vec2] | None = None
 
@@ -80,15 +82,31 @@ def is_exploded(drawing: dict[str, Any], view: dict[str, Any]) -> bool:
     return False
 
 
+def view_configuration(drawing: dict[str, Any], view: dict[str, Any]) -> str:
+    """The part configuration (組態) the view shows: its own ``configuration``, else its parent's (a derived view follows)."""
+    seen = 0
+    while view is not None and seen < 20:
+        if view.get("configuration"):
+            return str(view["configuration"])
+        parent = view.get("parent")
+        view = next((v for v in drawing.get("views", []) if v["id"] == parent), None) if parent else None  # type: ignore[assignment]
+        seen += 1
+    return ""
+
+
 def view_source(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource) -> ModelSource:
-    """The model as ``view`` shows it: assembled, or exploded when the view asks for it."""
-    return exploded_source(source) if source.assembly is not None and is_exploded(drawing, view) else source
+    """The model as ``view`` shows it: assembled, or exploded when the view asks for it; a part in the view's configuration."""
+    if source.assembly is not None:
+        return exploded_source(source) if is_exploded(drawing, view) else source
+    return configured_source(source, view_configuration(drawing, view))
 
 
 def view_key(drawing: dict[str, Any], view: dict[str, Any]) -> tuple:
     kind = view.get("kind", "model")
     frame = resolve_frame(drawing, view)
     base = (kind, _r(frame.eye), _r(frame.right), _r(frame.up), is_exploded(drawing, view), _broken_out_key(view))
+    if view_configuration(drawing, view):
+        base += (view_configuration(drawing, view),)
     if kind == "section":
         s = view["section"]
         return base + (
@@ -262,6 +280,8 @@ def _compute_base(drawing: dict[str, Any], view: dict[str, Any], source: ModelSo
     origin = source.center
     if view.get("kind") == "harness":
         return _harness_geometry(source, frame, origin)
+    if view.get("kind") == "flat":
+        return _flat_geometry(source, frame, origin)
     if source.shape is None:
         return ViewGeometry(frame, origin, error=source.error or "沒有模型")
     key = (key_source.key, view_key(drawing, view))
@@ -317,6 +337,23 @@ def _harness_geometry(source: ModelSource, frame: Frame, origin: Vec3) -> ViewGe
         return ViewGeometry(frame, origin, error=str(exc))
     except Exception as exc:  # noqa: BLE001
         return ViewGeometry(frame, origin, error=f"攤平佈線失敗：{exc}")
+    _cache[key] = geometry
+    return geometry
+
+
+def _flat_geometry(source: ModelSource, frame: Frame, origin: Vec3) -> ViewGeometry:
+    key = (source.key, "flat")
+    hit = _cache.get(key)
+    if hit is not None:
+        return hit
+    from shincad.drawing.flat_view import flat_geometry
+
+    try:
+        geometry = flat_geometry(source, frame, origin)
+    except KernelError as exc:
+        return ViewGeometry(frame, origin, error=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return ViewGeometry(frame, origin, error=f"平板型式運算失敗：{exc}")
     _cache[key] = geometry
     return geometry
 

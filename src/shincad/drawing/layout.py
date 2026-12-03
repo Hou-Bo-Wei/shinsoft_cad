@@ -13,6 +13,7 @@ from typing import Any
 
 from shincad.drawing import prims as P
 from shincad.drawing.annotate import dim_prims
+from shincad.drawing.breaks import BreakMap, break_line_prims, break_map
 from shincad.drawing.render import view_transform
 from shincad.drawing.resolve import resolve_dimension
 from shincad.drawing.source import ModelSource
@@ -131,8 +132,30 @@ def _prim_parts(prims: list[P.Prim]) -> tuple[list[Seg], list[Box]]:
     return segs, boxes
 
 
-def _candidates(dim: dict[str, Any], scale: float) -> list[list[float]]:
-    """Placements to try (view coordinates), nearest to the current one first."""
+def _candidates(dim: dict[str, Any], scale: float, bmap: BreakMap | None = None) -> list[list[float]]:
+    """Placements to try (view coordinates), nearest to the current one first.
+
+    In a broken view the steps are taken in the *drawn* coordinates (so that a step is the same paper distance on both sides
+    of a gap) and candidates that would land inside a gap between the halves are dropped.
+    """
+    out = _raw_candidates(dim, scale)
+    if bmap is None or not bmap.active:
+        return out
+    kind = dim["type"]
+    ref = tuple(dim["pts"][0]) if kind in ("diameter", "radius", "callout") else tuple(dim["placement"])
+    drawn_ref = bmap.map_point(ref)  # type: ignore[arg-type]
+    gaps = [bmap.gap_edges(0), bmap.gap_edges(1)]
+    result: list[list[float]] = [out[0]]
+    for cand in out[1:]:
+        drawn = (drawn_ref[0] + cand[0] - ref[0], drawn_ref[1] + cand[1] - ref[1])
+        if any(left < drawn[axis] < right for axis in (0, 1) for left, right, _style in gaps[axis]):
+            continue
+        back = bmap.unmap_point(drawn)
+        result.append([back[0], back[1]])
+    return result
+
+
+def _raw_candidates(dim: dict[str, Any], scale: float) -> list[list[float]]:
     cur = dim["placement"]
     kind = dim["type"]
     out: list[list[float]] = [list(cur)]
@@ -215,6 +238,15 @@ def declutter_sheet(drawing: dict[str, Any], sheet_id: str, source: ModelSource,
         transforms[view["id"]] = (to_paper, scale)
         for seg in _curve_segments(geometry.curves(hidden=view.get("display", "hidden_removed") != "hidden_removed"), to_paper):
             view_grid.add(seg)
+        bmap = break_map(view, scale)
+        extent = geometry.bbox(hidden=True) if bmap.active else None
+        if extent is not None:  # the break lines are part of the drawing: a text must not sit on one
+            px, py = view.get("position", [0.0, 0.0])
+            ox, oy = geometry.offset
+            linear = lambda p, px=px, py=py, ox=ox, oy=oy, s=scale: (px + (p[0] - ox) * s, py + (p[1] - oy) * s)  # noqa: E731
+            segs, _boxes = _prim_parts(break_line_prims(view, bmap, linear, scale, extent, f"view:{view['id']}"))
+            for seg in segs:
+                view_grid.add(seg)
     fixed_grid = _Grid()
     fixed_boxes: list[Box] = []
     movers: list[tuple[dict[str, Any], dict[str, Any], list[float]]] = []  # (stored dim, effective dim, shift)
@@ -242,7 +274,7 @@ def declutter_sheet(drawing: dict[str, Any], sheet_id: str, source: ModelSource,
             ring = (anchors[0], float(effective.get("radius") or 0.0) * scale)
         origin = effective["placement"]
         best: tuple[float, list[float]] | None = None
-        for k, cand in enumerate(_candidates(effective, scale)):
+        for k, cand in enumerate(_candidates(effective, scale, break_map(view, scale))):
             trial = {**effective, "placement": cand}
             segs, tboxes = _prim_parts(dim_prims(trial, to_paper, scale))
             cost = _cost(segs, tboxes, anchors, ring, view_grid, fixed_grid, fixed_boxes) + 0.02 * k

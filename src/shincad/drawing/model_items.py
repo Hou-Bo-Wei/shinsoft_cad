@@ -10,7 +10,7 @@ from shincad.drawing import geom2d
 from shincad.drawing.model import resolve_frame, view_scale
 from shincad.drawing.source import ModelSource
 from shincad.drawing.feature_dims import ViewContext, feature_items
-from shincad.drawing.views import compute_view, view_key
+from shincad.drawing.views import compute_view, view_key, view_source
 from shincad.kernel.hlr import Frame
 from shincad.sketch.features import effective_sketch_data
 from shincad.sketch.model import Arc, Circle, Line, Point, Sketch
@@ -275,6 +275,7 @@ def _contexts(drawing: dict[str, Any], source: ModelSource):  # type: ignore[no-
 
 
 def _view_dimensions(drawing: dict[str, Any], view: dict[str, Any], source: ModelSource, *, once: bool) -> list[dict[str, Any]]:
+    source = view_source(drawing, view, source)  # the part in the view's configuration
     part = source.part
     frame = resolve_frame(drawing, view)
     origin = source.center
@@ -300,6 +301,7 @@ def model_dimensions(
     Sketch dimensions and extrude depths go in every view whose plane they lie in; hole, fillet, chamfer, shell and
     draft items (``feature_dims``) only in the first view that shows them true size (unless ``once`` is False).
     """
+    source = view_source(drawing, view, source)
     part = source.part
     if part is None or view.get("kind") not in ("model", "projected"):
         return []

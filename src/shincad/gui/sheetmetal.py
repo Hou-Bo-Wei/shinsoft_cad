@@ -21,6 +21,7 @@ __all__ = ["SheetMetalTools"]
 
 DEFAULT_FLANGE_LENGTH = 20
 DEFAULT_FLANGE_ANGLE = 90
+DEFAULT_HEM_LENGTH = 10
 SHEET_TAB = "鈑金"
 
 
@@ -48,6 +49,16 @@ class SheetMetalTools(QObject):
         self.edge_flange_action: QAction = make_action(
             window, "邊線凸緣", "edge_flange", "在選取的鈑金端面長邊加一段折起的凸緣", self.insert_edge_flange
         )
+        self.miter_flange_action: QAction = make_action(
+            window, "斜接凸緣", "miter_flange",
+            "沿一串相連的鈑金邊加凸緣，轉角處斜接並留間隙（可選凸緣輪廓草圖）", self.insert_miter_flange,
+        )
+        self.hem_action: QAction = make_action(
+            window, "摺邊", "hem", "把鈑金邊折回（閉合、開放、淚滴形、捲邊）", self.insert_hem
+        )
+        self.closed_corner_action: QAction = make_action(
+            window, "閉合角落", "closed_corner", "延伸一個凸緣的端面去閉合與相鄰凸緣之間的角落", self.insert_closed_corner
+        )
         self.sketched_bend_action: QAction = make_action(
             window, "繪製的彎折", "sketched_bend", "沿畫在鈑金平面上的一條草圖線折彎", self.insert_sketched_bend
         )
@@ -73,14 +84,18 @@ class SheetMetalTools(QObject):
     def command_items(self) -> list[QAction | None]:
         """Buttons of the 鈑金 tab."""
         return [
-            self.base_flange_action, self.edge_flange_action, self.sketched_bend_action, None,
+            self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
+            self.sketched_bend_action, self.closed_corner_action, None,
             self.flatten_action, self.export_action, None, self.sheet_metal_action,
         ]
 
     def add_to_menu(self, menu) -> None:  # type: ignore[no-untyped-def]
         """Put the commands in a 鈑金 submenu of ``menu`` (the 插入 menu)."""
         submenu = menu.addMenu("鈑金")
-        for action in (self.base_flange_action, self.edge_flange_action, self.sketched_bend_action):
+        for action in (
+            self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
+            self.sketched_bend_action, self.closed_corner_action,
+        ):
             submenu.addAction(action)
         submenu.addSeparator()
         for action in (self.flatten_action, self.export_action, self.sheet_metal_action):
@@ -88,7 +103,8 @@ class SheetMetalTools(QObject):
 
     def actions(self) -> tuple[QAction, ...]:
         return (
-            self.base_flange_action, self.edge_flange_action, self.sketched_bend_action,
+            self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
+            self.sketched_bend_action, self.closed_corner_action,
             self.sheet_metal_action, self.flatten_action, self.export_action,
         )
 
@@ -107,6 +123,9 @@ class SheetMetalTools(QObject):
         self.sheet_metal_action.setEnabled(free)
         self.base_flange_action.setEnabled(free and sketch_selected and (part.shape is None))
         self.edge_flange_action.setEnabled(free and solid)
+        self.miter_flange_action.setEnabled(free and solid)
+        self.hem_action.setEnabled(free and solid)
+        self.closed_corner_action.setEnabled(free and solid)
         self.sketched_bend_action.setEnabled(free and solid and sketch_selected)
         self.flatten_action.setEnabled(free and solid)
         self.export_action.setEnabled(free and solid)
@@ -157,6 +176,20 @@ class SheetMetalTools(QObject):
         return self._panel().new_feature(
             "edge_flange", {"angle": DEFAULT_FLANGE_ANGLE, "length": DEFAULT_FLANGE_LENGTH}
         )
+
+    def insert_miter_flange(self) -> bool:
+        """斜接凸緣; a selected sketch in the tree becomes its profile."""
+        initial: dict = {"angle": DEFAULT_FLANGE_ANGLE, "length": DEFAULT_FLANGE_LENGTH}
+        sketch = self._selected_sketch()
+        if sketch is not None:
+            initial["sketch"] = sketch.id
+        return self._panel().new_feature("miter_flange", initial)
+
+    def insert_hem(self) -> bool:
+        return self._panel().new_feature("hem", {"hem_type": "closed", "length": DEFAULT_HEM_LENGTH})
+
+    def insert_closed_corner(self) -> bool:
+        return self._panel().new_feature("closed_corner", {})
 
     def insert_sketched_bend(self) -> bool:
         sketch = self._selected_sketch()

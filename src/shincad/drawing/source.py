@@ -11,7 +11,7 @@ from typing import Any
 import cadquery
 import numpy as np
 
-__all__ = ["ModelSource", "SourceComponent", "exploded_source", "load_source", "source_for", "invalidate"]
+__all__ = ["ModelSource", "SourceComponent", "configured_source", "exploded_source", "load_source", "source_for", "invalidate"]
 
 Vec3 = tuple[float, float, float]
 
@@ -44,6 +44,8 @@ class ModelSource:
     #: View coordinates are measured from this point (default: the centre of the bounding box).
     origin: Vec3 | None = None
     exploded: bool = False
+    #: Part configuration (組態) this part was loaded in; empty = the one saved as active.
+    config: str = ""
 
     @property
     def bbox(self) -> tuple[Vec3, Vec3]:
@@ -62,7 +64,7 @@ class ModelSource:
     @property
     def key(self) -> tuple:
         """Changes whenever a file the model depends on changes (used to invalidate view geometry)."""
-        return (self.kind, self.path, tuple(self.deps), self.exploded)
+        return (self.kind, self.path, tuple(self.deps), self.exploded) + ((self.config,) if self.config else ())
 
 
 _cache: dict[str, ModelSource] = {}
@@ -85,10 +87,10 @@ def invalidate(path: str | None = None) -> None:
             _cache.pop(str(Path(path)), None)
 
 
-def _load_part(path: str) -> ModelSource:
+def _load_part(path: str, config: str = "") -> ModelSource:
     from shincad.core.fileio import FileFormatError, load_document
 
-    source = ModelSource("part", path, deps=[_stamp(path)])
+    source = ModelSource("part", path, deps=[_stamp(path)], config=config)
     try:
         document = load_document(path)
     except FileFormatError as exc:
@@ -98,6 +100,12 @@ def _load_part(path: str) -> ModelSource:
         source.error = f"無法讀取零件檔 '{path}'：{exc}"
         return source
     part = document.parts[0] if document.parts else None
+    if part is not None and config:
+        if not part.configs.has(config):
+            source.error = f"零件檔 '{Path(path).name}' 沒有組態「{config}」（有：{'、'.join(part.configs.names())}）"
+            return source
+        part.configs.activate(config)
+        part.rebuild()
     if part is None or part.shape is None:
         source.error = f"零件檔 '{Path(path).name}' 沒有實體"
         return source
@@ -203,6 +211,20 @@ def load_source(path: str, kind: str) -> ModelSource:
         source = _load_assembly(path) if kind == "assembly" else _load_part(path)
         _cache[key] = source
         return source
+
+
+def configured_source(source: ModelSource, config: str) -> ModelSource:
+    """``source`` (a part) loaded in part configuration ``config`` (cached like the main source); others are returned as is."""
+    if not config or source.kind != "part" or source.config == config or not source.path:
+        return source
+    key = f"{Path(source.path)}::{config}"
+    with _lock:
+        entry = _cache.get(key)
+        if entry is not None and all(_stamp(p) == (p, m, s) for p, m, s in entry.deps):
+            return entry
+        result = _load_part(source.path, config)
+        _cache[key] = result
+        return result
 
 
 def source_for(drawing: dict[str, Any]) -> ModelSource:

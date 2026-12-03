@@ -198,6 +198,8 @@ def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeo
     elif display == "wireframe":
         out += _curve_prims(drawn(geometry.hidden), to_paper, scale, "VISIBLE", "continuous", 0.35, owner)
     out += _hatch_prims(geometry, to_paper, scale, owner, view, bmap)
+    for a, b in geometry.bend_lines:
+        out.append(P.line("CENTER", to_paper(a), to_paper(b), style="center", width=0.25, owner=owner))
     for (lx, ly), label, angle in geometry.labels:
         a = math.radians(angle)
         px_, py_ = to_paper((lx, ly))
@@ -221,6 +223,10 @@ def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeo
         xs, ys = [p[0] for p in outline], [p[1] for p in outline]
         paper_box = (min(xs), min(ys), max(xs), max(ys))
     kind = view.get("kind")
+    if paper_box is not None and kind == "flat":
+        cx = (paper_box[0] + paper_box[2]) / 2
+        out.append(P.text("TEXT", (cx, paper_box[1] - 4.0), "平板型式", height=5.0, anchor="tc", owner=owner))
+        out.append(P.text("TEXT", (cx, paper_box[1] - 11.0), f"比例 {format_scale(scale)}", height=3.5, anchor="tc", owner=owner))
     if paper_box is not None and kind in ("section", "detail", "auxiliary"):
         letter = view.get("label", "")
         cx = (paper_box[0] + paper_box[2]) / 2
@@ -359,6 +365,10 @@ def table_data(drawing: dict[str, Any], table: dict[str, Any], source: ModelSour
         return [w for _h, w in WIRE_COLUMNS], wire_table(source)
     if table.get("kind") == "hole":
         return hole_table_data(drawing, table, source)
+    if table.get("kind") == "bend":
+        from shincad.drawing.flat_view import BEND_COLUMNS, bend_table
+
+        return [w for _h, w in BEND_COLUMNS], bend_table(source)
     columns = table.get("columns", [])
     widths = [float(c[1]) for c in columns]
     count = len(widths)

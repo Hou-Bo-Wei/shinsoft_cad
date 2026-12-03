@@ -16,7 +16,7 @@ from typing import Any
 import cadquery
 import numpy as np
 
-from shincad.assembly import couplings
+from shincad.assembly import couplings, nested
 from shincad.assembly import poses as P
 from shincad.assembly.entities import MateReferenceError, edge_polyline, entity_from_ref
 from shincad.assembly.library import library
@@ -77,7 +77,7 @@ class AssemblyStatus:
 
 
 def library_shape(component: Component) -> tuple[cadquery.Shape | None, str]:
-    return library.load(component.part_path)
+    return library.load(component.part_path, component.config)
 
 
 @dataclass
@@ -90,6 +90,10 @@ class Problem:
     mate_errors: dict[str, str]
     shapes: dict[str, cadquery.Shape | None]
     component_errors: dict[str, str]
+    #: parts below a rigid subassembly: nested id -> (body id, matrix from the part's coordinates to the body's)
+    aliases: dict[str, tuple[str, np.ndarray]] = field(default_factory=dict)
+    #: ids of the frames of flexible subassemblies (bodies without geometry of their own)
+    frames: set[str] = field(default_factory=set)
 
     def constraint_of(self, mate_id: str) -> Constraint | None:
         return next((c for c in self.constraints if c.id == mate_id), None)
@@ -111,6 +115,17 @@ def component_shapes(
         shapes[component.id] = shape
         if shape is None:
             errors[component.id] = error or "沒有實體"
+    plans = nested.plans_of(assembly)
+    for plan in plans.values():
+        if not plan.top.flexible:
+            continue
+        for frame in plan.frames:  # a flexible subassembly is drawn through its parts
+            shapes[frame] = None
+    for record in nested.virtual_components(assembly, plans):
+        shape, error = shape_of(record)
+        shapes[record.id] = shape
+        if shape is None and record.id not in plans:
+            errors[record.id] = error or "沒有實體"
     return shapes, errors
 
 
@@ -129,43 +144,89 @@ def _mate_name(mate: Mate) -> str:
 
 def build_problem(assembly: Assembly, shape_of: ShapeOf = library_shape) -> Problem:
     shapes, component_errors = component_shapes(assembly, shape_of)
+    plans = nested.plans_of(assembly)
     active = [c for c in assembly.components if not c.suppressed]
-    index = {c.id: i for i, c in enumerate(active)}
+    virtual = nested.virtual_components(assembly, plans)
+    index = {c.id: i for i, c in enumerate([*active, *virtual])}
     bodies = [Body(c.id, P.from_list(c.transform), c.fixed) for c in active]
+    bodies += [Body(c.id, P.from_list(c.transform), False) for c in virtual]
+    aliases = nested.alias_matrices(assembly, plans)
+    frames = {f for plan in plans.values() if plan.top.flexible for f in plan.frames}
+    # a part below a rigid subassembly is mated through its subassembly's body
+    lookup_index = dict(index)
+    lookup_shapes = dict(shapes)
+    matrices: dict[str, np.ndarray] = {}
+    for alias_id, (body_id, matrix) in aliases.items():
+        if body_id not in index:
+            continue
+        lookup_index[alias_id] = index[body_id]
+        matrices[alias_id] = matrix
+        record = nested.component_record(assembly, alias_id) if nested.find_node(assembly, alias_id) else None
+        if record is not None:
+            lookup_shapes[alias_id] = shape_of(record)[0]
     constraints: list[Constraint] = []
     errors: dict[str, str] = {}
-    for mate in assembly.mates:
+    known = {c.id for c in assembly.components} | {c.id for c in virtual} | set(aliases)
+    mates = list(assembly.mates)
+    for plan in plans.values():
+        if plan.top.flexible and not plan.top.suppressed:
+            mates.extend(plan.mates)
+            for frame_id, body_id, relative in plan.locks:
+                if frame_id in index and body_id in index:
+                    constraints.append(
+                        Constraint(f"{frame_id}#lock:{body_id}", "lock", index[frame_id], index[body_id], relative=relative)
+                    )
+    for mate in mates:
         if mate.suppressed:
             continue
         involved = mate.components()
-        if any(cid not in index for cid in involved):
-            if all(cid in {c.id for c in assembly.components} for cid in involved):
+        if any(cid not in lookup_index for cid in involved):
+            if all(nested.top_id(cid) in {c.id for c in assembly.components} and cid in known for cid in involved):
                 continue  # one of its components is suppressed: the mate rests with it
             errors[mate.id] = "結合參考的零組件已不存在"
             continue
         try:
-            constraint = _constraint_of(mate, index, shapes, bodies, assembly)
+            constraint = _constraint_of(mate, lookup_index, lookup_shapes, bodies, assembly, matrices, frames)
         except MateReferenceError as exc:
             errors[mate.id] = str(exc)
             continue
         if constraint is not None:
             constraints.append(constraint)
-    return Problem(assembly, bodies, index, constraints, errors, shapes, component_errors)
+    return Problem(assembly, bodies, index, constraints, errors, shapes, component_errors, aliases, frames)
 
 
 def _datums_of(assembly: Assembly, ref: Any) -> tuple:
     """Reference planes/axes of the part behind ``ref`` (only looked up for ``ref_plane``/``ref_axis``)."""
     if ref.kind not in FEATURE_KINDS or ref.component is None:
         return ()
-    return library.datums(assembly.component(ref.component).part_path)
+    try:
+        record = nested.component_record(assembly, ref.component)
+    except KeyError:
+        return ()
+    return library.datums(record.part_path, record.config)
+
+
+def _entity(
+    ref: Any, shapes: dict[str, cadquery.Shape | None], assembly: Assembly, matrices: dict[str, np.ndarray],
+    frames: set[str],
+) -> Entity | None:
+    """Geometry of ``ref`` in the coordinates of the body it belongs to (a part inside a rigid subassembly is
+    moved to where it sits in the subassembly)."""
+    if ref.component in frames and ref.kind in ("face", "edge", "vertex"):
+        raise MateReferenceError("彈性子組合件本身沒有幾何，請改選它裡面的零組件的面、邊或頂點")
+    entity = entity_from_ref(ref, shapes.get(ref.component) if ref.component else None, _datums_of(assembly, ref))
+    if entity is not None and ref.component in matrices:
+        entity = nested.transform_entity(entity, matrices[ref.component])
+    return entity
 
 
 def _constraint_of(
     mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], bodies: list[Body],
-    assembly: Assembly,
+    assembly: Assembly, matrices: dict[str, np.ndarray] | None = None, frames: set[str] | None = None,
 ) -> Constraint | None:
+    matrices, frames = matrices or {}, frames or set()
     if mate.type in EXTENDED_TYPES:
-        return _extended_constraint(mate, index, shapes, bodies, assembly)
+        return _extended_constraint(mate, index, shapes, bodies, assembly, matrices, frames)
     ref_a, ref_b = mate.refs
     a = index[ref_a.component] if ref_a.component else -1
     b = index[ref_b.component] if ref_b.component else -1
@@ -180,8 +241,8 @@ def _constraint_of(
         else:
             rel = P.from_list(relative)
         return Constraint(mate.id, "lock", a, b, relative=rel)
-    ea = entity_from_ref(ref_a, shapes.get(ref_a.component) if ref_a.component else None, _datums_of(assembly, ref_a))
-    eb = entity_from_ref(ref_b, shapes.get(ref_b.component) if ref_b.component else None, _datums_of(assembly, ref_b))
+    ea = _entity(ref_a, shapes, assembly, matrices, frames)
+    eb = _entity(ref_b, shapes, assembly, matrices, frames)
     assert ea is not None and eb is not None
     if a == b:
         raise MateReferenceError("結合的兩個參考不可屬於同一個零組件")
@@ -204,7 +265,7 @@ def _constraint_of(
 
 def _extended_constraint(
     mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], bodies: list[Body],
-    assembly: Assembly,
+    assembly: Assembly, matrices: dict[str, np.ndarray], frames: set[str],
 ) -> Constraint:
     """Constraint of a 寬度 / 對稱 / 路徑 / 齒輪 / 齒條與小齒輪 / 螺旋 mate."""
     label = MATE_LABELS[mate.type]
@@ -213,14 +274,14 @@ def _extended_constraint(
         return index[ref.component] if ref.component else -1
 
     def entity_of(ref: Any) -> Entity:
-        entity = entity_from_ref(ref, shapes.get(ref.component) if ref.component else None, _datums_of(assembly, ref))
+        entity = _entity(ref, shapes, assembly, matrices, frames)
         if entity is None:
             raise MateReferenceError(f"「{label}」結合需要面、邊、點或基準面，不能選整個零組件")
         return entity
 
     refs = mate.refs
     if mate.type == "path":
-        return _path_constraint(mate, index, shapes, entity_of, body_of)
+        return _path_constraint(mate, index, shapes, entity_of, body_of, assembly, matrices)
     entities = [entity_of(r) for r in refs]
     owners = [body_of(r) for r in refs]
     if mate.type == "width":
@@ -281,33 +342,53 @@ def _default_coupling_value(mate_type: str, ea: Entity, eb: Entity) -> float:
 
 def _path_constraint(
     mate: Mate, index: dict[str, int], shapes: dict[str, cadquery.Shape | None], entity_of: Any, body_of: Any,
+    assembly: Assembly, matrices: dict[str, np.ndarray],
 ) -> Constraint:
+    """A point follows a path: the edges of one body (a part, or parts of one rigid subassembly) or one of the
+    assembly's own 3D curves (fixed in the world)."""
     from shincad.kernel import references as kernel_refs
     from shincad.kernel.errors import KernelError
 
-    point_ref, edge_refs = mate.refs[0], mate.refs[1:]
+    point_ref, path_refs = mate.refs[0], mate.refs[1:]
     point = entity_of(point_ref)
     if point.kind != "point":
         raise MateReferenceError("路徑結合的第一個選取必須是點（頂點、原點或球面）")
-    owner_ids = {r.component for r in edge_refs}
-    if len(owner_ids) != 1 or None in owner_ids or any(r.kind != "edge" for r in edge_refs):
-        raise MateReferenceError("路徑結合的路徑必須是同一個零組件上的一條或多條邊")
-    owner = next(iter(owner_ids))
-    assert owner is not None
-    shape = shapes.get(owner)
-    if shape is None:
-        raise MateReferenceError("路徑所屬的零組件沒有可用的實體")
-    pieces = []
-    for ref in edge_refs:
+    if any(r.kind == "curve" for r in path_refs):
+        if len(path_refs) != 1:
+            raise MateReferenceError("路徑結合用組合件曲線時，只能選一條曲線")
         try:
-            pieces.append(edge_polyline(shape, kernel_refs.resolve_edge_reference(shape, ref.selector)))
+            curve = assembly.curve(path_refs[0].name)
+        except KeyError as exc:
+            raise MateReferenceError(exc.args[0]) from None
+        world = np.array(curve.polyline(), dtype=float)
+        a = body_of(point_ref)
+        if a < 0:
+            raise MateReferenceError("路徑結合的點必須屬於某個零組件")
+        return Constraint(mate.id, "path", a, -1, point, Entity("curve", world[0], path=world))
+    if any(r.kind != "edge" or r.component is None for r in path_refs):
+        raise MateReferenceError("路徑結合的路徑必須是同一個零組件上的一條或多條邊，或一條組合件曲線")
+    owner_bodies = {index[r.component] for r in path_refs}  # type: ignore[index]
+    if len(owner_bodies) != 1:
+        raise MateReferenceError("路徑結合的路徑必須是同一個零組件上的一條或多條邊，或一條組合件曲線")
+    pieces = []
+    for ref in path_refs:
+        owner = ref.component
+        assert owner is not None
+        shape = shapes.get(owner)
+        if shape is None:
+            raise MateReferenceError("路徑所屬的零組件沒有可用的實體")
+        try:
+            piece = edge_polyline(shape, kernel_refs.resolve_edge_reference(shape, ref.selector))
         except (KernelError, IndexError) as exc:
             raise MateReferenceError(str(exc)) from None
-    curve = couplings.chain_curve(pieces)
-    a, b = body_of(point_ref), index[owner]
+        if owner in matrices:
+            piece = piece @ matrices[owner][:3, :3].T + matrices[owner][:3, 3]
+        pieces.append(piece)
+    curve_points = couplings.chain_curve(pieces)
+    a, b = body_of(point_ref), next(iter(owner_bodies))
     if a == b:
         raise MateReferenceError("路徑結合的點與路徑不可屬於同一個零組件")
-    return Constraint(mate.id, "path", a, b, point, Entity("curve", curve[0], path=curve))
+    return Constraint(mate.id, "path", a, b, point, Entity("curve", curve_points[0], path=curve_points))
 
 
 def _kind_text(entity: Entity) -> str:
@@ -413,6 +494,8 @@ class TrialResult:
     poses: dict[str, np.ndarray] = field(default_factory=dict)
     aligned: bool = True
     dof: int = 0
+    #: angle mates: the settled reference axis (in the frame of the first reference's component)
+    ref_dir: list[float] | None = None
 
 
 def try_mate(assembly: Assembly, mate: Mate, alignment: str = "auto") -> TrialResult:
@@ -434,7 +517,7 @@ def try_mate(assembly: Assembly, mate: Mate, alignment: str = "auto") -> TrialRe
         body.pose = pose
     report = analyze(problem.bodies, problem.constraints)
     poses = {cid: result.poses[i].copy() for cid, i in problem.index.items()}
-    return TrialResult(True, "", poses, candidate.aligned, report.total)
+    return TrialResult(True, "", poses, candidate.aligned, report.total, candidate.ref_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -446,12 +529,23 @@ def get_status(document: Any) -> AssemblyStatus:
     return status if isinstance(status, AssemblyStatus) else AssemblyStatus()
 
 
+def _mate_label(assembly: Assembly, mate_id: str) -> str:
+    try:
+        return assembly.mate(mate_id).name
+    except KeyError:  # a mate inside a flexible subassembly, or the lock that holds its first part
+        top = nested.top_id(mate_id.split("#", 1)[0])
+        try:
+            return f"{assembly.component(top).name} 內部的 {mate_id.split(nested.SEP, 1)[-1]}"
+        except KeyError:
+            return mate_id
+
+
 def _conflict_message(assembly: Assembly, mate_id: str, related: list[str]) -> str:
-    mate = assembly.mate(mate_id)
-    others = "、".join(f"「{assembly.mate(r).name}」" for r in related)
+    mate_name = _mate_label(assembly, mate_id)
+    others = "、".join(f"「{_mate_label(assembly, r)}」" for r in related)
     if others:
-        return f"結合「{_mate_name(mate)}」與先前的結合 {others} 衝突，無法同時滿足（過度定義）"
-    return f"結合「{_mate_name(mate)}」無法滿足（它的幾何條件本身不可能成立）"
+        return f"結合「{mate_name}」與先前的結合 {others} 衝突，無法同時滿足（過度定義）"
+    return f"結合「{mate_name}」無法滿足（它的幾何條件本身不可能成立）"
 
 
 def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus | None:
@@ -485,6 +579,9 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
             status.messages.append(f"結合「{mate.name}」：{problem.mate_errors[mate.id]}")
         else:
             status.mates[mate.id] = ("ok", "")
+    for mate_id, message in problem.mate_errors.items():  # mates inside flexible subassemblies
+        if mate_id not in status.mates:
+            status.messages.append(f"結合「{_mate_label(assembly, mate_id)}」：{message}")
     result = solve(problem.bodies, problem.constraints)
     bodies = problem.bodies
     if result.converged:
@@ -518,17 +615,7 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
 
 
 def _write_back(document: Any, assembly: Assembly, problem: Problem) -> None:
-    changed = False
-    for component in assembly.components:
-        i = problem.index.get(component.id)
-        if i is None:
-            continue
-        old = P.from_list(component.transform)
-        new = problem.bodies[i].pose
-        if float(np.max(np.abs(old - new))) > 1e-9:
-            component.transform = P.to_list(new)
-            changed = True
-    if changed:
+    if nested.write_poses(assembly, problem.poses()):
         document.assembly_data = assembly.to_dict()
 
 

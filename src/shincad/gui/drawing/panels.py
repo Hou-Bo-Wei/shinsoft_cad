@@ -45,8 +45,8 @@ from shincad.gui.icons import icon
 KIND_ROLE = int(Qt.ItemDataRole.UserRole)
 VALUE_ROLE = KIND_ROLE + 1
 
-VIEW_ICONS = {"model": "drawing_view", "projected": "projected_view", "section": "section_view", "detail": "detail_view", "harness": "harness", "auxiliary": "aux_view"}
-KIND_LABELS = {"model": "模型視角", "projected": "投影視圖", "section": "剖面視圖", "detail": "細部放大圖", "harness": "攤平佈線", "auxiliary": "輔助視圖"}
+VIEW_ICONS = {"model": "drawing_view", "projected": "projected_view", "section": "section_view", "detail": "detail_view", "harness": "harness", "auxiliary": "aux_view", "flat": "flat_view"}
+KIND_LABELS = {"model": "模型視角", "projected": "投影視圖", "section": "剖面視圖", "detail": "細部放大圖", "harness": "攤平佈線", "auxiliary": "輔助視圖", "flat": "平板型式"}
 
 
 class DrawingTree(QTreeWidget):
@@ -293,6 +293,16 @@ class PropertiesPanel(QWidget):
             orientation.activated.connect(lambda _i: self._run("view_edit", {"view_id": view_id, "orientation": orientation.currentData()}))
             self.fields["orientation"] = orientation
             form.addRow("視角", orientation)
+            part = getattr(self.controller.source, "part", None)
+            if part is not None and part.configs.multi:  # 設定組態: which configuration of the part this view shows
+                config = QComboBox()
+                config.addItem("零件檔存檔時的組態", "")
+                for name in part.configs.names():
+                    config.addItem(name, name)
+                config.setCurrentIndex(max(0, config.findData(view.get("configuration", ""))))
+                config.activated.connect(lambda _i: self._run("view_configuration_set", {"view_id": view_id, "configuration": config.currentData()}))
+                self.fields["configuration"] = config
+                form.addRow("零件組態", config)
             if self.controller.source.assembly is not None:
                 exploded = QCheckBox("以爆炸狀態顯示")
                 exploded.setToolTip("使用組合件的爆炸視圖步驟；由它產生的投影、剖面、細部視圖會跟著")

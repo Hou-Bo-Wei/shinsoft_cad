@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shincad.assembly import nested
 from shincad.assembly.couplings import default_ratio
 from shincad.assembly.entities import MateReferenceError, describe_ref, entity_from_ref, make_ref
 from shincad.assembly.model import LIMIT_TYPES, MATE_LABELS, MATE_TYPES, Mate, MateRef, ref_count_range
@@ -81,6 +82,8 @@ class MatePanel(QWidget):
     finished = Signal(bool)
     #: Poses of the preview solve (``None``: nothing to preview).
     preview_changed = Signal(object)
+    #: The angle mate's reference direction as (point, direction) in the world, or ``None`` (the small arrow).
+    reference_changed = Signal(object)
 
     def __init__(self, controller: AssemblyController, selection: SelectionModel, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -94,6 +97,9 @@ class MatePanel(QWidget):
         self._entities: list[Entity | None] = []
         self._type: str | None = None
         self._trial_ok = False
+        #: 反向 of the angle mate's reference direction, relative to what the mate has (or would get) by itself.
+        self._ref_reversed = False
+        self._edit_ref_dir: list[float] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -171,6 +177,15 @@ class MatePanel(QWidget):
         layout.addWidget(self.limit_row)
         self.flip_check = QCheckBox("反轉尺寸方向")
         layout.addWidget(self.flip_check)
+        self.ref_row = QWidget()
+        ref_layout = QHBoxLayout(self.ref_row)
+        ref_layout.setContentsMargins(0, 0, 0, 0)
+        ref_layout.addWidget(QLabel("角度參考方向（圖形區的小箭頭）"), 1)
+        self.reverse_button = QPushButton("反向")
+        self.reverse_button.setCheckable(True)
+        self.reverse_button.setToolTip("把角度的參考旋轉方向反向：同一個角度值會轉到另一側")
+        ref_layout.addWidget(self.reverse_button)
+        layout.addWidget(self.ref_row)
         self.align_row = QWidget()
         align_layout = QHBoxLayout(self.align_row)
         align_layout.setContentsMargins(0, 0, 0, 0)
@@ -191,6 +206,7 @@ class MatePanel(QWidget):
         self.limit_min_spin.valueChanged.connect(self._options_changed)
         self.limit_max_spin.valueChanged.connect(self._options_changed)
         self.flip_check.toggled.connect(self._options_changed)
+        self.reverse_button.clicked.connect(self._reverse_clicked)
         self.aligned_radio.clicked.connect(lambda: self._alignment_clicked(True))
         self.anti_radio.clicked.connect(lambda: self._alignment_clicked(False))
         selection.changed.connect(self._selection_changed)
@@ -216,6 +232,9 @@ class MatePanel(QWidget):
         self._edit_id = None
         self._user_alignment = None
         self._type = None
+        self._ref_reversed = False
+        self._edit_ref_dir = None
+        self.reverse_button.setChecked(False)
         self.title.setText("結合")
         self.prompt.setText(_PROMPT)
         for button in self.type_buttons.values():
@@ -229,16 +248,18 @@ class MatePanel(QWidget):
         mate = assembly.mate(mate_id)
         self.mode = "edit"
         self._edit_id = mate_id
+        self._ref_reversed = False
+        self._edit_ref_dir = None if mate.ref_dir is None else [float(v) for v in mate.ref_dir]
+        self.reverse_button.setChecked(False)
         self._type = mate.type
         self._user_alignment = mate.aligned
         self.title.setText(f"編輯結合：{mate.name}")
         self.prompt.setText("可以修改距離／角度、反轉方向與對齊方式。")
         self._refs = list(mate.refs)
         self._entities = []
-        names = {c.id: c.name for c in assembly.components}
         self.picks.clear()
         for ref in mate.refs:
-            self.picks.addItem(describe_ref(ref, names.get(ref.component) if ref.component else None))
+            self.picks.addItem(describe_ref(ref, self._name_of(ref.component)))
         self._busy = True
         for t, button in self.type_buttons.items():
             button.setChecked(t == mate.type)
@@ -258,6 +279,8 @@ class MatePanel(QWidget):
         """✓: make (or change) the mate. Returns True when it worked; errors stay in the panel."""
         if self.mode == "edit":
             assert self._edit_id is not None
+            if self._edit_ref_dir is not None:  # the preview wrote the reversed direction; the command does the reversing
+                self.controller.assembly.mate(self._edit_id).ref_dir = list(self._edit_ref_dir)
             result = self.controller.execute("mate_edit", self._edit_params(), report=False)
         elif self.mode == "new":
             if self._type is None or not self._count_ok(self._type):
@@ -277,18 +300,33 @@ class MatePanel(QWidget):
 
     def _close(self, accepted: bool) -> None:
         was_open = self.mode != "idle"
+        if not accepted and self.mode == "edit" and self._edit_ref_dir is not None and self._edit_id is not None:
+            self.controller.assembly.mate(self._edit_id).ref_dir = list(self._edit_ref_dir)
         self.mode = "idle"
         self._edit_id = None
         self.preview_changed.emit(None)
+        self.reference_changed.emit(None)
         if was_open:
             self.finished.emit(accepted)
 
     # -- selection -> references -----------------------------------------------------------------------
 
-    def _shape_of(self, component_id: str):  # type: ignore[no-untyped-def]
-        from shincad.assembly.library import library
+    def _record_of(self, component_id: str):  # type: ignore[no-untyped-def]
+        """The component (or the part inside a subassembly, ``comp3/comp1``) a reference names."""
+        return nested.component_record(self.controller.assembly, component_id)
 
-        shape, _ = library.load(self.controller.assembly.component(component_id).part_path)
+    def _name_of(self, component_id: str | None) -> str | None:
+        if not component_id:
+            return None
+        try:
+            record = self._record_of(component_id)
+        except KeyError:
+            return None
+        return record.name if not nested.is_nested(component_id) else f"{self._record_of(nested.top_id(component_id)).name}/{record.name}"
+
+    def _shape_of(self, component_id: str):  # type: ignore[no-untyped-def]
+        record = self._record_of(component_id)
+        shape, _ = library.load(record.part_path, record.config)
         return shape
 
     def _selection_changed(self) -> None:
@@ -305,7 +343,6 @@ class MatePanel(QWidget):
                 self._busy = False
             picks = picks[:_MAX_PICKS]
         self._refs, self._entities = [], []
-        names = {c.id: c.name for c in self.controller.assembly.components}
         self.picks.clear()
         for pick in picks:
             try:
@@ -316,7 +353,7 @@ class MatePanel(QWidget):
                 continue
             self._refs.append(ref)
             self._entities.append(entity)
-            self.picks.addItem(describe_ref(ref, names.get(ref.component)))
+            self.picks.addItem(describe_ref(ref, self._name_of(ref.component)))
         self._choose_default_type()
         self._update_options()
         self._preview()
@@ -324,7 +361,8 @@ class MatePanel(QWidget):
     def _datums_of(self, ref: MateRef) -> tuple:
         if ref.kind not in ("ref_plane", "ref_axis") or ref.component is None:
             return ()
-        return library.datums(self.controller.assembly.component(ref.component).part_path)
+        record = self._record_of(ref.component)
+        return library.datums(record.part_path, record.config)
 
     def _ref_of(self, pick: Pick) -> MateRef:
         """The persistent mate reference of a pick (topology of a component, reference geometry, or a whole component)."""
@@ -336,9 +374,12 @@ class MatePanel(QWidget):
                 return MateRef("origin", component)
             if pick.kind == "datum_plane":
                 return MateRef("plane", component, name=name)
-            datums = library.datums(self.controller.assembly.component(component or "").part_path)
+            record = self._record_of(component or "")
+            datums = library.datums(record.part_path, record.config)
             return make_ref(None, component, {"kind": pick.kind, "feature": name}, datums)
-        return make_ref(self._shape_of(pick.key), pick.key, {"kind": pick.kind, "index": pick.index})
+        # a face of a rigid subassembly's compound becomes a reference to the part it belongs to
+        component, index = nested.locate(self.controller.assembly, pick.key, pick.kind, pick.index)
+        return make_ref(self._shape_of(component), component, {"kind": pick.kind, "index": index})
 
     def _count_ok(self, mate_type: str) -> bool:
         low, high = ref_count_range(mate_type)
@@ -413,7 +454,7 @@ class MatePanel(QWidget):
             return
         assembly = self.controller.assembly
         ids = [r.component for r in self._refs]
-        pose = lambda cid: np.array(assembly.component(cid).transform) if cid else np.eye(4)  # noqa: E731
+        pose = lambda cid: nested.world_pose(assembly, cid) if cid else np.eye(4)  # noqa: E731
         constraint = Constraint("probe", self._type, 0, 1, ea, eb, value=0.0)
         try:
             r = residual(constraint, [pose(ids[0]), pose(ids[1])])
@@ -480,6 +521,7 @@ class MatePanel(QWidget):
         self.limit_row.setVisible(limited and self.limit_check.isChecked())
         self.flip_check.setVisible(mate_type in ("distance", "angle", "tangent", *COUPLING_TYPES))
         self.flip_check.setText(_FLIP_LABELS.get(mate_type or "", "反轉尺寸方向"))
+        self.ref_row.setVisible(mate_type == "angle")
         limit = 180.0 if mate_type == "angle" else 100000.0
         self.value_spin.setRange(-limit, limit)
         self.limit_min_spin.setRange(-limit, limit)
@@ -527,6 +569,9 @@ class MatePanel(QWidget):
                 mate.limit_max = self.limit_max_spin.value() if limited else None
             if mate.type in COUPLING_TYPES:
                 mate.data = None
+            if mate.type == "angle" and self._edit_ref_dir is not None:
+                sign = -1.0 if self._ref_reversed else 1.0
+                mate.ref_dir = [sign * v for v in self._edit_ref_dir]
             assembly.mates = [m for m in assembly.mates if m.id != mate.id]
             trial = try_mate(assembly, mate, "aligned" if mate.aligned else "anti_aligned")
         else:
@@ -536,6 +581,10 @@ class MatePanel(QWidget):
                 self.preview_changed.emit(None)
                 return
             trial = try_mate(self.controller.assembly, candidate, self._alignment_text())
+            if trial.ok and self._ref_reversed and trial.ref_dir is not None:
+                candidate.ref_dir = [-float(v) for v in trial.ref_dir]
+                candidate.aligned = trial.aligned
+                trial = try_mate(self.controller.assembly, candidate, "aligned" if trial.aligned else "anti_aligned")
             if trial.ok:
                 self._busy = True
                 (self.aligned_radio if trial.aligned else self.anti_radio).setChecked(True)
@@ -547,6 +596,49 @@ class MatePanel(QWidget):
         else:
             self._say(trial.message, error=True)
             self.preview_changed.emit(None)
+        self._show_reference(trial if trial.ok else None)
+
+    def _reverse_clicked(self, checked: bool) -> None:
+        self._ref_reversed = checked
+        self._preview()
+
+    def _pose_in(self, component_id: str | None, poses: dict) -> np.ndarray:
+        if not component_id:
+            return np.eye(4)
+        if component_id in poses:
+            return poses[component_id]
+        alias = nested.alias_matrices(self.controller.assembly).get(component_id)
+        if alias is not None and alias[0] in poses:
+            return poses[alias[0]] @ alias[1]
+        pose = nested.world_pose(self.controller.assembly, component_id)
+        return np.eye(4) if pose is None else pose
+
+    def _show_reference(self, trial) -> None:  # type: ignore[no-untyped-def]
+        """Tell the window where the angle mate's reference direction points (the small arrow)."""
+        entities = self._entities
+        if self.mode == "edit" and self._edit_id is not None and not entities:
+            try:
+                entities = [
+                    entity_from_ref(r, self._shape_of(r.component) if r.component else None, self._datums_of(r))
+                    for r in self._refs
+                ]
+            except (MateReferenceError, KeyError):
+                entities = []
+        if trial is None or self._type != "angle" or not entities or entities[0] is None:
+            self.reference_changed.emit(None)
+            return
+        direction = trial.ref_dir
+        if direction is None and self.mode == "edit" and self._edit_id is not None:
+            saved = self.controller.assembly.mate(self._edit_id).ref_dir
+            direction = None if saved is None else list(saved)
+        if direction is None:
+            self.reference_changed.emit(None)
+            return
+        entity = entities[0]
+        first = self._refs[0].component if self._refs else None
+        pose = self._pose_in(first, trial.poses)
+        origin = pose[:3, :3] @ np.asarray(entity.point, dtype=float) + pose[:3, 3]
+        self.reference_changed.emit((origin, pose[:3, :3] @ np.asarray(direction, dtype=float)))
 
     def _say(self, text: str, *, error: bool = False) -> None:
         self.message.setStyleSheet("color: #c0392b;" if error else "color: #55606e;")
@@ -575,6 +667,8 @@ class MatePanel(QWidget):
         }
         if self._type in LIMIT_TYPES and self.limit_check.isChecked():
             params["min"], params["max"] = self.limit_min_spin.value(), self.limit_max_spin.value()
+        if self._type == "angle" and self._ref_reversed:
+            params["reverse_ref"] = True
         return params
 
     def _edit_params(self) -> dict:
@@ -591,6 +685,8 @@ class MatePanel(QWidget):
                 params["clear_limits"] = True
         if mate.type not in _NO_ALIGNMENT:
             params["alignment"] = "aligned" if self.aligned_radio.isChecked() else "anti_aligned"
+        if mate.type == "angle" and self._ref_reversed:
+            params["reverse_ref"] = True
         return params
 
     @property

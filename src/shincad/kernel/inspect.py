@@ -52,7 +52,7 @@ def shape_summary(shape: cadquery.Shape) -> dict:
             com = shape.Center()
     else:
         com = shape.Center()
-    return {
+    summary = {
         "volume": float(volume),
         "area": float(shape.Area()),
         "bbox": {
@@ -62,3 +62,10 @@ def shape_summary(shape: cadquery.Shape) -> dict:
         "center_of_mass": [float(com.x), float(com.y), float(com.z)],
         "counts": {"solids": len(solids), "faces": len(faces), "edges": len(edges), "vertices": len(vertices)},
     }
+    if len(solids) > 1:
+        # a multibody part: what a body reference ({"kind": "body", "center", "volume"}) needs
+        summary["bodies"] = [
+            {"center": [float(s.Center().x), float(s.Center().y), float(s.Center().z)], "volume": float(v)}
+            for s, v in zip(solids, solid_volumes)
+        ]
+    return summary

@@ -11,6 +11,7 @@ from collections.abc import Callable
 
 import numpy as np
 
+from shincad.assembly import nested
 from shincad.assembly import poses as P
 from shincad.assembly.collision import CollisionChecker, CollisionHit
 from shincad.assembly.model import Assembly
@@ -40,12 +41,16 @@ class DragSession:
     ) -> None:
         if collision not in COLLISION_MODES:
             raise ValueError(f"未知的碰撞偵測方式 {collision!r}")
-        component = assembly.component(component_id)
-        if component.fixed:
-            raise DragError(f"零組件「{component.name}」是固定的，請先設為浮動")
         self.problem: Problem = build_problem(assembly, shape_of)
-        if component_id not in self.problem.index:
-            raise DragError(f"零組件「{component.name}」已被抑制")
+        if nested.is_nested(component_id):  # a part of a flexible subassembly (a rigid one moves as a whole)
+            if component_id not in self.problem.index:
+                raise DragError("只有彈性子組合件裡的零組件可以個別拖曳（右鍵子組合件可設為彈性）")
+        else:
+            component = assembly.component(component_id)
+            if component.fixed:
+                raise DragError(f"零組件「{component.name}」是固定的，請先設為浮動")
+            if component_id not in self.problem.index:
+                raise DragError(f"零組件「{component.name}」已被抑制")
         self.component_id = component_id
         self.index = self.problem.index[component_id]
         self.start = [b.pose.copy() for b in self.problem.bodies]

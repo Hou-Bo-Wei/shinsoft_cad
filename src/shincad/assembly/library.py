@@ -57,6 +57,13 @@ class SubNode:
     kind: str
     children: tuple["SubNode", ...] = ()
     suppressed: bool = False
+    #: Part configuration (組態) the component uses (empty = the saved one).
+    config: str = ""
+
+
+def _key(path: "str | os.PathLike", config: str = "") -> str:
+    """Cache key of a part file, with the part configuration (組態) when one is asked for."""
+    return f"{Path(path)}::{config}" if config and Path(path).suffix.lower() != ASSEMBLY_SUFFIX else str(Path(path))
 
 
 @dataclass
@@ -71,6 +78,8 @@ class _Entry:
     children: tuple[SubNode, ...] = ()
     #: "material" / "description" of the part, when it has them (for the BOM).
     props: tuple[tuple[str, str], ...] = ()
+    #: The part's material snapshot (``Part.material``: name, density kg/m³ ...), when it has one (for mass properties).
+    material: dict | None = None
 
 
 def _datums(part) -> tuple[PartDatum, ...]:  # type: ignore[no-untyped-def]
@@ -111,6 +120,11 @@ def _properties(part) -> tuple[tuple[str, str], ...]:  # type: ignore[no-untyped
     return tuple(found)
 
 
+def _material_of(part) -> dict | None:  # type: ignore[no-untyped-def]
+    material = getattr(part, "material", None)
+    return dict(material) if isinstance(material, dict) and material.get("density") else None
+
+
 def _routing_points(part) -> tuple[PartPoint, ...]:  # type: ignore[no-untyped-def]
     points: list[PartPoint] = []
     for feature in part.features:
@@ -137,6 +151,8 @@ class PartLibrary:
 
     def __init__(self) -> None:
         self._entries: dict[str, _Entry] = {}
+        #: part file -> (stamp, configuration names)
+        self._configs: dict[str, tuple[Any, tuple[str, ...]]] = {}
         self._lock = threading.RLock()
         self._loading: set[str] = set()
 
@@ -152,12 +168,12 @@ class PartLibrary:
             return own
         return (own, tuple(self._stamp(Path(dep)) if Path(dep).exists() else None for dep in entry.deps))
 
-    def load(self, path: str | os.PathLike) -> tuple[cadquery.Shape | None, str]:
-        """(shape, "") or (None, zh-TW reason)."""
+    def load(self, path: str | os.PathLike, config: str = "") -> tuple[cadquery.Shape | None, str]:
+        """(shape, "") or (None, zh-TW reason); ``config`` picks a part configuration (組態), empty = the saved one."""
         from shincad.core.fileio import FileFormatError, load_document
 
         target = Path(path)
-        key = str(target)
+        key = _key(target, config)
         with self._lock:
             entry = self._entries.get(key)
             try:
@@ -180,10 +196,17 @@ class PartLibrary:
                 result = _Entry(stamp, None, f"無法讀取零件檔 '{target}'：{exc}")
             else:
                 part = document.parts[0] if document.parts else None
+                if part is not None and config and not part.configs.has(config):
+                    result = _Entry(stamp, None, f"零件檔 '{target.name}' 沒有組態「{config}」（有：{'、'.join(part.configs.names())}）")
+                    self._entries[key] = result
+                    return result.shape, result.error
+                if part is not None and config:
+                    part.configs.activate(config)
+                    part.rebuild()
                 if part is None or part.shape is None:
                     result = _Entry(stamp, None, f"零件檔 '{target.name}' 沒有實體")
                 else:
-                    result = _Entry(stamp, part.shape, "", _routing_points(part), _datums(part), props=_properties(part))
+                    result = _Entry(stamp, part.shape, "", _routing_points(part), _datums(part), props=_properties(part), material=_material_of(part))
             self._entries[key] = result
             return result.shape, result.error
 
@@ -212,11 +235,11 @@ class PartLibrary:
             nodes: list[SubNode] = []
             for component in assembly.components:
                 deps.append(component.part_path)
-                shape, error = (None, "") if component.suppressed else self.load(component.part_path)
+                shape, error = (None, "") if component.suppressed else self.load(component.part_path, component.config)
                 sub = self._entries.get(str(Path(component.part_path)))
                 kind = "assembly" if component.part_path.lower().endswith(ASSEMBLY_SUFFIX) else "part"
                 nodes.append(
-                    SubNode(component.name, component.part_path, kind, sub.children if sub else (), component.suppressed)
+                    SubNode(component.name, component.part_path, kind, sub.children if sub else (), component.suppressed, component.config)
                 )
                 if sub is not None:
                     deps.extend(sub.deps)
@@ -231,12 +254,41 @@ class PartLibrary:
         finally:
             self._loading.discard(key)
 
-    def properties(self, path: str | os.PathLike) -> dict[str, str]:
-        """``material`` / ``description`` of the part file (only the ones it has)."""
-        self.load(path)
+    def configurations(self, path: str | os.PathLike) -> tuple[str, ...]:
+        """The configuration names of a part file (the default one first); empty for an assembly or an unreadable file."""
+        from shincad.core.fileio import load_document
+
+        if Path(path).suffix.lower() == ASSEMBLY_SUFFIX:
+            return ()
         with self._lock:
-            entry = self._entries.get(str(Path(path)))
+            known = self._configs.get(str(Path(path)))
+            try:
+                stamp = self._stamp(Path(path))
+            except OSError:
+                return ()
+            if known is not None and known[0] == stamp:
+                return known[1]
+            try:
+                document = load_document(path)
+                names = tuple(document.parts[0].configs.names()) if document.parts else ()
+            except Exception:  # noqa: BLE001  (an unreadable file has no configurations to offer)
+                names = ()
+            self._configs[str(Path(path))] = (stamp, names)
+            return names
+
+    def properties(self, path: str | os.PathLike, config: str = "") -> dict[str, str]:
+        """``material`` / ``description`` of the part file (only the ones it has)."""
+        self.load(path, config)
+        with self._lock:
+            entry = self._entries.get(_key(path, config))
             return dict(entry.props) if entry is not None else {}
+
+    def material(self, path: str | os.PathLike, config: str = "") -> dict | None:
+        """The material (``name``, ``density`` kg/m³ ...) assigned to the part file, None when it has none."""
+        self.load(path, config)
+        with self._lock:
+            entry = self._entries.get(_key(path, config))
+            return dict(entry.material) if entry is not None and entry.material else None
 
     def children(self, path: str | os.PathLike) -> tuple[SubNode, ...]:
         """The component tree of a subassembly file (empty for a part or an unreadable file)."""
@@ -254,31 +306,37 @@ class PartLibrary:
             entry = self._entries.get(str(Path(path)))
             return entry.points if entry is not None else ()
 
-    def datums(self, path: str | os.PathLike) -> tuple[PartDatum, ...]:
+    def datums(self, path: str | os.PathLike, config: str = "") -> tuple[PartDatum, ...]:
         """Reference planes and axes of the part file (empty when it has none or cannot be loaded)."""
-        self.load(path)
+        self.load(path, config)
         with self._lock:
-            entry = self._entries.get(str(Path(path)))
+            entry = self._entries.get(_key(path, config))
             return entry.datums if entry is not None else ()
 
     def is_stale(self, path: str | os.PathLike) -> bool:
         """True when the file changed (or appeared/vanished) since it was last loaded."""
         key = str(Path(path))
         with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                return False
-            try:
-                return self._full_stamp(Path(path), entry) != entry.stamp
-            except OSError:
-                return True
+            for name, entry in self._entries.items():  # the plain entry and the ones of its configurations
+                if name != key and not name.startswith(key + "::"):
+                    continue
+                try:
+                    if self._full_stamp(Path(path), entry) != entry.stamp:
+                        return True
+                except OSError:
+                    return True
+            return False
 
     def invalidate(self, path: str | os.PathLike | None = None) -> None:
         with self._lock:
             if path is None:
                 self._entries.clear()
+                self._configs.clear()
             else:
-                self._entries.pop(str(Path(path)), None)
+                base = str(Path(path))
+                for key in [k for k in self._entries if k == base or k.startswith(base + "::")]:
+                    del self._entries[key]
+                self._configs.pop(base, None)
 
 
 #: Shared by every assembly in the process.

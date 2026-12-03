@@ -23,6 +23,7 @@ __all__ = [
     "anno_prims",
     "annotation_summary",
     "gdt_frame_width",
+    "surface_finish_layout",
 ]
 
 DIM = "DIMENSIONS"
@@ -73,30 +74,79 @@ def _surface_texts(anno: dict[str, Any]) -> list[str]:
     return lines
 
 
+#: ISO 1302 / CNS proportions for text height 3.5: short leg 5 high, long leg 10.5 high, both 60 degrees to the surface.
+_SF_SHORT = 5.0
+_SF_LONG = 10.5
+_SF_TAN = math.tan(math.radians(60.0))
+_SF_LEADER = 7.0  # extension line from the surface to the symbol that cannot sit on it
+
+
+def surface_finish_layout(angle: float) -> tuple[float, bool]:
+    """``(turn in degrees, on_leader)`` of a symbol on a surface whose outward normal points at ``angle`` degrees.
+
+    The symbol turns with the surface as long as its texts stay readable from the bottom or from the right of the
+    sheet (turn between -45 and 90 degrees); surfaces facing down or right get an extension line instead and the
+    symbol stands upright at its end, its tip touching the line.
+    """
+    turn = (float(angle) - 90.0 + 180.0) % 360.0 - 180.0
+    if -45.0 - 1e-9 <= turn <= 90.0 + 1e-9:
+        return turn, False
+    return 0.0, True
+
+
 def _surface_finish_prims(anno: dict[str, Any], to_paper: Callable[[Vec2], Vec2], owner: str) -> list[Prim]:
-    apex = to_paper(tuple(anno["pos"]))  # type: ignore[arg-type]
-    turn = float(anno.get("angle", 90.0)) - 90.0
+    """The symbol: tip on the surface (or on its extension line), outside the material, long leg up-right.
+
+    Basic: the two legs; 需去除材料: the closed triangle; 不去除材料: the legs with a circle. A horizontal bar
+    carries the texts (Ra under it, the other indications above it); everything turns with the surface within the readable range.
+    """
+    pos = to_paper(tuple(anno["pos"]))  # type: ignore[arg-type]
+    angle = float(anno.get("angle", 90.0))
     k = float(anno.get("size", 1.0))
+    turn, on_leader = surface_finish_layout(angle)
+    out: list[Prim] = []
+    tip = pos
+    if on_leader:
+        n = (math.cos(math.radians(angle)), math.sin(math.radians(angle)))
+        reach = _SF_LEADER
+        if n[1] < -0.2:  # the symbol stands upright above its tip: on a surface facing down it must clear the surface
+            reach = min(20.0, max(reach, (_SF_LONG + 1.5) / -n[1]))
+        corner = (pos[0] + n[0] * reach * k, pos[1] + n[1] * reach * k)
+        tip = (corner[0] + 3.2 * k, corner[1])
+        shelf_end = (tip[0] + 6.5 * k, corner[1])
+        out.append(P.poly(DIM, [pos, corner, shelf_end], width=0.25, owner=owner))
 
     def at(local: Vec2) -> Vec2:
         r = _rotate((local[0] * k, local[1] * k), turn)
-        return (apex[0] + r[0], apex[1] + r[1])
+        return (tip[0] + r[0], tip[1] + r[1])
 
     machining = anno.get("machining", "required")
-    left = (-1.75, 3.03)
-    end = (3.5, 6.06)
-    out = [P.poly(DIM, [at(left), at((0.0, 0.0)), at(end)], width=0.35, owner=owner)]
     lines = _surface_texts(anno)
     width = max((P.text_width(line, TEXT_H) for line in lines), default=0.0)
-    tip = at(end)  # only the V turns with the surface: the bar and the texts stay horizontal so they read left to right
+    short_top = (-_SF_SHORT / _SF_TAN, _SF_SHORT)
+    long_top = (_SF_LONG / _SF_TAN, _SF_LONG)
     if machining == "required":
-        out.append(P.line(DIM, tip, (tip[0] + max(width + 2.0, 5.0), tip[1]), width=0.35, owner=owner))
-    elif machining == "prohibited":
-        c = at((0.0, 3.0))
-        out.append(P.circle(DIM, c, 1.5 * k, width=0.35, owner=owner))
-    base = (tip[0] + 1.0, tip[1] - 0.8)  # text hangs below the bar (or right of the leg for the other symbols)
+        right_top = (_SF_SHORT / _SF_TAN, _SF_SHORT)
+        out.append(P.poly(DIM, [at(short_top), at((0.0, 0.0)), at(right_top)], width=0.35, owner=owner))
+        bar_from, bar_y, text_x = short_top, _SF_SHORT, right_top[0] + 1.0  # the bar closes the triangle
+        bar_end = right_top[0] + 1.0 + width + 1.0
+        draw_bar = True
+    else:
+        out.append(P.poly(DIM, [at(short_top), at((0.0, 0.0)), at(long_top)], width=0.35, owner=owner))
+        if machining == "prohibited":
+            out.append(P.circle(DIM, at((0.0, 3.8)), 1.7 * k, width=0.35, owner=owner))
+        bar_from, bar_y, text_x = long_top, _SF_LONG, long_top[0] + 1.0
+        bar_end = long_top[0] + 1.0 + width + 1.0
+        draw_bar = bool(lines)
+    if draw_bar:
+        bar_end = max(bar_end, bar_from[0] + 5.0)
+        out.append(P.line(DIM, at(bar_from), at((bar_end, bar_y)), width=0.35, owner=owner))
     for i, line in enumerate(lines):
-        out.append(P.text("TEXT", (base[0], base[1] - TEXT_H - i * TEXT_H * 1.25), line, height=TEXT_H, anchor="bl", owner=owner))
+        if i == 0:  # Ra hangs under the bar, right of the legs
+            local = (text_x, bar_y - 0.8 - TEXT_H)
+        else:  # the other indications stack above the bar, away from the material
+            local = (text_x, bar_y + 0.8 + (i - 1) * TEXT_H * 1.25)
+        out.append(P.text("TEXT", at(local), line, height=TEXT_H * k, rotation=turn, anchor="bl", owner=owner))
     return out
 
 

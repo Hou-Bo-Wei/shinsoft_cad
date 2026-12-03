@@ -165,7 +165,8 @@ def default_registry() -> CommandRegistry:
 #: Packages above ``core`` in the dependency direction that add commands (imported by name, not statically).
 _COMMAND_PROVIDERS = (
     "shincad.assembly.commands", "shincad.drawing.commands", "shincad.core.material_commands",
-    "shincad.core.sheetmetal_commands",
+    "shincad.core.sheetmetal_commands", "shincad.core.body_commands", "shincad.core.config_commands",
+    "shincad.assembly.config_commands", "shincad.drawing.config_commands",
 )
 
 

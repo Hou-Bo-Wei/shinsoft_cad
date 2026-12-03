@@ -12,7 +12,7 @@ from __future__ import annotations
 from PySide6.QtCore import QObject
 
 from shincad.gui.document_controller import DocumentController
-from shincad.gui.feature_tree import KIND_FEATURE, KIND_ORIGIN, KIND_PLANE, FeatureTree, Key
+from shincad.gui.feature_tree import KIND_BODY, KIND_FEATURE, KIND_ORIGIN, KIND_PLANE, FeatureTree, Key
 from shincad.gui.selection import Pick, SelectionModel
 
 _FEATURE_PICK_KINDS = {"ref_plane": "ref_plane", "ref_axis": "ref_axis", "sketch": "sketch"}
@@ -27,6 +27,8 @@ def pick_for_key(key: Key | None, controller: DocumentController) -> Pick | None
         return Pick("datum_plane", key=value)
     if kind == KIND_ORIGIN:
         return Pick("origin")
+    if kind == KIND_BODY:
+        return Pick("body", index=int(value))
     if kind == KIND_FEATURE and controller.part is not None:
         try:
             feature = controller.part.find(value)
@@ -42,6 +44,8 @@ def key_for_pick(pick: Pick) -> Key | None:
         return (KIND_PLANE, pick.key)
     if pick.kind == "origin":
         return (KIND_ORIGIN, "")
+    if pick.kind == "body":
+        return (KIND_BODY, str(pick.index))
     if pick.feature_id is not None:
         return (KIND_FEATURE, pick.feature_id)
     return None

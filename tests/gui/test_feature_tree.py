@@ -78,17 +78,17 @@ def test_failed_feature_has_error_icon_and_tooltip(setup):
 def test_suppress_toggle_greys_the_feature_and_undo_restores(setup):
     controller, tree, sketch_id, extrude_id = setup
     actions = _menu_actions(tree, extrude_id)
-    assert "抑制" in actions
-    actions["抑制"].trigger()
+    assert "壓縮" in actions
+    actions["壓縮"].trigger()
     item = tree.item_for_feature(extrude_id)
-    assert "已抑制" in item.text(0)
+    assert "已壓縮" in item.text(0)
     assert item.foreground(0).color().red() == 140
     assert controller.part.shape is None
-    assert "解除抑制" in _menu_actions(tree, extrude_id)
-    _menu_actions(tree, extrude_id)["解除抑制"].trigger()
+    assert "恢復壓縮" in _menu_actions(tree, extrude_id)
+    _menu_actions(tree, extrude_id)["恢復壓縮"].trigger()
     assert controller.part.shape is not None
     controller.undo()
-    assert "已抑制" in tree.item_for_feature(extrude_id).text(0)
+    assert "已壓縮" in tree.item_for_feature(extrude_id).text(0)
 
 
 def test_move_up_down_enabled_state_and_effect(setup):

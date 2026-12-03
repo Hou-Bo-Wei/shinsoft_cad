@@ -38,6 +38,8 @@ MAX_POPS = 60_000
 MAX_GRID = 2_500_000
 #: Largest grid for the search around the detailed (multi-box) obstacles; bigger ones use whole-part boxes.
 FINE_MAX_GRID = 400_000
+#: Use the "bends still needed" term in the search heuristic (False = plain Manhattan distance; tests compare the two).
+BEND_BOUND = True
 #: The fillet of a 90 degree corner cuts the corner by ``(sqrt(2) - 1) * R`` toward the obstacle at most.
 ARC_CUT = math.sqrt(2.0) - 1.0
 
@@ -297,29 +299,89 @@ def find_corners(
         return []
     if not _connected(blocked, sizes, s_idx, g_idx):
         return None
-    out_index = _axis_direction(out_dir)
-    start_run = turn_len  # the straight stub leading to the start is long enough for a corner there
-    goal_arr = goal
+    return _search(axes, blocked, s_idx, g_idx, start, goal, _axis_direction(out_dir), out_dir, in_dir, turn_len, bend_cost)
 
-    def heuristic(i: int, j: int, k: int) -> float:
-        return abs(axes[0][i] - goal_arr[0]) + abs(axes[1][j] - goal_arr[1]) + abs(axes[2][k] - goal_arr[2])
 
+def _search(
+    axes: list[np.ndarray],
+    blocked: list[np.ndarray],
+    s_idx: tuple[int, int, int],
+    g_idx: tuple[int, int, int],
+    start: np.ndarray,
+    goal: np.ndarray,
+    out_index: int,
+    out_dir: np.ndarray | None,
+    in_dir: np.ndarray | None,
+    turn_len: float,
+    bend_cost: float,
+) -> list[np.ndarray] | None:
+    """A* over (node, heading, run-long-enough) states on flat integer indices.
+
+    The heuristic is the Manhattan distance plus ``bend_cost`` for every bend any rectilinear path still needs
+    (one per axis that has to be travelled, one less when the current heading is already such a direction):
+    admissible, and it keeps the search near the optimum instead of fanning out over equal-length detours."""
+    sx, sy, sz = (len(a) for a in axes)
+    syz = sy * sz
+    strides = (syz, sz, 1)
+    # edge tables over the node index: blocked_ahead[axis][p] = the edge p -> p + stride is unusable (or absent)
+    ahead: list[bytes] = []
+    for axis in range(3):
+        full = np.ones((sx, sy, sz), dtype=bool)
+        index = [slice(None)] * 3
+        index[axis] = slice(0, -1)
+        full[tuple(index)] = blocked[axis]
+        ahead.append(full.tobytes())
+    coords = [a.tolist() for a in axes]
+    gaps = [np.diff(a).tolist() for a in axes]
+    sizes = (sx, sy, sz)
+    gx, gy, gz = float(goal[0]), float(goal[1]), float(goal[2])
+    gxyz = (g_idx[0] * syz + g_idx[1] * sz + g_idx[2])
+    heads = [[int(v) for v in row] for row in _DIRS]
+    out_vec = None if out_dir is None else [float(v) for v in out_dir]
+    in_vec = None if in_dir is None else [float(v) for v in in_dir]
+    dirs = [[float(v) for v in row] for row in _DIRS]
+    X, Y, Z = coords
+
+    def heuristic(i: int, j: int, k: int, d: int) -> float:
+        rx, ry, rz = gx - X[i], gy - Y[j], gz - Z[k]
+        h = abs(rx) + abs(ry) + abs(rz)
+        # grid coordinates are rounded to 1e-6, so "no distance left on this axis" needs a tolerance above that
+        bends = (abs(rx) > 1e-5) + (abs(ry) > 1e-5) + (abs(rz) > 1e-5)
+        if d >= 0:
+            r = (rx, ry, rz)[d >> 1]
+            if (r > 1e-5 and not d & 1) or (r < -1e-5 and d & 1):
+                bends -= 1
+        elif out_vec is None:
+            bends -= 1
+        return h + (bend_cost if BEND_BOUND else 0.0) * max(bends, 0)
+
+    def encode(p: int, d: int, can: bool) -> int:
+        return ((p * 7 + d + 1) << 1) | (1 if can else 0)
+
+    start_p = s_idx[0] * syz + s_idx[1] * sz + s_idx[2]
+    start_key = encode(start_p, out_index, True)
+    h0 = heuristic(*s_idx, out_index)
     counter = 0
-    start_key = (*s_idx, out_index, True)
-    heap: list[tuple[float, int, float, tuple, float]] = [(heuristic(*s_idx), 0, 0.0, start_key, start_run)]
-    best: dict[tuple, float] = {start_key: 0.0}
-    parent: dict[tuple, tuple | None] = {start_key: None}
+    heap: list[tuple] = [(h0, h0, 0, 0.0, start_key, turn_len)]
+    best: dict[int, float] = {start_key: 0.0}
+    parent: dict[int, int | None] = {start_key: None}
     pops = 0
+    eps = _EPS
     while heap:
-        _f, _c, g, key, run = heapq.heappop(heap)
-        if key[0] == "T":
-            return _corners_of(key, parent, axes, s_idx)
+        _f, _h, _c, g, key, run = heapq.heappop(heap)
+        if key < 0:
+            return _corners_of(key, parent, axes, start_p, (sx, sy, sz))
         if g > best.get(key, math.inf) + 1e-9:
             continue
         pops += 1
         if pops > MAX_POPS:
             return None
-        i, j, k, d, _can = key
+        state, _can = key >> 1, key & 1
+        p, d1 = divmod(state, 7)
+        d = d1 - 1
+        i, rest = divmod(p, syz)
+        j, k = divmod(rest, sz)
+        at = (i, j, k)
         for nd in range(6):
             bend = 0.0
             if d >= 0:
@@ -329,52 +391,53 @@ def find_corners(
                     if run < turn_len - 1e-9:
                         continue
                     bend = bend_cost
-            elif out_dir is not None:
-                if float(_DIRS[nd] @ out_dir) < -_EPS:
+            elif out_vec is not None:
+                h = dirs[nd]
+                if h[0] * out_vec[0] + h[1] * out_vec[1] + h[2] * out_vec[2] < -eps:
                     continue
                 bend = bend_cost
-            axis = nd // 2
-            step = 1 if nd % 2 == 0 else -1
-            idx = [i, j, k]
-            edge = list(idx)
-            if step == 1:
-                if idx[axis] + 1 >= sizes[axis]:
+            axis = nd >> 1
+            c = at[axis]
+            if nd & 1:
+                if c == 0 or ahead[axis][p - strides[axis]]:
                     continue
+                length = gaps[axis][c - 1]
+                q = p - strides[axis]
+                nc = c - 1
             else:
-                if idx[axis] - 1 < 0:
+                if ahead[axis][p]:
                     continue
-                edge[axis] -= 1
-            if blocked[axis][tuple(edge)]:
-                continue
-            nxt = list(idx)
-            nxt[axis] += step
-            length = abs(axes[axis][nxt[axis]] - axes[axis][idx[axis]])
+                length = gaps[axis][c]
+                q = p + strides[axis]
+                nc = c + 1
             new_run = run + length if nd == d else length
             ng = g + length + bend
-            n_idx = (nxt[0], nxt[1], nxt[2])
-            if n_idx == g_idx:
+            if q == gxyz:
                 final = 0.0
-                if in_dir is not None:
-                    cosine = float(_DIRS[nd] @ in_dir)
-                    if cosine < -_EPS:
+                if in_vec is not None:
+                    h = dirs[nd]
+                    cosine = h[0] * in_vec[0] + h[1] * in_vec[1] + h[2] * in_vec[2]
+                    if cosine < -eps:
                         continue
                     if cosine < 0.999:
                         if new_run < turn_len - 1e-9:
                             continue
                         final = bend_cost
-                tkey = ("T", nd)
+                tkey = -(nd + 1)
                 if ng + final < best.get(tkey, math.inf) - 1e-9:
                     best[tkey] = ng + final
                     parent[tkey] = key
                     counter += 1
-                    heapq.heappush(heap, (ng + final, counter, ng + final, tkey, 0.0))
+                    heapq.heappush(heap, (ng + final, 0.0, counter, ng + final, tkey, 0.0))
                 continue  # the goal ends the path: it is never passed through
-            nkey = (*n_idx, nd, new_run >= turn_len - 1e-9)
+            nkey = encode(q, nd, new_run >= turn_len - 1e-9)
             if ng < best.get(nkey, math.inf) - 1e-9:
                 best[nkey] = ng
                 parent[nkey] = key
                 counter += 1
-                heapq.heappush(heap, (ng + heuristic(*n_idx), counter, ng, nkey, new_run))
+                ni, nj, nk = (nc, j, k) if axis == 0 else (i, nc, k) if axis == 1 else (i, j, nc)
+                nh = heuristic(ni, nj, nk, nd)
+                heapq.heappush(heap, (ng + nh, nh, counter, ng, nkey, new_run))
     return None
 
 
@@ -400,20 +463,24 @@ def _connected(blocked: list[np.ndarray], sizes: list[int], start: tuple[int, in
 
 
 def _corners_of(
-    terminal: tuple, parent: dict[tuple, tuple | None], axes: list[np.ndarray], start_idx: tuple[int, int, int]
+    terminal: int, parent: dict[int, int | None], axes: list[np.ndarray], start_p: int, sizes: tuple[int, int, int]
 ) -> list[np.ndarray]:
-    chain: list[tuple] = []
-    key: tuple | None = parent[terminal]
+    syz, sz = sizes[1] * sizes[2], sizes[2]
+    chain: list[int] = []
+    key: int | None = parent[terminal]
     while key is not None:
         chain.append(key)
         key = parent[key]
     chain.reverse()  # from the start state to the last state before the goal
-    last_dir = terminal[1]
+    last_dir = -terminal - 1
     corners: list[np.ndarray] = []
-    for position, state in enumerate(chain):
-        i, j, k, d, _can = state
-        nxt_dir = chain[position + 1][3] if position + 1 < len(chain) else last_dir
-        if d >= 0 and nxt_dir != d and (i, j, k) != start_idx:
+    for position, state_key in enumerate(chain):
+        p, d1 = divmod(state_key >> 1, 7)
+        d = d1 - 1
+        nxt_dir = ((chain[position + 1] >> 1) % 7) - 1 if position + 1 < len(chain) else last_dir
+        if d >= 0 and nxt_dir != d and p != start_p:
+            i, rest = divmod(p, syz)
+            j, k = divmod(rest, sz)
             corners.append(np.array([axes[0][i], axes[1][j], axes[2][k]]))
     return corners
 

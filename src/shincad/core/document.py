@@ -26,6 +26,8 @@ from shincad.core.features import (
     get_feature_type,
     unknown_type_message,
 )
+from shincad.core import configurations
+from shincad.core.configurations import PartConfigs
 from shincad.core.params import ParameterTable
 from shincad.kernel.inspect import shape_summary
 
@@ -102,6 +104,8 @@ class Part:
         # assigned material (``Material.to_dict()`` snapshot) and a display colour that overrides the material's
         self.material: dict[str, Any] | None = None
         self.color_override: str | None = None
+        #: configurations (設定組態); the live features/params/material above are those of the active one
+        self.configs = PartConfigs(self)
         self.shape: cadquery.Shape | None = None
         self.statuses: dict[str, FeatureStatus] = {}
         # data of the last rebuild's non-geometry features, keyed by feature id
@@ -138,7 +142,30 @@ class Part:
         if self.rollback is not None and self.rollback >= len(self.features):
             self.rollback = None
 
+    @property
+    def description(self) -> str:
+        """Description of the active configuration (the BOM shows it)."""
+        return self.configs.description
+
     def rebuild(self) -> RebuildResult:
+        """Rebuild the part for its active configuration (see ``_rebuild_uncached``).
+
+        A part with several configurations remembers its last few results (switching back is instant).
+        """
+        if not self.configs.multi:
+            return self._rebuild_uncached()
+        key = configurations.state_key(self)
+        cached = configurations.cache_get(key)
+        if cached is not None:
+            self.shape, self.statuses, self.resolved, self.before_shapes, self.traces = (
+                cached[0], dict(cached[1]), cached[2], cached[3], cached[4]
+            )
+            return RebuildResult(shape=self.shape, statuses=dict(self.statuses))
+        result = self._rebuild_uncached()
+        configurations.cache_put(key, (self.shape, dict(self.statuses), self.resolved, self.before_shapes, self.traces))
+        return result
+
+    def _rebuild_uncached(self) -> RebuildResult:
         """Replay features in order; isolate per-feature failures.
 
         - features after the rollback bar: state ``rolled_back``, not built;
@@ -284,6 +311,7 @@ class Part:
         if self.rollback is not None and index < self.rollback:
             self.rollback -= 1
         self._normalize_rollback()
+        self.configs.forget_feature(feature_id)
         return removed
 
     def move_feature(self, feature_id: str, new_index: int) -> None:
@@ -316,14 +344,17 @@ class Part:
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe dict; runtime fields (shape/statuses) are excluded."""
+        features, params, material = self.configs.base_data()  # the base configuration's data
+        configs = self.configs.to_dict()
         return {
             "id": self.id,
             "name": self.name,
-            "features": [feature.to_dict() for feature in self.features],
-            "params": self.params.to_dict(),
+            "features": features,
+            "params": params,
             "rollback": self.rollback,
-            **({"material": copy.deepcopy(self.material)} if self.material is not None else {}),
+            **({"material": material} if material is not None else {}),
             **({"color_override": self.color_override} if self.color_override is not None else {}),
+            **({"configurations": configs} if configs is not None else {}),
         }
 
     @classmethod
@@ -361,6 +392,7 @@ class Part:
                 raise ValueError(f"part {d['id']!r}: color_override must be a string or null")
             part.color_override = override
         part._normalize_rollback()
+        part.configs.load(d.get("configurations"))
         return part
 
 

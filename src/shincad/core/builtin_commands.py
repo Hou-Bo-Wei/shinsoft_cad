@@ -20,6 +20,7 @@ from shincad.core.commands import (
     CommandSpec,
     DuplicateCommandError,
 )
+from shincad.core.configurations import SCOPES, ConfigError, scoped_edit
 from shincad.core.features import Feature, ParameterError, get_feature_type, list_feature_types
 from shincad.core.schema import SchemaError, apply_defaults, validate
 
@@ -131,8 +132,11 @@ def _cmd_part_delete(document: "Document", params: dict) -> None:
 
 def _cmd_param_set(document: "Document", params: dict) -> dict:
     part = _get_part(document, params["part_id"])
+    name = params["name"]
+    changed = [("param", name)] if name not in part.params or part.params.raw(name) != params["value"] else []
     try:
-        part.params.set(params["name"], params["value"])
+        with scoped_edit(part, params.get("config_scope", "auto"), changed):
+            part.params.set(name, params["value"])
     except ParameterError as exc:
         raise CommandError(f"設定參數 '{params['name']}' 失敗：{exc}") from None
     return _summary_result(part)
@@ -225,8 +229,14 @@ def _cmd_feature_edit(document: "Document", params: dict) -> dict:
             else:
                 merged[key] = value
         _validated_params(feature.name, merged, feature.type)
-        # detached from both the caller's dict and the previous record
-        feature.params = copy.deepcopy(merged)
+        changed = [
+            ("feature", feature.id, key)
+            for key in dict.fromkeys([*feature.params, *merged])
+            if (key in feature.params) != (key in merged) or feature.params.get(key) != merged.get(key)
+        ]
+        with scoped_edit(part, params.get("config_scope", "auto"), changed):
+            # detached from both the caller's dict and the previous record
+            feature.params = copy.deepcopy(merged)
     if "name" in params:
         new_name = params["name"].strip()
         if not new_name:
@@ -243,7 +253,15 @@ def _cmd_feature_delete(document: "Document", params: dict) -> None:
 
 def _cmd_feature_suppress(document: "Document", params: dict) -> None:
     part = _get_part(document, params["part_id"])
-    _get_feature(part, params["feature_id"]).suppressed = params["suppressed"]
+    _get_feature(part, params["feature_id"])
+    try:
+        with part.configs.editing(params.get("config") or None):
+            feature = _get_feature(part, params["feature_id"])
+            changed = [("suppressed", feature.id)] if bool(feature.suppressed) != params["suppressed"] else []
+            with scoped_edit(part, params.get("config_scope", "this"), changed):
+                feature.suppressed = params["suppressed"]
+    except ConfigError as exc:
+        raise CommandError(str(exc)) from None
 
 
 def _cmd_feature_move(document: "Document", params: dict) -> dict:
@@ -304,6 +322,15 @@ def _schema(*required: str, **properties: dict) -> dict:
 _PART_ID = {"type": "string", "description": "零件 id"}
 _FEATURE_ID = {"type": "string", "description": "特徵 id"}
 _NAME = {"type": "string", "minLength": 1}
+_CONFIG_SCOPE = {
+    "type": "string",
+    "enum": list(SCOPES),
+    "default": "auto",
+    "description": (
+        "零件有多個組態時，這次修改套用到哪裡：this＝只改使用中的組態；all＝所有組態；"
+        "auto（預設）＝使用中是預設組態時等於 all，使用中是其他組態時等於 this。只有一個組態時沒有差別"
+    ),
+}
 
 
 def _builtin_specs() -> list[CommandSpec]:
@@ -375,6 +402,7 @@ def _builtin_specs() -> list[CommandSpec]:
                 feature_id=_FEATURE_ID,
                 params={"type": "object", "description": "要合併的參數（值 null 表示刪除該鍵）"},
                 name={**_NAME, "description": "新的特徵名稱"},
+                config_scope=_CONFIG_SCOPE,
             ),
             handler=_cmd_feature_edit,
         ),
@@ -392,7 +420,10 @@ def _builtin_specs() -> list[CommandSpec]:
         ),
         CommandSpec(
             name="feature_suppress",
-            description="抑制或解除抑制特徵。參數 part_id：零件 id；feature_id：特徵 id；suppressed：true 抑制、false 解除（預設 true）。",
+            description=(
+                "壓縮（抑制）或恢復壓縮特徵。參數 part_id：零件 id；feature_id：特徵 id；suppressed：true 壓縮、false 恢復（預設 true）。"
+                "零件有多個組態時，預設只改使用中的組態（config 可指定別的組態；config_scope=all 則所有組態一起改）。"
+            ),
             label="抑制特徵",
             schema=_schema(
                 "part_id",
@@ -400,6 +431,11 @@ def _builtin_specs() -> list[CommandSpec]:
                 part_id=_PART_ID,
                 feature_id=_FEATURE_ID,
                 suppressed={"type": "boolean", "default": True, "description": "true 抑制、false 解除"},
+                config={"type": "string", "description": "要改哪個組態的壓縮狀態（省略＝使用中的組態）"},
+                config_scope={
+                    "type": "string", "enum": list(SCOPES), "default": "this",
+                    "description": "有多個組態時：this＝只改這個組態（預設）；all＝所有組態都一樣",
+                },
             ),
             handler=_cmd_feature_suppress,
         ),
@@ -443,6 +479,7 @@ def _builtin_specs() -> list[CommandSpec]:
                 part_id=_PART_ID,
                 name={"type": "string", "minLength": 1, "description": "參數名稱"},
                 value={"type": ["number", "string"], "description": "數值或運算式字串"},
+                config_scope=_CONFIG_SCOPE,
             ),
             handler=_cmd_param_set,
         ),

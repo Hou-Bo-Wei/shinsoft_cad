@@ -526,9 +526,12 @@ def test_rebuild_statuses_order_matches_features():
 def test_registry_has_only_builtin_types_after_all_tests():
     # sketch/extrude are official built-ins from shincad.sketch (registered on
     # package import), so the check still guards only against leftover test types.
-    wave_u = {"sheet_metal", "edge_flange", "base_flange", "sketched_bend"}  # sheet-metal providers (Wave U)
+    wave_u = {"sheet_metal", "edge_flange", "base_flange", "sketched_bend", "miter_flange", "hem", "closed_corner"}  # sheet-metal providers (Wave U)
     assert wave_u <= set(features._REGISTRY)
-    assert set(features._REGISTRY) - wave_u == {
+    # imported bodies, multibody editing and direct face editing (Wave AB), also lazily loaded
+    wave_ab = {"imported_body", "combine", "move_body", "delete_body", "move_face", "offset_face", "delete_face", "split_body"}
+    assert wave_ab <= set(features._REGISTRY)
+    assert set(features._REGISTRY) - wave_u - wave_ab == {
         "box", "cylinder", "sketch", "extrude", "revolve", "ref_plane", "ref_axis",
         "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",

@@ -18,7 +18,9 @@ from shincad.assembly import poses as P
 from shincad.assembly.entities import MateReferenceError, describe_ref, make_ref
 from shincad.assembly.bom import BOM_MODES, build_bom, write_bom_csv
 from shincad.assembly.interference import DEFAULT_TOLERANCE, check_interference
+from shincad.assembly import nested
 from shincad.assembly.explode_commands import register_explode_commands
+from shincad.assembly.wave_y_commands import register_wave_y_commands
 from shincad.assembly.library import library
 from shincad.assembly.model import (
     LIMIT_TYPES,
@@ -62,7 +64,8 @@ _REF_SCHEMA = {
     "description": (
         "結合的一個參考。kind：face（面）、edge（邊）、vertex（頂點）、plane（零組件的前／上／右基準面，需 name）、"
         "origin（零組件原點）、ref_plane（零件裡自建的基準面特徵）、ref_axis（零件裡的基準軸特徵）、"
-        "component（整個零組件，用於鎖定）。component：零組件 id；"
+        "component（整個零組件，用於鎖定）、curve（組合件的 3D 曲線，只用於路徑結合，以 name 指定曲線 id）。component：零組件 id，"
+        "子組合件裡的零組件用 id 路徑（例如 comp3/comp1）；"
         "省略表示組合件本身的原點與基準面（kind 只能是 plane 或 origin）。"
         "face／edge／vertex 以零件目前的編號 index 指定（可用 component_geometry 查詢）；"
         "ref_plane／ref_axis 以 feature（特徵 id 或名稱，component_geometry 的 datums 列出）指定。"
@@ -71,11 +74,11 @@ _REF_SCHEMA = {
     "properties": {
         "kind": {
             "type": "string",
-            "enum": ["face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis"],
+            "enum": ["face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis", "curve"],
         },
         "component": {"type": "string", "description": "零組件 id（省略＝組合件本身）"},
         "index": {"type": "integer", "description": "面／邊／頂點在零件上的編號"},
-        "name": {"type": "string", "enum": ["top", "front", "right"], "description": "基準面名稱"},
+        "name": {"type": "string", "description": "基準面名稱 top／front／right；kind 是 curve 時為組合件曲線的 id（或名稱）"},
         "feature": {"type": "string", "description": "基準面／基準軸特徵的 id 或名稱（kind 為 ref_plane／ref_axis 時）"},
     },
     "required": ["kind"],
@@ -94,8 +97,9 @@ def _assembly(document: "Document") -> Assembly:
 
 
 def _component(assembly: Assembly, component_id: str) -> Component:
+    """A component of the assembly; ``"comp3/comp1"`` (a part inside a subassembly) gives a synthetic record."""
     try:
-        return assembly.component(component_id)
+        return nested.component_record(assembly, component_id)
     except KeyError as exc:
         raise CommandError(exc.args[0]) from None
 
@@ -147,11 +151,17 @@ def _make_ref(assembly: Assembly, shapes: dict, spec: dict) -> MateRef:
     component_id = spec.get("component")
     if component_id is not None:
         _component(assembly, component_id)
-    elif spec.get("kind") not in ("plane", "origin"):
+    elif spec.get("kind") not in ("plane", "origin", "curve"):
         raise CommandError("面、邊、頂點與整個零組件的參考需要指定零組件 (component)")
-    datums = library.datums(assembly.component(component_id).part_path) if component_id else ()
+    record = _component(assembly, component_id) if component_id else None
+    datums = library.datums(record.part_path, record.config) if record is not None else ()
+    shape = _shape_of(assembly, component_id, shapes)
+    if shape is None and record is not None and nested.is_nested(component_id):
+        shape = library.load(record.part_path, record.config)[0]
+    if record is not None and component_id in nested.flexible_ids(assembly) and spec.get("kind") in ("face", "edge", "vertex"):
+        raise CommandError("彈性子組合件本身沒有幾何，請改選它裡面的零組件（例如 comp3/comp1）的面、邊或頂點")
     try:
-        return make_ref(_shape_of(assembly, component_id, shapes), component_id, spec, datums)
+        return make_ref(shape, component_id, spec, datums)
     except MateReferenceError as exc:
         raise CommandError(str(exc)) from None
 
@@ -209,11 +219,17 @@ def _cmd_component_insert(document: "Document", params: dict) -> dict:
 def _cmd_component_move(document: "Document", params: dict) -> dict:
     assembly = _assembly(document)
     component = _component(assembly, params["component_id"])
+    current = P.from_list(component.transform)
+    if nested.is_nested(component.id):
+        virtual = nested.stored_poses(assembly)
+        if component.id not in virtual:
+            raise CommandError("只有彈性子組合件裡的零組件可以個別移動（請先用 component_flexible 把子組合件設為彈性）")
+        current = virtual[component.id]
     if component.fixed:
         raise CommandError(f"零組件「{component.name}」是固定的，請先設為浮動再移動")
     if component.suppressed:
         raise CommandError(f"零組件「{component.name}」已被抑制")
-    target = _pose_from(params, P.from_list(component.transform))
+    target = _pose_from(params, current)
     if target is None:
         raise CommandError("需要 position、rotation 或 transform")
     problem = build_problem(assembly)
@@ -221,8 +237,7 @@ def _cmd_component_move(document: "Document", params: dict) -> dict:
     result = drag_pose(problem.bodies, problem.constraints, index, target)
     if not result.converged:
         raise CommandError("移動後結合無法滿足")
-    for body, pose in zip(problem.bodies, result.poses):
-        assembly.component(body.id).transform = P.to_list(pose)
+    nested.write_poses(assembly, {body.id: pose for body, pose in zip(problem.bodies, result.poses)})
     _commit(document, assembly)
     _solved(document)
     pose = result.poses[index]
@@ -237,7 +252,7 @@ def _cmd_component_delete(document: "Document", params: dict) -> dict:
     assembly = _assembly(document)
     component = _component(assembly, params["component_id"])
     assembly.components.remove(component)
-    gone_mates = [m for m in assembly.mates if component.id in m.components()]
+    gone_mates = [m for m in assembly.mates if component.id in {nested.top_id(c) for c in m.components()}]
     assembly.mates = [m for m in assembly.mates if m not in gone_mates]
     assembly.motors = [m for m in assembly.motors if m.component != component.id]
     drop_component(assembly)
@@ -327,6 +342,8 @@ def _cmd_mate_add(document: "Document", params: dict) -> dict:
     error = settle_mate(assembly, mate, params.get("alignment", "auto"))
     if error is not None:
         raise CommandError(error)
+    if params.get("reverse_ref") and mate.type == "angle" and mate.ref_dir is not None:
+        mate.ref_dir = [-float(v) for v in mate.ref_dir]
     _commit(document, assembly)
     _check_solved(document, assembly, mate)
     status = get_status(document)
@@ -341,7 +358,7 @@ def _cmd_mate_add(document: "Document", params: dict) -> dict:
 _REF_ROLES = {
     "width": "依序：寬度的兩個面、凸耳的兩個面",
     "symmetric": "依序：兩個要對稱的實體、對稱平面",
-    "path": "依序：點（頂點／原點）、路徑的一條或多條邊（同一個零組件）",
+    "path": "依序：點（頂點／原點）、路徑的一條或多條邊（同一個零組件）或一條組合件曲線（kind=curve）",
     "gear": "依序：兩個齒輪的圓柱面或圓形邊",
     "rack_pinion": "依序：小齒輪的圓柱面或圓形邊、齒條的直線邊或軸線",
     "screw": "依序：旋轉的螺桿軸、沿軸移動的螺帽軸",
@@ -365,6 +382,26 @@ def _apply_limits(mate: Mate, params: dict) -> None:
         raise CommandError("角度範圍必須在 -180～180 度之間")
 
 
+def _apply_reference_direction(assembly: Assembly, mate: Mate, params: dict) -> None:
+    """``reverse_ref`` / ``ref_dir`` of an angle mate: which way the angle is counted (the small arrow in the GUI)."""
+    if "ref_dir" not in params and not params.get("reverse_ref"):
+        return
+    if mate.type != "angle":
+        raise CommandError("只有角度結合有參考方向（ref_dir／reverse_ref）")
+    if params.get("ref_dir") is not None:
+        vector = np.array([float(v) for v in params["ref_dir"]], dtype=float)
+        if float(np.linalg.norm(vector)) < 1e-9:
+            raise CommandError("ref_dir 不可為零向量")
+        mate.ref_dir = [float(v) for v in vector / float(np.linalg.norm(vector))]
+    if params.get("reverse_ref"):
+        if mate.ref_dir is None:
+            error = settle_mate(assembly, mate, "aligned" if mate.aligned else "anti_aligned")
+            if error is not None:
+                raise CommandError(error)
+        assert mate.ref_dir is not None
+        mate.ref_dir = [-float(v) for v in mate.ref_dir]
+
+
 def _get_mate(assembly: Assembly, mate_id: str) -> Mate:
     try:
         return assembly.mate(mate_id)
@@ -381,6 +418,7 @@ def _cmd_mate_edit(document: "Document", params: dict) -> dict:
         mate.flip = bool(params["flip"])
     if "alignment" in params and params["alignment"] != "auto":
         mate.aligned = params["alignment"] == "aligned"
+    _apply_reference_direction(assembly, mate, params)
     _apply_limits(mate, params)
     if mate.type in COUPLING_TYPES and ("value" in params or "flip" in params):
         mate.data = None  # the relation is captured again at the pose the new ratio / direction is applied in
@@ -606,7 +644,10 @@ def _cmd_component_geometry(document: "Document", params: dict) -> dict:
 # ---------------------------------------------------------------------------
 # specs
 
-_COMPONENT_ID = {"type": "string", "description": "零組件 id（例如 comp1）"}
+_COMPONENT_ID = {
+    "type": "string",
+    "description": "零組件 id（例如 comp1）；子組合件裡的零組件用 id 路徑（例如 comp3/comp1）",
+}
 _MATE_ID = {"type": "string", "description": "結合 id（例如 mate1）"}
 _VECTOR3 = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
 
@@ -736,6 +777,7 @@ def _specs() -> list[CommandSpec]:
                     "default": False,
                     "description": "反轉距離方向；角度結合＝反向尺寸；曲面與曲面相切＝內切",
                 },
+                reverse_ref={"type": "boolean", "description": "角度結合：一開始就把參考旋轉方向（小箭頭）反向"},
                 name={"type": "string", "description": "結合名稱（可省略）"},
             ),
             _cmd_mate_add,
@@ -752,6 +794,8 @@ def _specs() -> list[CommandSpec]:
                 max={"type": ["number", "null"], "description": "距離／角度範圍的最大值（null 移除）"},
                 clear_limits={"type": "boolean", "description": "true：移除範圍，改回固定值"},
                 flip={"type": "boolean", "description": "距離方向反轉／角度反向尺寸／曲面相切改內切／齒輪同向／螺旋左旋"},
+                reverse_ref={"type": "boolean", "description": "角度結合：把角度的參考旋轉方向（小箭頭）反向，同一個角度值會轉到另一側"},
+                ref_dir={**_VECTOR3, "description": "角度結合：直接指定參考旋轉軸 [x, y, z]（第一個參考零組件的座標；沒有零組件時為組合件座標）"},
                 alignment={"type": "string", "enum": ["aligned", "anti_aligned", "auto"]},
                 name={"type": "string", "minLength": 1},
             ),
@@ -874,3 +918,4 @@ def register_commands(registry: CommandRegistry) -> None:
             pass
     register_routing_commands(registry)
     register_explode_commands(registry)
+    register_wave_y_commands(registry)

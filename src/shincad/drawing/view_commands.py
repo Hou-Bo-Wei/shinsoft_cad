@@ -76,13 +76,13 @@ def _next_id(entries: list[dict[str, Any]], prefix: str) -> str:
 def _cmd_view_auxiliary_add(document: "Document", params: dict) -> dict:
     drawing = C._drawing(document)
     parent = C._lookup(drawing, "views", params["parent_id"])
-    if parent["kind"] in ("detail", "harness"):
-        raise CommandError("細部放大圖與攤平佈線不能當輔助視圖的來源")
+    if parent["kind"] in ("detail", "harness", "flat"):
+        raise CommandError("細部放大圖、攤平佈線與平板型式不能當輔助視圖的來源")
     source = C._source(drawing)
     p1, p2 = C._point(params["p1"], "p1"), C._point(params["p2"], "p2")
     if math.dist(p1, p2) < 1e-6:
         raise CommandError("參考邊的兩個端點不可相同")
-    aux: dict[str, Any] = {"p1": p1, "p2": p2, "flip": bool(params.get("flip", False))}
+    aux: dict[str, Any] = {"p1": p1, "p2": p2, "flip": bool(params.get("flip", False)), "horizontal": bool(params.get("horizontal", False))}
     if params.get("position") is not None:
         # the new view goes on the side of the edge the position is on
         pos = C._point(params["position"], "position")
@@ -117,11 +117,17 @@ def _cmd_view_auxiliary_add(document: "Document", params: dict) -> dict:
 def _cmd_view_aligned_section_add(document: "Document", params: dict) -> dict:
     drawing = C._drawing(document)
     parent = C._lookup(drawing, "views", params["parent_id"])
-    if parent["kind"] in ("detail", "section", "harness"):
+    if parent["kind"] in ("detail", "section", "harness", "flat"):
         raise CommandError("只能在模型視角、投影視圖或輔助視圖上做對齊剖面")
     source = C._source(drawing)
     flip = bool(params.get("flip", False))
-    section = C._section_from({"path": [params["p1"], params["center"], params["p2"]]}, flip, aligned=True)
+    if params.get("path") is not None:
+        raw = list(params["path"])
+    elif all(params.get(k) is not None for k in ("p1", "center", "p2")):
+        raw = [params["p1"], params["center"], params["p2"]]
+    else:
+        raise CommandError("請給 p1、center、p2 三個點，或給至少三個點的 path")
+    section = C._section_from({"path": raw}, flip, aligned=True)
     sheet = C._lookup(drawing, "sheets", parent["sheet"])
     letter = next_letter(drawing)
     fields: dict[str, Any] = {}
@@ -307,25 +313,29 @@ def specs() -> list[CommandSpec]:
         spec(
             "view_auxiliary_add",
             "輔助視圖：垂直於父視圖上一條參考邊（p1→p2，父視圖模型座標 mm）的視圖——沿著與該邊垂直、且在父視圖平面內的方向看過去，"
-            "參考邊在新視圖中呈水平，常用來看斜面的真實形狀。新視圖放在參考邊的一側（position 所在的一側，或 flip 反向），永遠與父視圖對齊；"
+            "參考邊在新視圖中保持與父視圖相同的傾斜（箭頭方向＝視圖的垂直軸），horizontal=true（旋轉到水平）則把視圖轉到參考邊呈水平，常用來看斜面的真實形狀。"
+            "新視圖放在參考邊的一側（position 所在的一側，或 flip 反向），永遠與父視圖對齊；"
             "在父視圖上標出箭頭與字母。回傳 data.view_id 與 label。",
             "輔助視圖",
             schema(
                 "parent_id", "p1", "p2", parent_id=view_id, p1={**_VEC2, "description": "參考邊的起點（父視圖模型座標 mm）"},
                 p2={**_VEC2, "description": "參考邊的終點"}, flip={"type": "boolean", "description": "放在參考邊的另一側（省略 position 時用）"},
+                horizontal={"type": "boolean", "description": "旋轉到水平：true＝把視圖轉到參考邊呈水平；false（預設）＝跟著參考邊傾斜，箭頭方向就是圖形的垂直軸"},
                 position=C._POSITION, scale=C._SCALE, name={"type": "string"},
             ),
             _cmd_view_auxiliary_add,
         ),
         spec(
             "view_aligned_section_add",
-            "對齊剖面：兩段剖面線——第一段 p1→center 是主切面，第二段 center→p2 是斜切面（座標為父視圖模型座標 mm）。"
-            "斜切面連同它後方的材料繞著通過 center、垂直於父視圖的軸旋轉，轉到與第一段切面成同一平面再投影，常用於法蘭、輪輻上的孔。"
-            "箭頭指向保留的一側（flip 反向），可調 hatch_angle／hatch_spacing。回傳 data.view_id 與 label。",
+            "對齊剖面：剖面線是一串至少三個點的折線（座標為父視圖模型座標 mm）——第一段是主切面，之後每一段都是斜切面，"
+            "折線上的每個內部頂點都是旋轉中心。最簡單的兩段用 p1→center→p2；三段以上用 path（點的清單，至少三個）。"
+            "每個斜切面連同它後方的材料依序繞著各自頂點（通過該點、垂直於父視圖的軸）旋轉，轉到與第一段切面成同一平面再投影，"
+            "常用於法蘭、輪輻上的孔。箭頭指向保留的一側（flip 反向），可調 hatch_angle／hatch_spacing。回傳 data.view_id 與 label。",
             "對齊剖面",
             schema(
-                "parent_id", "p1", "center", "p2", parent_id=view_id, p1={**_VEC2, "description": "第一段剖面線的起點"},
-                center={**_VEC2, "description": "旋轉中心（兩段剖面線的交點）"}, p2={**_VEC2, "description": "第二段（斜切面）的終點"},
+                "parent_id", parent_id=view_id, p1={**_VEC2, "description": "第一段剖面線的起點（兩段時使用）"},
+                center={**_VEC2, "description": "旋轉中心（兩段剖面線的交點，兩段時使用）"}, p2={**_VEC2, "description": "最後一段（斜切面）的終點（兩段時使用）"},
+                path={"type": "array", "minItems": 3, "items": _VEC2, "description": "剖面線的所有點（至少三個，相鄰兩點不可重合）；有給時取代 p1／center／p2"},
                 flip={"type": "boolean", "description": "反向（保留另一側）"}, position=C._POSITION, name={"type": "string"},
                 hatch_angle={"type": "number", "description": "剖面線角度（度，預設 45）"},
                 hatch_spacing={"type": "number", "minimum": 0.5, "description": "剖面線間距（圖紙 mm，預設 3）"},

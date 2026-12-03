@@ -403,7 +403,7 @@ class DetailViewTool(Tool):
     def press(self, x, y, mods) -> None:  # type: ignore[no-untyped-def]
         if self.centre is None:
             view = self.view_here(x, y)
-            if view is None or view["kind"] == "harness":
+            if view is None or view["kind"] in ("harness", "flat"):
                 self.win.status("請在視圖上按一下圓心")
                 return
             self.view, self.centre = view, (x, y)

@@ -68,7 +68,7 @@ def finish(window, qapp):
 
 def test_the_assembly_window_has_the_chat_panel_with_the_assembly_toolset(window):
     assert isinstance(window.chat_panel, ChatPanel) and window.chat_panel.assembly
-    assert window.task_pane.tab_names() == ["AI 助手"]
+    assert window.task_pane.tab_names() == ["AI 助手", "設計庫"]
     window.task_pane.expand("AI 助手")
     assert window.chat_panel.isVisible()
     from shincad.llm.assistant_tools import build_toolset

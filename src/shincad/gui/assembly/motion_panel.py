@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shincad.assembly import nested
 from shincad.assembly import poses as P
 from shincad.assembly.interference import check_shapes
 from shincad.assembly.motion import MotionError, MotionStudy
@@ -237,7 +238,7 @@ class MotionPanel(QWidget):
         self.timer.stop()
         self._study = None
         self._baseline = set()
-        self.display.set_poses({c.id: P.from_list(c.transform) for c in self.controller.assembly.components})
+        self.display.set_poses(nested.stored_poses(self.controller.assembly))
         self._set_value(self.start_spin.value() if self.driver_combo.count() else 0.0)
         if was_playing:
             self.running_changed.emit(False)

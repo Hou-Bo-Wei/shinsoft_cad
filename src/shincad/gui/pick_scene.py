@@ -17,6 +17,7 @@ import numpy as np
 from shincad.gui import vtk_api as vtk
 
 from shincad.gui.selection import Pick
+from shincad.kernel.bodies import face_body_indices
 from shincad.kernel.mesh import discretize_edges, tessellate_faces
 
 VERTEX_TOL_PX = 8.0
@@ -183,6 +184,7 @@ class PickScene:
     def __init__(self) -> None:
         self._tri = np.zeros((0, 3, 3))
         self._tri_face = np.zeros(0, dtype=int)
+        self._face_body = np.zeros(0, dtype=int)  # body index of every face (only filled for multibody parts)
         self._edge_lines = _Lines()
         self._edge_polylines: list[np.ndarray] = []
         self._vertices = np.zeros((0, 3))
@@ -214,6 +216,8 @@ class PickScene:
             vertices = shape.Vertices()
             if vertices:
                 self._vertices = np.array([[v.X, v.Y, v.Z] for v in vertices], dtype=float)
+        owners_of_faces = face_body_indices(shape) if shape is not None and len(shape.Solids()) > 1 else []
+        self._face_body = np.array(owners_of_faces, dtype=int)
         self._tri = np.concatenate(tris) if tris else np.zeros((0, 3, 3))
         self._tri_face = np.concatenate(owners) if owners else np.zeros(0, dtype=int)
         self._edge_lines = _Lines.build(edge_items)
@@ -315,6 +319,10 @@ class PickScene:
         """Geometry to draw for ``pick`` (empty when the pick no longer exists)."""
         if pick.kind == "face":
             mask = self._tri_face == pick.index
+            return Geometry(triangles=self._tri[mask]) if mask.any() else Geometry()
+        if pick.kind == "body":
+            wanted = np.flatnonzero(self._face_body == pick.index)
+            mask = np.isin(self._tri_face, wanted)
             return Geometry(triangles=self._tri[mask]) if mask.any() else Geometry()
         if pick.kind == "edge":
             if 0 <= pick.index < len(self._edge_polylines):

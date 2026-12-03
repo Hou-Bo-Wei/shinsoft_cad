@@ -115,6 +115,11 @@ def make_ref(
         return MateRef(kind, component, name=match.name, feature=match.id)
     if kind in ("origin", "component"):
         return MateRef(kind, component)
+    if kind == "curve":
+        name = spec.get("name") or spec.get("curve") or ""
+        if not name:
+            raise MateReferenceError("曲線參考需要 name（組合件曲線的 id 或名稱）")
+        return MateRef("curve", None, name=str(name))
     if kind == "plane":
         name = spec.get("name", "")
         if name not in ("top", "front", "right"):
@@ -149,6 +154,8 @@ def describe_ref(ref: MateRef, component_name: str | None = None) -> str:
         return f"{owner}{names[ref.name]}"
     if ref.kind in FEATURE_KINDS:
         return f"{owner}{ref.name or ('基準面' if ref.kind == 'ref_plane' else '基準軸')}"
+    if ref.kind == "curve":
+        return f"組合件曲線 {ref.name}"
     labels = {"face": "面", "edge": "邊", "vertex": "頂點", "origin": "原點", "component": "零組件"}
     if component_name is None and ref.kind == "origin":
         return "組合件原點"

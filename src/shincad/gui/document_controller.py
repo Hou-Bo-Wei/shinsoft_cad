@@ -235,6 +235,7 @@ class DocumentController(QObject):
             target = "__preview__"
         else:
             trial.find(feature_id).params = dict(params)
+            trial.find(feature_id).type = type_name  # a type switch (圓角 <-> 倒角) previews as the new type
             target = feature_id
             position = trial.index_of(feature_id) + 1
             if position < len(trial.features) and trial.find(feature_id).type not in WHOLE_PART_TYPES:

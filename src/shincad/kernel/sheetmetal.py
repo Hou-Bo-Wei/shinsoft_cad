@@ -33,6 +33,7 @@ __all__ = [
     "FlatPattern",
     "bend_allowance",
     "bent_profile",
+    "bent_section_face",
     "edge_flange",
     "flat_pattern",
     "sketched_bend",
@@ -205,6 +206,25 @@ def bent_profile(
     if not (math.isfinite(width) and width > 0):
         raise KernelError(f"鈑金寬度（拉伸深度）必須是有限的正數，目前為 {width!r}")
     nrm = _unit(_vec(normal))
+    face = bent_section_face(points, normal, thickness=thickness, bend_radius=bend_radius, side=side)
+    direction = -nrm if reverse else nrm
+    solid = _extrude(face, direction * width)
+    if symmetric:
+        solid = solid.translate(_cq(-direction * width / 2.0))
+    return solid
+
+
+def bent_section_face(
+    points: list[tuple[float, float, float]],
+    normal: tuple[float, float, float],
+    *,
+    thickness: float,
+    bend_radius: float,
+    side: int = 1,
+) -> cq.Face:
+    """The planar cross-section of a sheet bent along the polyline ``points`` (see :func:`bent_profile`)."""
+    _check_sheet(thickness, bend_radius)
+    nrm = _unit(_vec(normal))
     chain = _clean_chain([_vec(p) for p in points])
     # drop collinear interior vertices (nothing to bend there)
     kept = [chain[0]]
@@ -279,11 +299,7 @@ def bent_profile(
         face = cq.Face.makeFromWires(wire)
     except Exception as exc:  # noqa: BLE001
         raise KernelError(f"無法由輪廓建立鈑金截面：{exc}") from exc
-    direction = -nrm if reverse else nrm
-    solid = _extrude(face, direction * width)
-    if symmetric:
-        solid = solid.translate(_cq(-direction * width / 2.0))
-    return solid
+    return face
 
 
 # ---------------------------------------------------------------------------
@@ -777,11 +793,12 @@ def flat_pattern(shape: cq.Shape, thickness: float, k_factor: float) -> FlatPatt
             if child is None:
                 continue
             plane_index, child_matrix, strip, bend = child
-            if plane_index in visited:
-                raise KernelError("鈑金有封閉的迴路（彎折接回已展開的面），無法展開")
-            visited.add(plane_index)
-            matrices[plane_index] = child_matrix
-            queue.append(plane_index)
+            if plane_index >= 0:
+                if plane_index in visited:
+                    raise KernelError("鈑金有封閉的迴路（彎折接回已展開的面），無法展開")
+                visited.add(plane_index)
+                matrices[plane_index] = child_matrix
+                queue.append(plane_index)
             strips.append(strip)
             bends.append(bend)
     pieces = [*flat_faces, *strips]
@@ -812,33 +829,49 @@ def _unfold_bend(  # noqa: PLR0913
         if float(np.linalg.norm(np.cross(_vec(info.direction), axis_dir))) > 1e-4:
             continue
         lines.append((other, edge_index))
-    if len(lines) != 2:
-        raise KernelError("彎折面不是兩條相切直線界定的圓柱面，無法展開")
     parent_line = next(((o, e) for o, e in lines if o == parent_index), None)
     child_line = next(((o, e) for o, e in lines if o != parent_index), None)
-    if parent_line is None or child_line is None:
+    if parent_line is None:
         return None
-    child_index, child_edge = child_line[0], child_line[1]
-    if child_index not in members or infos[child_index].surface_type != "plane":
-        raise KernelError("彎折連到的不是平面，無法展開")
+    if len(lines) not in (1, 2):
+        raise KernelError("彎折面不是兩條相切直線界定的圓柱面，無法展開")
+    dead_end = child_line is None  # a rolled hem: the bend ends in the sheet's end face
+    if child_line is not None:
+        child_index, child_edge = child_line[0], child_line[1]
+        if child_index not in members or infos[child_index].surface_type != "plane":
+            raise KernelError("彎折連到的不是平面，無法展開")
+    else:
+        child_index, child_edge = -1, parent_line[1]
 
     edge_a = edge_infos[parent_line[1]]
     edge_b = edge_infos[child_edge]
     pa = (_vec(edge_a.start) + _vec(edge_a.end)) / 2.0
     pb = (_vec(edge_b.start) + _vec(edge_b.end)) / 2.0
+    surface = BRepAdaptor_Surface(cyl_face.wrapped)
+    sweep = abs(float(surface.LastUParameter()) - float(surface.FirstUParameter()))
 
     def radial_dir(point: np.ndarray) -> np.ndarray:
         rel = point - axis_point
         rel = rel - axis_dir * float(rel @ axis_dir)
         return _unit(rel)
 
-    r1, r2 = radial_dir(pa), radial_dir(pb)
-    theta = math.acos(max(-1.0, min(1.0, float(r1 @ r2))))
-    if theta < 1e-6 or theta > math.pi - 1e-3:
-        raise KernelError("彎折角度太小或接近 180°，無法展開")
+    if dead_end:
+        theta = sweep
+    else:
+        r1, r2 = radial_dir(pa), radial_dir(pb)
+        theta = math.acos(max(-1.0, min(1.0, float(r1 @ r2))))
+        if 0.0 < sweep < 2.0 * math.pi and (
+            theta > math.pi - 0.05 or abs(sweep - (2.0 * math.pi - theta)) < 1e-3
+        ):
+            theta = sweep  # bends of 180 degrees and more cannot be read from the two tangent lines
+    if theta < 1e-6 or theta > 2.0 * math.pi - 1e-3:
+        raise KernelError("彎折角度太小，無法展開")
     # inner or outer surface of the bend: does the outward normal point toward the axis?
-    sample = (pa + pb) / 2.0
-    arc_mid = axis_point + radial_dir(sample) * radius + axis_dir * float((sample - axis_point) @ axis_dir)
+    mid_point = surface.Value(
+        (surface.FirstUParameter() + surface.LastUParameter()) / 2.0,
+        (surface.FirstVParameter() + surface.LastVParameter()) / 2.0,
+    )
+    arc_mid = np.array([mid_point.X(), mid_point.Y(), mid_point.Z()])
     outward = _face_normal_at(cyl_face, arc_mid)
     inner = float(outward @ (axis_point - arc_mid)) > 0
     inner_radius = radius if inner else radius - thickness
@@ -851,30 +884,38 @@ def _unfold_bend(  # noqa: PLR0913
     rot3 = parent_matrix[:3, :3]
     axis_flat_point = parent_matrix[:3, :3] @ axis_point + parent_matrix[:3, 3]
     axis_flat_dir = _unit(rot3 @ axis_dir)
-    child_face = faces[child_index]
-    child_centre = _vec(child_face.Center())
     tangent_mid_flat = parent_matrix[:3, :3] @ pa + parent_matrix[:3, 3]
-    chosen = None
-    for sign in (1.0, -1.0):
-        unbend = _rotation_matrix(axis_flat_point, axis_flat_dir, sign * theta)
-        m_try = unbend @ parent_matrix
-        n_child = infos[child_index].normal
-        n_flat = m_try[:3, :3] @ _unit(_vec(n_child))  # type: ignore[arg-type]
-        meet = m_try[:3, :3] @ pb + m_try[:3, 3]
-        off_line = meet - tangent_mid_flat
-        off_line = off_line - axis_flat_dir * float(off_line @ axis_flat_dir)
-        if n_flat[2] > 0.99 and float(np.linalg.norm(off_line)) < max(1e-5, thickness * 1e-3):
-            chosen = (sign, m_try)
-            break
-    if chosen is None:
-        raise KernelError("無法把彎折另一側的平面轉到與起始面共面，鈑金可能不是等厚的彎折結構")
-    _sign, rotated = chosen
-    centre_flat = rotated[:3, :3] @ child_centre + rotated[:3, 3]
-    away = centre_flat - tangent_mid_flat
-    away = away - axis_flat_dir * float(away @ axis_flat_dir)
-    away[2] = 0.0
-    shift = _unit(away)
-    child_matrix = _translation_matrix(shift * allowance) @ rotated
+    if dead_end:
+        parent_centre = parent_matrix[:3, :3] @ _vec(faces[parent_index].Center()) + parent_matrix[:3, 3]
+        away = tangent_mid_flat - parent_centre
+        away = away - axis_flat_dir * float(away @ axis_flat_dir)
+        away[2] = 0.0
+        shift = _unit(away)
+        child_matrix = None
+    else:
+        child_face = faces[child_index]
+        child_centre = _vec(child_face.Center())
+        chosen = None
+        for sign in (1.0, -1.0):
+            unbend = _rotation_matrix(axis_flat_point, axis_flat_dir, sign * theta)
+            m_try = unbend @ parent_matrix
+            n_child = infos[child_index].normal
+            n_flat = m_try[:3, :3] @ _unit(_vec(n_child))  # type: ignore[arg-type]
+            meet = m_try[:3, :3] @ pb + m_try[:3, 3]
+            off_line = meet - tangent_mid_flat
+            off_line = off_line - axis_flat_dir * float(off_line @ axis_flat_dir)
+            if n_flat[2] > 0.99 and float(np.linalg.norm(off_line)) < max(1e-5, thickness * 1e-3):
+                chosen = (sign, m_try)
+                break
+        if chosen is None:
+            raise KernelError("無法把彎折另一側的平面轉到與起始面共面，鈑金可能不是等厚的彎折結構")
+        _sign, rotated = chosen
+        centre_flat = rotated[:3, :3] @ child_centre + rotated[:3, 3]
+        away = centre_flat - tangent_mid_flat
+        away = away - axis_flat_dir * float(away @ axis_flat_dir)
+        away[2] = 0.0
+        shift = _unit(away)
+        child_matrix = _translation_matrix(shift * allowance) @ rotated
     # bend strip between the two tangent lines
     a0 = parent_matrix[:3, :3] @ _vec(edge_a.start) + parent_matrix[:3, 3]
     a1 = parent_matrix[:3, :3] @ _vec(edge_a.end) + parent_matrix[:3, 3]

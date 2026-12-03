@@ -109,9 +109,12 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
             # routing points take a face / edge / vertex source
             "feature_add__cpoint", "feature_add__rpoint",
             # an edge flange takes the sheet's end edge
-            "feature_add__edge_flange",
+            "feature_add__edge_flange", "feature_add__miter_flange", "feature_add__hem", "feature_add__closed_corner",
         # a dome stands on a planar face
         "feature_add__dome",
+        # wave AB: direct editing picks faces, moving bodies / splitting take an axis or plane reference
+        "feature_add__move_face", "feature_add__offset_face", "feature_add__delete_face",
+        "feature_add__move_body", "feature_add__split_body",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

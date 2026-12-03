@@ -125,13 +125,59 @@
 | Wave O | 草圖：雲形線、橢圓／部分橢圓、連動的轉換圖元（在邊線上、中斷連結）、AI 草圖 schema 加入 spline／ellipse | 完成（見 Wave O 備忘） |
 | Wave P | 佈線即時跟隨（拖曳零組件／經過點）、自動佈線避開零組件、從清單選連接點 | 完成（見 Wave P 備忘） |
 | Wave T | 零件特徵缺口：掃出／疊層拉伸引導線與端點相切、掃出扭轉與開放輪廓薄壁、曲線導出／草圖導出複製排列、圓角（變動半徑／面圓角／完整圓角）、開放輪廓薄壁伸長／旋轉、斜向穿透切除、圓柱面上的孔、旋轉軸可選草圖中任一直線 | 完成（見 Wave T 備忘） |
-| Wave V | 組合件進階：寬度／對稱／路徑／齒輪／齒條與小齒輪／螺旋結合、距離／角度範圍限制、子組合件（.shasm 當零組件）、材料明細表面板（CSV）、拖曳碰撞偵測（停止／標示） | 完成（見 Wave V 備忘；彈性子組合件未做） |
+| Wave V | 組合件進階：寬度／對稱／路徑／齒輪／齒條與小齒輪／螺旋結合、距離／角度範圍限制、子組合件（.shasm 當零組件）、材料明細表面板（CSV）、拖曳碰撞偵測（停止／標示） | 完成（見 Wave V 備忘；彈性子組合件於 Wave Y 完成） |
 | Wave U | 鈑金（簡化版）：鈑金參數、基材凸緣（封閉＝平板、開放線串＝折彎）、邊線凸緣、繪製的彎折、矩形釋放槽、展平／摺疊（K 係數展開）、平板型式 DXF（外形＋折彎線＋註記） | 完成（見 Wave U 備忘的限制） |
 | Wave X | 草圖文字（TrueType、中文、沿曲線，可伸長／除料成浮凸或雕刻）、肋、圓頂、材質庫與「編輯材質」、質量屬性（質量、慣性矩、主軸）、材質進標題欄與 BOM | 完成（見 Wave X 備忘） |
 | M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；Wave R 加上邊線錨點、DXF DIMENSION 實體、AI 面板、偏移剖面、自動排開標註；Wave W 加上輔助視圖、對齊剖面、局部剖視、斷裂視圖、裁剪視圖、表面粗糙度／幾何公差／基準特徵符號、尺寸公差、孔表／修訂表／一般表格；見備忘的限制） |
+| Wave Z | 零件設定組態：預設組態＋任意多個組態（覆寫參數表、特徵數值、壓縮、材質、說明），切換可復原且有重建快取；組態管理員分頁、設計表格（對話框、CSV、AI 指令）、尺寸修改問「此組態／所有組態」、組合件零組件與工程圖視圖可選組態、BOM 分列 | 完成（見 Wave Z 備忘） |
+| Wave AB | 輸入 STEP／IGES 本體（「輸入1」）、直接編輯（移動面、偏移面、刪除面）、多本體零件（合併結果、實體資料夾、組合、分割、移動／複製／刪除／保留本體、特徵範圍）、圓角／倒角類型切換 | 完成（見 Wave AB 備忘；取代面未做） |
+| Wave Y | 組合件補完：彈性子組合件、子組合件內零組件個別結合（巢狀 id）、組合件 3D 曲線／邊線的路徑結合、角度結合參考方向小箭頭與「反向」、組合件質量屬性、避障預覽加速、標準件庫（設計庫頁、智慧扣件） | 完成（見 Wave Y 備忘） |
+| Wave AA | 鈑金補強（斜接凸緣、摺邊、閉合角落、部分寬度邊線凸緣、釋放槽型式、平板型式工程圖視圖＋彎折表）與工程圖補強（ISO 表面粗糙度符號、多點對齊剖面、傾斜輔助視圖、斷裂視圖感知的自動排開、孔表只列孔） | 完成（見 Wave AA 備忘） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave Y 實作備忘（組合件補完、標準件庫）
+- **巢狀 id**（`assembly/nested.py`，無 Qt）：子組合件裡的零組件用路徑 id 稱呼，如 `comp3/comp1`（可多層）。`component_record`、`world_pose`、`locate`（剛性子組合件 compound 上點到的面／邊／頂點 → 它屬於哪個零件與零件內的索引）、`leaves_of`。`mate_add` 的 `component`、`MateRef.component` 都可以是巢狀 id；`component_delete` 傳巢狀 id 會刪頂層那個；3D 點選剛性子組合件的面會自動換成該零件的巢狀參考。
+- **彈性子組合件**（指令 `component_flexible`；樹右鍵「設為彈性／剛性子組合件」，標題「（彈性）」）：`Component.flexible`、`Component.sub_poses`（各零件相對框架的姿態）。實作是「框架 body（真正的零組件、沒有幾何）＋每個零件一個虛擬 body」，子組合件自己的結合改名成 `框架/結合id` 一起進父組合件求解；固定的（或第一個）零件用鎖定限制綁在框架上。`component_move` 可直接移動彈性零件；顯示、拖曳、動作研究、爆炸偏移（零件跟著子組合件）都吃 `nested.stored_poses`。
+- **路徑結合用組合件曲線**：`Assembly.curves`（`Curve`：世界座標折線）、`MateRef(kind="curve")`；指令 `assembly_curve_add`（點列）、`assembly_curve_from_edges`（把某零組件的邊線轉成曲線）、`assembly_curve_delete`。`mate_add` 路徑結合可以是「點＋組合件曲線」或「點＋另一零組件的邊」。
+- **角度結合參考方向**：`mate_add reverse_ref`、`mate_edit reverse_ref／ref_dir`（`Mate.ref_dir`）；結合表單的角度類型顯示「角度參考方向」列與「反向」鈕，圖形區在第一個參考上畫橘色小箭頭（`window.reference_arrow`，重用 `ExplodeTriad`），反向後預覽立刻換邊；取消編輯會還原儲存的方向。
+- **質量屬性（組合件）**（`assembly/massprops.py`、指令 `assembly_mass_properties`、「評估」分頁／選單「質量屬性」、`gui/assembly/mass_dialog.py`）：每個零件體積×密度（`Part.material`，沒有材質以 1000 kg/m³ 並列在「沒有指定材質」）、平行軸定理合成；質量、質心、主軸與主慣性矩、取自質心與世界原點的張量；抑制的零組件不算；子組合件（剛性或彈性）逐零件計算。單位 g、mm、g·mm²。
+- **避障預覽加速**（`assembly/routing_avoid.py` `_search`）：A* 啟發式加上「剩餘彎折數下限」（`BEND_BOUND`），格點索引改成扁平整數；容差 1e-5（1e-9 會讓啟發式不可採納）；150 組隨機場景成本與舊版完全相同；預覽約 12 ms（原 112～270 ms）。
+- **標準件庫**（`src/shincad/stdparts/`，無 Qt）：ISO 4762（內六角圓柱頭螺釘）、ISO 4017（六角頭螺栓全牙）、ISO 4032（六角螺帽）、ISO 7089（平墊圈）、ISO 15（6000 系列深溝球軸承）、ISO 2338（圓柱銷）。每個尺寸用草圖＋拉伸特徵產生參數化 `.shcad`（螺紋是 cosmetic，不建模），快取在 `%APPDATA%\shincad\stdparts`（環境變數 `SHINCAD_STDPARTS` 可改）；`description` 是 `ISO 4762 M6x20`，BOM 直接顯示；材質鋼（軸承／銷也是鋼）。指令 `stdpart_list`、`stdpart_insert`（`standard`、`size`、`length`、`position`、可選 `hole`／`stop`／`flip`）。
+- **智慧扣件**：`stdpart_insert` 給 `hole`（圓柱面）→ 自動加「同軸心」，再給 `stop`（平面）→ 加「重合」（螺釘頭底面貼板面）；孔可以是別的標準件的軸（墊圈、螺帽疊在螺釘上）。GUI：右側任務窗格新分頁「設計庫」（`gui/assembly/library_panel.py`）：選標準、尺寸、長度，先在圖形區選孔與承靠面再按「插入」，雙擊清單項目也是插入；沒有選孔就放在零件旁邊。
+- **測試**：`tests/assembly/test_wave_y_nested.py`（19）、`test_wave_y_mass.py`（7）、`test_wave_y_routing_speed.py`（6）、`tests/stdparts/test_wave_y_stdparts.py`（19）、`tests/gui/test_wave_y_ui.py`（10，真實 Qt 平台，副螢幕）；探測 `build\probe_wave_y.py`，截圖 `build\waveY_*.png`（彈性子組合件移動、子零件結合、質量屬性對話框、設計庫頁、M6 螺釘自動結合進孔、螺釘＋墊圈＋螺帽疊件、角度參考小箭頭）。
+- **已知缺口／沒驗證**：彈性子組合件的框架設計（框架會隨結合漂移，旋轉自由度由第一個固定零件鎖定）；彈性零件在干涉檢查、碰撞偵測、佈線障礙裡仍把整個子組合件當一體（沒有逐零件）；零件預設密度 1000 kg/m³ 只是沒材質時的假設；組合件曲線目前只能用指令或「從邊線建立」產生，沒有 GUI 草圖曲線；圓柱銷只加同軸心；標準件沒有拖放插入（點擊或雙擊插入）；設計庫只有幾種常用規格，沒有 ISO 4014／平頭／沉頭等其他系列；子組合件裡零件的基準面／原點不能個別選取結合（只能選面、邊、頂點）。
+
+### Wave AA 實作備忘（鈑金補強、工程圖補強）
+- **鈑金核心**（`kernel/sheetmetal_ext.py`，無 Qt）：`flange_chain`（邊線凸緣與斜接凸緣共用：把相連的邊鏈轉成每段的局部座標、轉角處用平分面半空間切出斜接，間隙 `gap` 兩邊各留一半，體積檢查 ΔV = g·√2·A）、`hem`（closed 閉合間隙 0.02／open 間隙 gap／teardrop 淚滴／rolled 捲邊；展平長度 = 剩餘平面 + BA + 直線段，測試用公式逐項驗證）、`closed_corner`（把凸緣端面延伸到相鄰壁面：butt 留 gap、overlap 穿過）。釋放槽 rectangular／obround／tear（寬 max(0.01, 0.02T)）只切完全落在材料內的部分；`kernel/sheetmetal.py` 的展開改用圓柱 u 掃角（≥180° 的摺邊才展得對）並支援尾端（捲邊）彎折。
+- **特徵型別**：`miter_flange`（`sketch/sheetmetal_features.py`，邊鏈＋選填輪廓草圖＋gap／角隅釋放槽）、`hem`、`closed_corner`（`core/sheetmetal_more_features.py`）；`edge_flange` 新增 `start_offset`／`end_offset`／`width`／`relief_type`。皆有完整中文 schema（AI 可用）。GUI：鈑金分頁新增「斜接凸緣／摺邊／閉合角落」（圖示 `miter_flange.svg`、`hem.svg`、`closed_corner.svg`）。
+- **平板型式視圖**（`drawing/flat_view.py`）：視圖 kind `flat`（上視座標、以展開外形中心為原點），外形與孔畫成實線、每道彎折一條中心線並標「B1 上 90° R2」；表格 kind `bend`（彎折、方向、角度、內半徑、BA，最後兩列板厚／K 與展開長寬）。指令 `flat_view_add`（`sheet_id`、`scale`、`position`、`with_bend_table`），視窗新增「平板型式」按鈕（只有鈑金零件啟用，圖示 `flat_view.svg`）。`ViewGeometry.bend_lines` 新欄位。
+- **表面粗糙度**（`drawing/symbols.py`）：`surface_finish_layout(angle)`；符號尖端在表面（或延伸線）上、材料外側，長邊朝右上，橫線在長邊上，Ra 在橫線下；basic／required（封閉三角形）／prohibited（圓）；表面朝右或朝下時用延伸線、直立放置（朝下時延伸線依符號高度加長），其餘跟著邊線旋轉，文字從下方或右方可讀。
+- **對齊剖面 3 點以上**：`aligned_zones`／`aligned_section_shape`（半平面分區）；指令 `view_aligned_section_add` 接受 `path`（≥3 點）或 `p1`／`center`／`p2`；GUI 工具第三點之後按住 Shift 繼續加點。
+- **輔助視圖**：預設傾斜（圖面與父視圖箭頭對齊），`horizontal=true`（表單「旋轉到水平」、`view_edit horizontal`）轉成邊線水平；舊檔沒有此欄位維持水平。
+- **自動排開與斷裂視圖**：候選位置以繪製座標取步長、排除斷裂縫、斷裂線算障礙。**孔表**：孔特徵＋沿視線方向的圓柱貫穿孔（由實體偵測，盲孔、凸台、圓弧不算），去重，不再有「所有圓」的後備。
+- **驗證**：`tests/kernel/test_wave_aa_sheetmetal.py`（29）、`tests/core/test_wave_aa_features.py`、`tests/drawing/test_wave_aa.py`（23）、`tests/gui/test_wave_aa_ui.py`（5，真實 Qt）；更新 `test_wave_u_ui`（鈑金分頁清單）、`test_wave_w`（輔助視圖 horizontal、孔表尺寸文字）、`test_lazy_registration`、`test_rebuild`、`test_assistant_tools`。探測 `build/probe_wave_aa.py`＋`build/waveAA_*.png`（斜接、摺邊、閉合角落、平板型式視圖、四邊粗糙度符號放大、3／4 點對齊剖面、傾斜與水平輔助視圖）。
+- **沒做／沒驗證**：teardrop／rolled 摺邊在 GUI 只用表單參數（沒有預覽）；轉角釋放槽（circular／square）只在斜接凸緣；平板型式視圖不處理多本體或有成形工具的鈑金，也沒有「彎折線畫兩條切線」的選項；對齊剖面 GUI 的 4 點路徑只在工具測試中驗證流程，沒有手動操作手感；`tests/gui/test_property_panel.py::test_form_is_generated_from_schema` 因 Wave AB 的 extrude `merge` 欄位失敗（非本 Wave）。
+
+### Wave AB 實作備忘（輸入本體、直接編輯、多本體、圓角／倒角切換）
+- **特徵型別**：`imported_body`（輸入N，BREP 文字＋zlib＋base64 存在 params，`merge=false` 時成為另一個本體）、`combine`（加入／切除／共同，`main`、`keep_tools`）、`split_body`（基準面或草圖封閉輪廓貫穿柱，`sketch/split_features.py`）、`move_body`（平移＋旋轉，可複製多份）、`delete_body`（`keep` 切換刪除／保留）、`move_face`、`offset_face`、`delete_face`（`kernel/direct_edit.py`）。伸長／旋轉加 `merge`（預設 true）、`scope`（all／selected）、`scope_bodies`；多本體切除逐本體做（`_cut_bodies`），因為重疊本體的體積恆等檢查會失敗。
+- **指令**：`feature_retype`（原地換特徵型別，圓角↔倒角用，單一復原步驟）、`part_import_file`（`touches_files`，AI 看不到）。
+- **本體參照**：`{"kind":"body","center":[x,y,z],"volume":v}`，以最近質心＋體積解析（`kernel/bodies.py`）；面的選取在本體框會自動換成所屬本體。
+- **直接編輯演算法**：刪除面＝`BOPAlgo_RemoveFeatures`；偏移面＝`BRepOffset_MakeOffset`＋`SetOffsetOnFace`；移動面：與面法向平行且不旋轉時等同偏移，否則先 RemoveFeatures 取出特徵體積（凸台＝S−S0、孔＝S0−S）再變換後融合／切回。OCCT 7.9 沒有 `HashCode`，用 `hash(face.wrapped)`。
+- **GUI**：`gui/kind_switch.py`（屬性面板頂端的類型下拉，固定／可變／面／完整圓角與倒角；跨型別切換延後到事件迴圈再重建表單）、`gui/body_ui.py`、`gui/body_tools.py`（特徵分頁三個小按鈕＋刪除／保留本體、「直接編輯」分頁、插入選單「本體」「直接編輯」「輸入檔案…」）、特徵樹「實體(N)」資料夾（兩個以上本體才顯示）、右鍵刪除／保留本體、開啟檔案支援 STEP／IGES；圓角群組按鈕的分割箭頭改用 `::menu-arrow` 樣式。
+- **測試**：`tests/kernel/test_wave_ab_bodies.py`（12）、`test_wave_ab_direct_edit.py`（14）、`tests/core/test_wave_ab_features.py`（16）、`tests/gui/test_wave_ab_ui.py`（16）。全域清單測試（lazy registration、rebuild、assistant tools、版面分頁、`touches_files`）已更新。探測腳本 `build/probe_wave_ab.py`，截圖 `build/waveAB_*.png`。
+- **沒做／限制**：取代面、刪除並填補；3D 內拖曳移動／偏移；曲面分割工具；平面在自己平面內滑動（拒絕並提示）；移動面需把整個特徵（壁＋底）的面都選；merge／scope 只在伸長與旋轉；兩次輸入同一檔會得到重疊本體；分割後兩本體共用的面，面選取歸第一個本體；`open_cad_file` 在匯入失敗時已替換掉原文件。
+
+### Wave Z 實作備忘（設定組態）
+- **模型**（`core/configurations.py`，無 Qt）：零件永遠有基準組態（預設，可改名、不可刪），其他組態只存「相對基準的覆寫」：`params`（參數表值）、`features`（`{特徵id: {set:{鍵:值}, remove:[鍵]}}`，粒度是特徵參數的第一層鍵，所以草圖尺寸＝整個 `sketch` 值）、`suppressed`、`material`（有／無覆寫旗標）、`description`。**零件的 `features/params/material` 永遠是「使用中組態」的有效資料**（重建引擎、屬性表單、尺寸覆蓋層、AI 指令都不用改）；非基準組態啟用時 `PartConfigs._base` 留一份基準快照，`Part.to_dict` 寫出基準資料＋`configurations`，使用中組態的覆寫＝即時資料對基準快照的差異（`sync()`，每次序列化時重算）。因此任何指令改資料，在非預設組態下自動變成「此組態」的覆寫；舊檔沒有 `configurations` 欄位，只有預設。
+- **指令**（`core/config_commands.py`，皆可復原、有中文 AI schema）：`config_add`（複製使用中或 `copy_from`，`activate`）、`config_rename`、`config_delete`（預設與使用中的不可刪）、`config_activate`、`config_set_value`（kind＝param／feature_param／suppressed／material／description，`clear`＝沿用預設；不用切換組態）、`design_table_set`（整張表一個復原步驟，失敗全部不套用，不存在的組態自動建立，空白儲存格＝沿用預設，`delete_missing`）、`design_table_get`（只讀，含可用欄位）。既有指令多了 `config_scope`（auto／this／all）：`feature_edit`、`param_set`、`feature_suppress`（預設 this，另有 `config` 指定組態）；auto＝預設組態啟用時等於所有組態（舊行為）、其他組態啟用時等於此組態。this＋預設組態啟用＝其他組態先保留舊值（`materialize_others`）；all＋非預設組態＝值寫回基準並清掉其他組態的覆寫（`commit_all`）。
+- **設計表格欄位**（`core/design_table.py`）：`w`（參數）、`depth@特徵名稱`（特徵數值）、`c3@草圖名稱`（草圖尺寸，經 `sketch/config_dims.py` 重新求解；角度尺寸不支援）、`$壓縮@特徵`（儲存格 壓縮／恢復壓縮）、`$材質`、`$說明`。CSV 為 UTF-8 含 BOM，第一格是標籤，第一欄是組態名稱。
+- **重建快取**：多組態零件的 `Part.rebuild` 以「特徵＋參數表＋回溯」內容雜湊為鍵，全域保留最近 8 組結果（切換回去、復原都不用重算）；只用於有多個組態的零件。
+- **GUI**：左窗格第三個分頁「組態管理員」（`gui/configuration_manager.py`：列表、新增＝複製使用中並切換、重新命名、刪除、雙擊切換、說明欄可編輯、覆寫數；屬性表單或草圖開啟時停用）、`gui/design_table_dialog.py`（選擇欄位、新增／刪除列、匯入／匯出 CSV、套用；沒改過且與預設相同的儲存格維持「跟著預設」）、`gui/config_tools.py`（插入選單「設計表格…」）。尺寸覆蓋層修改數值時，零件有多個組態就問「此組態／所有組態」（預設此組態；測試可換 `overlay.ask_scope`）。特徵樹右鍵改成「壓縮／恢復壓縮」（顯示「已壓縮」），零件列顯示 `<組態>`。
+- **使用端**：組合件零組件有 `config`（指令 `component_config_set`／`component_config_list`；`library.load(path, config)`、`library.configurations(path)`；樹的右鍵「組態」子選單，標題 `<組態>`）；BOM 以（檔案，組態）分列，名稱顯示為 `零件〔組態〕`，說明取該組態的說明。工程圖視圖有 `configuration`（指令 `view_configuration_set`，衍生視圖跟隨來源視圖；`source.configured_source`；屬性欄「零件組態」）。
+- **測試**：`tests/core/test_wave_z_configs.py`（25）、`tests/assembly/test_wave_z_assembly.py`（5）、`tests/drawing/test_wave_z_drawing.py`（5）、`tests/gui/test_wave_z_ui.py`（10）、`tests/gui/test_wave_z_consumers_ui.py`（3，真實 Qt）；改了 `test_feature_tree`（壓縮用語）、`test_main_window`（左窗格四個分頁）。探測 `build/probe_wave_z.py`，截圖 `build/waveZ_*.png`。
+- **沒做／限制**：草圖是整個 `sketch` 值當覆寫，所以在某組態改過草圖後，基準草圖的形狀變動（加線）不會傳進那個組態（只有尺寸值以外的差異會各自保留）；設計表格的草圖欄不含角度尺寸；`part_material_set` 沒有 `config_scope`（預設組態啟用時＝所有沒覆寫的組態跟著變）；重建快取不認外部檔案相依（匯入特徵若讀檔，改檔後切換組態可能用到舊結果）；組合件零組件選組態時，面／邊結合的參考是依該組態的形狀解析，組態間拓撲不同可能使結合失效；子組合件內零組件的組態只在 BOM 與形狀有效，樹裡沒有選單；工程圖的標題欄材質仍讀零件檔存檔時的組態；零件視窗沒有「另存組態成獨立零件」。
 
 ### Wave X 實作備忘（草圖文字、肋、圓頂、材質與質量屬性）
 - **草圖文字**（`sketch/text.py`，無 Qt）：圖元 `Text`（`anchor` 點 id、`text`、`height`、`font`、`angle`、`bold`、`italic`、`width_factor`、`spacing`、`halign`、`curve` 圖元 id、`flip`）。輪廓用 OCP `StdPrs_BRepFont` 取字面，不需要 Qt；字型預設微軟正黑體，缺字逐字換 微軟雅黑／新細明體／宋體／Arial／Segoe UI，中文不會變方框；斜體是剪切變換。沿曲線排列：曲線弧長參數化，每個字以中點剛性放在切線上，錨點投影到曲線上決定起點。`sketch_to_faces` 把字面加進去，所以伸長／除料不用改。草圖工具「文字」＋左窗格文字表單（內容 400 ms 後套用、確認草圖時一併套用）。
@@ -170,7 +216,7 @@
 - **BOM**（`assembly/bom.py`、`gui/assembly/bom_panel.py`、指令 `bom_info`／`bom_export`）：模式 頂層／縮排／僅零件（數量逐層相乘）；說明與材質取自零件的 `material`（Wave X）。CSV 是 UTF-8 含 BOM。面板在動作研究面板下面，隨編輯更新。
 - **碰撞偵測**（`assembly/collision.py`、`drag.py`）：世界 AABB → OCC `BRepExtrema_DistShapeShape` → 共同體積 > 容差才算碰撞；拖曳開始時已重疊的配對忽略；`swept()` 防止一步穿牆。「停止於碰撞」模式在第一次接觸二分 4 次，被擋時維持最後的好姿態；「標示」模式讓零件穿過並以紅色標出重疊體積。「評估」選單／分頁的「碰撞偵測」與「停止於碰撞」。
 - **測試**：`tests/assembly/test_wave_v_mates.py`（35）、`test_wave_v_sub_bom.py`（16）、`test_wave_v_collision.py`（9）、`tests/gui/test_wave_v_ui.py`（11，真實 Qt 平台）；探測 `build/probe_wave_v.py`＋`build/waveV_*.png`（gear_motor、rack_pinion、width_mate、subassembly_twice、bom_panel、collision_drag_stopped）。
-- **已知缺口／沒驗證**：**彈性子組合件（「彈性」切換）沒做**；路徑結合只能用同一零件的邊線（不是組合件裡的草圖曲線）；子組合件裡的零組件不能用 id 個別結合（只能選 compound 的面）；非整數比率超過一圈後重新開檔只保留 mod 圈數；`tests/assembly/test_routing_avoid.py::test_preview_goes_around_obstacles_too_and_stays_fast`（Wave P）在這台機器耗時 136～270 ms（限制 100 ms），時間花在 `routing_avoid.find_corners` 的 A*，不是 Wave V 的程式；`tests/llm/test_assistant_tools.py`、`tests/core/test_lazy_registration.py` 的 5 個失敗來自其他 Wave 加的 `text`／`dome`／`sketch_pattern` 清單，沒有改。
+- **已知缺口／沒驗證**：（彈性子組合件、組合件層級 3D 曲線的路徑結合、子組合件內零組件個別結合已於 Wave Y 完成）；非整數比率超過一圈後重新開檔只保留 mod 圈數；`tests/assembly/test_routing_avoid.py::test_preview_goes_around_obstacles_too_and_stays_fast`（Wave P）在這台機器耗時 136～270 ms（限制 100 ms），時間花在 `routing_avoid.find_corners` 的 A*（已於 Wave Y 改善到約 12 ms）；`tests/llm/test_assistant_tools.py`、`tests/core/test_lazy_registration.py` 的 5 個失敗來自其他 Wave 加的 `text`／`dome`／`sketch_pattern` 清單，沒有改。
 
 ### Wave T 實作備忘（零件特徵缺口）
 - **掃出**（`sketch/sweep_features.py`、`kernel/sweep.py`）：新參數 `orientation`（follow_path／keep_normal／twist）、`twist_angle`、`guides`（最多 2 條草圖）、薄壁（開放輪廓＝帶狀）。有引導線或扭轉時走 `sweep_sections`（沿路徑取 12～90 個截面，旋轉最小化座標系，1 條引導線＝相似變換、2 條＝線性映射，再疊層拉伸）；路徑需 G1 平滑。
@@ -245,7 +291,7 @@
 - **折線／曲線避障**：`_with_corners` 對 polyline／spline 在「直線會撞到零組件」的那一段插入 A* 航點（其他段不動）；曲線另外取樣檢查（距離 ≥ 線束半徑＋½ 間隙），先試原曲線，不行才用繞行航點並剃掉不必要的航點，仍碰到就加大間隙重試，最後退回不避障曲線並警告。避障預設仍是 `avoid=true`，所以舊的折線／曲線佈線若穿過零組件，現在會被繞開（可關）；佈線表單的「避開零組件」對三種方式都可用。
 - **拖曳預覽**：`preview_paths`（`preview_routes` 是它的簡化版）回傳 `PreviewPath(points, bad)`；`poses` 裡移動過的零組件，其障礙物跟著移（平移＝直接位移方盒；旋轉最多 3 個重建，其餘轉角點重新取盒），所以「不屬於這條佈線但被拖到它旁邊」的零組件也會讓佈線即時繞開（沒有變化的不重畫）。`bad`＝彎折半徑小於電線最小彎折半徑（`rr.required_bend`）的區段（與完整求解同一個空間規則；曲線取樣曲率半徑），`RoutingDisplay` 把它畫成較粗的紅管（`preview_violations`、`_bad_actors`）。
 - 測試：`tests/assembly/test_wave_q_mates.py`（24）、`tests/assembly/test_wave_q_routing.py`（15）、`tests/gui/test_wave_q_ui.py`（4，真實 Qt 平台）；更新 `test_assembly_window.py`（圓柱–圓柱相切現在可用）、`test_wave_p_ui.py`（折線也可避障）；探測腳本 `build/probe_wave_q.py`（截圖 `build/waveQ_*.png`：±30° 角度、圓柱相切、穿過 U 形槽的佈線、繞過高塊的曲線、紅色彎折違規預覽）。
-- 已知缺口／沒驗證：球面相切只有引擎層測試（沒有用真實球形零件走過指令）；錐面也被當圓柱（半徑取面的 `radius`，不對）；角度結合的參考軸是建立當下自動取得，沒有 UI 可直接指定／顯示；障礙物格子是保守的（旋轉零件、曲面零件會多佔一點，窄於格子的縫穿不過去）；取樣面積很大的零件（數千個三角形）第一次建立障礙物較慢（之後依姿態快取）；預覽的紅段只是「彎折空間不足」，沒有檢查避障後的圓角靠近零件；曲線避障的繞行航點是正交 A* 角點，曲線可能比最短路徑繞更遠；密閉空殼內部可穿進去，但殼上的小孔（小於格子）不會被當成入口。
+- 已知缺口／沒驗證：球面相切只有引擎層測試（沒有用真實球形零件走過指令）；錐面也被當圓柱（半徑取面的 `radius`，不對）；（角度結合參考方向的小箭頭與「反向」已於 Wave Y 完成）；障礙物格子是保守的（旋轉零件、曲面零件會多佔一點，窄於格子的縫穿不過去）；取樣面積很大的零件（數千個三角形）第一次建立障礙物較慢（之後依姿態快取）；預覽的紅段只是「彎折空間不足」，沒有檢查避障後的圓角靠近零件；曲線避障的繞行航點是正交 A* 角點，曲線可能比最短路徑繞更遠；密閉空殼內部可穿進去，但殼上的小孔（小於格子）不會被當成入口。
 
 ### Wave O 實作備忘（雲形線、橢圓、連動轉換圖元）
 - **雲形線 `Spline(points, closed, tangents, construction)`**：曲線只由通過點（與可選的切線控制點）決定，求解器完全不碰曲線本身——只求解那些點。曲線是通過各點的三次 Bézier 鏈（`sketch/spline.py`：弦長參數、C2 自然樣條的三對角求解，封閉用週期解；有控制點的位置把切線釘成「控制點 − 通過點」，力度取相鄰弦長平均）。相切（`tangent` 加 spline 的組合）作用在雲形線端點與另一圖元端點重合處，用隱藏的「通過點→控制點」線平行直線／垂直圓弧半徑／平行另一條雲形線的控制點線；缺控制點會自動建立（`add_constraint` 失敗時還原）。端點未重合時中文訊息要求先加重合。

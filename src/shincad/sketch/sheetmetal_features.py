@@ -10,8 +10,10 @@ from __future__ import annotations
 
 
 from shincad.core.features import BuildContext, FeatureError, FeatureType, register_feature_type
-from shincad.core.sheetmetal_features import sheet_settings
+from shincad.core.sheetmetal_features import RELIEF_TYPES, sheet_settings
+from shincad.core.solid_features import _ref_array, _resolve_refs
 from shincad.kernel import sheetmetal as sm
+from shincad.kernel import sheetmetal_ext as sme
 from shincad.kernel.errors import KernelError
 from shincad.kernel.extrude import extrude_faces
 from shincad.sketch.features import (
@@ -26,6 +28,7 @@ __all__ = ["register_sheetmetal_sketch_features"]
 
 BASE_FLANGE = "base_flange"
 SKETCHED_BEND = "sketched_bend"
+MITER_FLANGE = "miter_flange"
 
 _NUMBER = {"type": ["number", "string"]}
 _NUMBER_TEXT = "數值（mm）或引用零件參數的運算式字串"
@@ -109,6 +112,74 @@ _SKETCHED_BEND_SCHEMA: dict = {
         },
     },
     "required": ["sketch"],
+    "additionalProperties": False,
+}
+
+_MITER_FLANGE_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "edges": _ref_array(
+            "要加斜接凸緣的鈑金邊：鈑金端面（板厚那一側的窄面）的長直線邊，邊參照 {\"kind\": \"edge\", \"selector\": <邊選取器>} 的清單；"
+            "多條邊必須首尾相連成一條鏈，相鄰兩條邊的轉角處做斜接"
+        ),
+        "sketch": {
+            "type": "string",
+            "description": (
+                "選填：凸緣輪廓草圖的特徵 id（必須排在本特徵之前）：一條不分岔的直線串，離所選邊較近的端點就是起點"
+                "（對到端面外側的虛擬交點），第一段要朝彎折側，之後每個轉角自動做成彎折。省略＝用 angle／length 做單純的凸緣"
+            ),
+        },
+        "angle": {
+            **_NUMBER,
+            "default": 90,
+            "description": "沒有輪廓草圖時的凸緣角度（度，大於 0 且不超過 179）；" + _NUMBER_TEXT,
+        },
+        "length": {
+            **_NUMBER,
+            "description": "沒有輪廓草圖時的凸緣長度（mm，正數，從 length_from 指定的位置量起）；" + _NUMBER_TEXT,
+        },
+        "length_from": {
+            "type": "string",
+            "enum": list(sm.LENGTH_FROM),
+            "default": "outer_virtual",
+            "description": "長度基準：outer_virtual＝外部虛擬交點；inner_virtual＝內部虛擬交點；tangent＝彎折相切處",
+        },
+        "position": {
+            "type": "string",
+            "enum": list(sm.FLANGE_POSITIONS),
+            "default": "material_inside",
+            "description": "凸緣位置：material_inside＝材料在內；material_outside＝材料在外；bend_outside＝彎折在外",
+        },
+        "flip": {"type": "boolean", "default": False, "description": "反向：預設往所選邊所在的那一面折起，true＝往另一面折"},
+        "gap": {
+            **_NUMBER,
+            "default": 0.1,
+            "description": "相鄰兩個凸緣在斜接處之間的間隙（mm，垂直於斜接面量；不小於 0）；" + _NUMBER_TEXT,
+        },
+        "start_offset": {**_NUMBER, "default": 0, "description": "鏈的起點內縮多少（mm，預設 0）；" + _NUMBER_TEXT},
+        "end_offset": {**_NUMBER, "default": 0, "description": "鏈的終點內縮多少（mm，預設 0）；" + _NUMBER_TEXT},
+        "bend_radius": {
+            **_NUMBER,
+            "description": "選填：彎折內側半徑（mm）；省略＝使用鈑金特徵的彎折半徑",
+        },
+        "relief_type": {
+            "type": "string",
+            "enum": list(RELIEF_TYPES),
+            "description": "選填：凸緣兩端的釋放槽類型（矩形／長圓形／撕裂／無）；省略＝使用鈑金特徵的設定",
+        },
+        "corner_relief": {
+            "type": "string",
+            "enum": list(sme.CORNER_RELIEF_TYPES),
+            "default": "none",
+            "description": "斜接角落的釋放槽（彎折交會處）：none＝無；circular＝圓形；square＝方形，大小由 corner_relief_size 指定",
+        },
+        "corner_relief_size": {
+            **_NUMBER,
+            "default": 0,
+            "description": "角落釋放槽的直徑或邊長（mm，0＝不做）；" + _NUMBER_TEXT,
+        },
+    },
+    "required": ["edges"],
     "additionalProperties": False,
 }
 
@@ -220,6 +291,60 @@ def _build_sketched_bend(ctx: BuildContext) -> object:
         raise FeatureError(f"特徵 {name!r}：{exc}") from None
 
 
+def _build_miter_flange(ctx: BuildContext) -> object:
+    ctx = _apply_schema(ctx, _MITER_FLANGE_SCHEMA)
+    name = ctx.feature.name
+    shape = ctx.shape
+    if shape is None or not shape.Solids():
+        raise FeatureError(f"特徵 {name!r}：需要先有鈑金實體（請先建立基材凸緣）")
+    settings = sheet_settings(ctx)
+    params = ctx.feature.params
+    indices = _resolve_refs(ctx, "edges", "edge")
+    if not indices:
+        raise FeatureError(f"特徵 {name!r}：請至少選取一條鈑金邊")
+    radius = ctx.num("bend_radius") if "bend_radius" in params else settings.bend_radius
+    flip = bool(params.get("flip", False))
+    relief = ctx.choice("relief_type", RELIEF_TYPES, settings.relief_type) if "relief_type" in params else settings.relief_type
+    profile = None
+    if params.get("sketch"):
+        record = _upstream_sketch(ctx)
+        try:
+            sketch = _upstream_sketch_model(ctx, record)
+        except FeatureError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise FeatureError(f"特徵 {name!r} 的上游草圖 {record.name!r} 資料無法解析：{exc}") from None
+        points = _chain_points(sketch)
+        try:
+            profile = sme.profile_to_local(shape, indices, points, thickness=settings.thickness, flip=flip)
+        except KernelError as exc:
+            raise FeatureError(f"特徵 {name!r}：{exc}") from None
+    elif "length" not in params:
+        raise FeatureError(f"特徵 {name!r}：沒有輪廓草圖時必須指定凸緣長度 length")
+    try:
+        return sme.flange_chain(
+            shape,
+            indices,
+            thickness=settings.thickness,
+            bend_radius=radius,
+            angle=ctx.num("angle"),
+            length=ctx.positive("length") if "length" in params else None,
+            length_from=ctx.choice("length_from", sm.LENGTH_FROM, "outer_virtual"),
+            position=ctx.choice("position", sm.FLANGE_POSITIONS, "material_inside"),
+            flip=flip,
+            profile=profile,
+            gap=ctx.num("gap"),
+            start_offset=ctx.num("start_offset"),
+            end_offset=ctx.num("end_offset"),
+            relief_type=relief,
+            relief_width=settings.thickness * settings.relief_ratio,
+            corner_relief=ctx.choice("corner_relief", sme.CORNER_RELIEF_TYPES, "none"),
+            corner_size=ctx.num("corner_relief_size"),
+        )
+    except KernelError as exc:
+        raise FeatureError(f"特徵 {name!r}：{exc}") from None
+
+
 _BASE_FLANGE_TYPE = FeatureType(
     name=BASE_FLANGE,
     label="基材凸緣",
@@ -240,12 +365,24 @@ _SKETCHED_BEND_TYPE = FeatureType(
         "折彎區以彎折展開長度為寬。板厚與 K 係數取自鈑金特徵。"
     ),
 )
+_MITER_FLANGE_TYPE = FeatureType(
+    name=MITER_FLANGE,
+    label="斜接凸緣",
+    schema=_MITER_FLANGE_SCHEMA,
+    build=_build_miter_flange,
+    description=(
+        "斜接凸緣：沿一條連續的鈑金邊鏈（edges，首尾相連）加凸緣，轉角處做斜接並留 gap 間隙。"
+        "凸緣形狀由輪廓草圖 sketch（一條開放直線串，轉角自動變彎折）決定，或省略草圖改用 angle／length 做單純凸緣；"
+        "start_offset／end_offset 內縮鏈的兩端；corner_relief 可在斜接角落的彎折交會處加圓形或方形釋放槽。板厚與彎折半徑取自鈑金特徵。"
+    ),
+)
 
 
 def register_sheetmetal_sketch_features() -> None:
-    """Register ``base_flange`` and ``sketched_bend``; idempotent."""
+    """Register ``base_flange``, ``sketched_bend`` and ``miter_flange``; idempotent."""
     register_feature_type(_BASE_FLANGE_TYPE, replace=True)
     register_feature_type(_SKETCHED_BEND_TYPE, replace=True)
+    register_feature_type(_MITER_FLANGE_TYPE, replace=True)
 
 
 register_sheetmetal_sketch_features()

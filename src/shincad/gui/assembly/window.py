@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shincad.assembly import nested
 from shincad.assembly import poses as P
 from shincad.assembly.explode import explode_offsets
 from shincad.assembly.explode_commands import ANIMATION_FRAMES
@@ -41,6 +42,8 @@ from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, compon
 from shincad.gui.assembly.display import AssemblyDisplay
 from shincad.gui.assembly.explode_panel import ExplodePanel
 from shincad.gui.assembly.explode_triad import ExplodeTriad
+from shincad.gui.assembly.library_panel import DesignLibraryPanel
+from shincad.gui.assembly.mass_dialog import MassPropertiesDialog
 from shincad.gui.assembly.mate_panel import MatePanel
 from shincad.gui.assembly.motion_panel import MotionPanel
 from shincad.gui.assembly.picker import AssemblyPicker
@@ -117,6 +120,9 @@ class AssemblyWindow(QMainWindow):
         self.component_datums = ComponentDatumDisplay(self.viewport.scene.renderer)
         self.display.pose_listeners.append(self.component_datums.set_poses)
         self.explode_triad = ExplodeTriad(self.viewport)
+        #: The small arrow of an angle mate's reference direction (the mate form shows it, 「反向」 turns it around).
+        self.reference_arrow = ExplodeTriad(self.viewport)
+        self.mass_dialog: MassPropertiesDialog | None = None
         self._datum_cache: dict[str, tuple[object, list[DatumItem]]] = {}
         #: Offsets the open 爆炸視圖 form wants shown (None: show the stored explosion).
         self._explode_preview: dict | None = None
@@ -159,6 +165,8 @@ class AssemblyWindow(QMainWindow):
         self.chat_panel.can_start = self._ai_blocker
         self.task_pane = TaskPane()
         self.task_pane.add_tab("AI 助手", self.chat_panel)
+        self.library_panel = DesignLibraryPanel(self.controller, self.selection)
+        self.task_pane.add_tab("設計庫", self.library_panel)
 
         self._build_layout()
         self._build_actions()
@@ -226,6 +234,7 @@ class AssemblyWindow(QMainWindow):
             self._collision_options_changed, checkable=True,
         )
         self.collision_stop_action.setChecked(True)
+        self.mass_action = action("質量屬性", "bom", "計算組合件的質量、質心與慣性矩（依各零件的材質）", self.show_mass_properties)
         self.bom_action = action("材料明細表", "bom", "顯示或隱藏材料明細表（頂層、縮排、僅零件；可匯出 CSV）", self.toggle_bom, checkable=True)
         self.motor_action = action("旋轉馬達", "motor", "為選取的圓柱面或圓形邊所屬的零組件加旋轉馬達", self.add_motor)
         self.motion_action = action("動作研究", "motion", "顯示或隱藏動作研究面板（播放馬達或結合的動畫）", self.toggle_motion, checkable=True)
@@ -302,6 +311,7 @@ class AssemblyWindow(QMainWindow):
         evaluate_menu.addAction(self.collision_action)
         evaluate_menu.addAction(self.collision_stop_action)
         evaluate_menu.addAction(self.bom_action)
+        evaluate_menu.addAction(self.mass_action)
         tools_menu.addAction(self.motion_action)
 
     def _build_command_manager(self) -> None:
@@ -326,6 +336,7 @@ class AssemblyWindow(QMainWindow):
                 None,
                 self.interference_action,
                 self.bom_action,
+                self.mass_action,
             ],
         )
         manager.add_tab(
@@ -341,7 +352,7 @@ class AssemblyWindow(QMainWindow):
                 self.flatten_action,
             ],
         )
-        manager.add_tab("評估", [self.interference_action, self.collision_action, self.bom_action])
+        manager.add_tab("評估", [self.interference_action, self.collision_action, self.bom_action, self.mass_action])
         manager.set_current_tab("組合件")
 
     def _connect(self) -> None:
@@ -360,6 +371,8 @@ class AssemblyWindow(QMainWindow):
         self.selection.changed.connect(self._selection_changed)
         self.mate_panel.finished.connect(self._mate_finished)
         self.mate_panel.preview_changed.connect(self._preview)
+        self.mate_panel.reference_changed.connect(self._reference_changed)
+        self.library_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.confirmation_corner.confirmed.connect(self._corner_confirm)
         self.confirmation_corner.cancelled.connect(self._corner_cancel)
         self.tree.edit_route_requested.connect(self.edit_route)
@@ -423,7 +436,7 @@ class AssemblyWindow(QMainWindow):
         """Redraw after a document change: components, picking, titles and the enabled commands."""
         assembly = self.controller.assembly
         shapes, _errors = component_shapes(assembly)
-        poses = {c.id: P.from_list(c.transform) for c in assembly.components}
+        poses = nested.stored_poses(assembly)
         had = bool(self.display.drawn())
         self.display.clear_overlaps()
         self._refreshing = True
@@ -540,6 +553,12 @@ class AssemblyWindow(QMainWindow):
             scale = 1.0 if (assembly.explode.active and not assembly.explode.is_empty()) else 0.0
             if self._anim_scale is not None:
                 scale = self._anim_scale
+        if offsets:  # the parts of a flexible subassembly move with their subassembly
+            offsets = dict(offsets)
+            for plan in nested.plans_of(assembly).values():
+                if plan.top.flexible and plan.top.id in offsets:
+                    for node in plan.bodies:
+                        offsets[node.id] = offsets[plan.top.id]
         self.display.set_explode(offsets, scale, render=render)
 
     def begin_explode(self, step_id: str | None = None) -> None:
@@ -1098,8 +1117,30 @@ class AssemblyWindow(QMainWindow):
         """Show the solved result of the mate being made (None: back to the real positions)."""
         if poses is None:
             assembly = self.controller.assembly
-            poses = {c.id: P.from_list(c.transform) for c in assembly.components}
+            poses = nested.stored_poses(assembly)
         self.display.set_poses(poses)  # type: ignore[arg-type]
+
+    def _reference_changed(self, info: object) -> None:
+        """The angle mate's reference direction as a small arrow in the view (None: hidden)."""
+        if info is None:
+            if self.reference_arrow.visible:
+                self.reference_arrow.hide()
+            return
+        origin, direction = info  # type: ignore[misc]
+        bounds = self.viewport.scene.renderer.ComputeVisiblePropBounds()
+        size = max(bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4]) if bounds[0] <= bounds[1] else 100.0
+        self.reference_arrow.show(origin, max(size * 0.18, 5.0), {"ref": direction}, "ref")
+
+    def set_flexible(self, component_id: str, flexible: bool) -> None:
+        """彈性子組合件 on / off for one subassembly component."""
+        self.controller.execute("component_flexible", {"component_id": component_id, "flexible": flexible})
+
+    def show_mass_properties(self) -> None:
+        """質量屬性: the dialog with mass, centre of mass and inertia of the whole assembly."""
+        if self.mass_dialog is None:
+            self.mass_dialog = MassPropertiesDialog(self)
+        name = self.controller.path.stem if self.controller.path else "組合件"
+        self.mass_dialog.show_for(lambda: self.controller.assembly, name)
 
     def use_move_tool(self) -> None:
         self.picker.drag_tool = "move"

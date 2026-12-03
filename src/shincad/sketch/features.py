@@ -406,6 +406,32 @@ _THIN_PROPERTIES: dict = {
     },
 }
 
+#: Wave AB: multibody options shared by 伸長 and 旋轉 (SolidWorks 「合併結果」 and 「特徵範圍」).
+_BODY_PROPERTIES = {
+    "merge": {
+        "type": "boolean",
+        "default": True,
+        "description": (
+            "mode=add 且零件已有實體時：true（預設）＝與既有實體聯集成一個本體；"
+            "false＝當成獨立的新本體（SolidWorks「合併結果」取消勾選，之後可用組合再合併）"
+        ),
+    },
+    "scope": {
+        "type": "string",
+        "enum": ["all", "selected"],
+        "default": "all",
+        "description": "mode=cut 的特徵範圍：all＝切所有本體（預設）；selected＝只切 scope_bodies 指定的本體",
+    },
+    "scope_bodies": {
+        "type": "array",
+        "items": {"type": "object"},
+        "description": (
+            "scope=selected 時要切除的本體，每筆 {\"kind\": \"body\", \"center\": [x, y, z], \"volume\": 體積}"
+            "（本體目前的質心與體積，重建時靠它們認出同一個本體）"
+        ),
+    },
+}
+
 _EXTRUDE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -445,6 +471,7 @@ _EXTRUDE_SCHEMA = {
             ),
         },
         **_THIN_PROPERTIES,
+        **_BODY_PROPERTIES,
     },
     "required": ["sketch"],
     "additionalProperties": False,
@@ -667,6 +694,10 @@ def _combine_piece(ctx: BuildContext, mode: str, piece: cadquery.Shape) -> cadqu
     if mode == "add":
         if ctx.shape is None:
             return piece
+        if ctx.feature.params.get("merge", True) is False and ctx.shape.Solids():
+            from shincad.kernel.bodies import make_body_shape
+
+            return make_body_shape([*ctx.shape.Solids(), *piece.Solids()])  # a separate body, not fused
         from shincad.kernel.booleans import fuse
 
         try:
@@ -675,7 +706,52 @@ def _combine_piece(ctx: BuildContext, mode: str, piece: cadquery.Shape) -> cadqu
             raise FeatureError(f"特徵 {name!r} 合併失敗：{exc}") from None
     if ctx.shape is None:
         raise FeatureError(f"特徵 {name!r}：切除（cut）需要已存在的實體")
+    solids = ctx.shape.Solids()
+    if ctx.feature.params.get("scope") == "selected":
+        return _cut_bodies(ctx, piece, _selected_bodies(ctx))
+    if len(solids) > 1:  # a multibody part: every body is cut on its own (bodies may overlap)
+        return _cut_bodies(ctx, piece, list(range(len(solids))))
     return _cut_checked(name, ctx.shape, piece)
+
+
+def _selected_bodies(ctx: BuildContext) -> list[int]:
+    """特徵範圍「所選本體」: indices of ``scope_bodies``."""
+    from shincad.core.body_features import resolve_body_refs
+
+    return resolve_body_refs(ctx, "scope_bodies")
+
+
+def _cut_bodies(ctx: BuildContext, piece: cadquery.Shape, chosen: list[int]) -> cadquery.Shape:
+    """Cut ``piece`` out of the bodies ``chosen``, one by one; the other bodies stay as they are."""
+    from shincad.kernel.bodies import make_body_shape
+
+    name = ctx.feature.name
+    out: list[cadquery.Shape] = []
+    touched = False
+    for index, solid in enumerate(ctx.shape.Solids()):
+        if index not in chosen:
+            out.append(solid)
+            continue
+        try:
+            claimed = intersection_volume(solid, piece)
+        except KernelError as exc:
+            raise FeatureError(f"特徵 {name!r} 切除檢查失敗：{exc}") from None
+        if claimed <= _MISSED_CUT_VOLUME:
+            out.append(solid)  # the tool does not reach this body
+            continue
+        touched = True
+        try:
+            result = _cut_checked(name, solid, piece)
+        except FeatureError:
+            if claimed >= 0.999 * measure_volume(solid).value:
+                continue  # the tool swallows the whole body
+            raise
+        out.extend(result.Solids())
+    if not touched:
+        raise FeatureError(f"特徵 {name!r} 切除沒有移除任何材料（刀具沒有碰到所選的本體）")
+    if not out:
+        raise FeatureError(f"特徵 {name!r} 切除後沒有剩餘實體")
+    return make_body_shape(out)
 
 
 def _plane_distance_range(
@@ -740,7 +816,10 @@ def _build_extrude(ctx: BuildContext) -> cadquery.Shape:
                 f"特徵 {name!r} 的參數 {key!r} 必須是有限的正數，目前為 {value!r}"
             )
 
-    kept = ("sketch", "mode", "end", "reverse", "up_to", "direction_ref", "thin", "thin_thickness", "thin_side")
+    kept = (
+        "sketch", "mode", "end", "reverse", "up_to", "direction_ref", "thin", "thin_thickness", "thin_side",
+        "merge", "scope", "scope_bodies",
+    )
     trimmed = {key: params[key] for key in kept if key in params}
     trimmed.update({key: params[key] for key in needed})
     ctx = ctx.with_feature(dataclasses.replace(ctx.feature, params=trimmed))
@@ -822,6 +901,7 @@ _REVOLVE_SCHEMA = {
         "angle2": {"description": "direction=two_way 的反向角度（度）；" + _DEPTH_TEXT},
         "reverse": {"type": "boolean", "default": False, "description": "true 時旋轉方向反轉"},
         **_THIN_PROPERTIES,
+        **_BODY_PROPERTIES,
     },
     "required": ["sketch"],
     "additionalProperties": False,

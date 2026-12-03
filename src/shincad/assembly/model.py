@@ -16,6 +16,7 @@ from shincad.assembly.routing_model import Routing
 __all__ = [
     "Assembly",
     "Component",
+    "Curve",
     "EXPLODE_AXES",
     "ExplodeStep",
     "ExplodeView",
@@ -70,7 +71,7 @@ def ref_count_range(mate_type: str) -> tuple[int, int]:
     return 2, 2
 #: What a mate reference can point at: topology of a component's part, its datum planes/origin,
 #: the whole component (lock) -- ``component`` None means the assembly's own origin and planes.
-REF_KINDS = ("face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis")
+REF_KINDS = ("face", "edge", "vertex", "plane", "origin", "component", "ref_plane", "ref_axis", "curve")
 #: ``ref_plane`` / ``ref_axis``: the reference geometry features (基準面 / 基準軸) of a component's part.
 FEATURE_KINDS = ("ref_plane", "ref_axis")
 PLANE_NAMES = ("top", "front", "right")
@@ -91,6 +92,12 @@ class Component:
     fixed: bool = False
     suppressed: bool = False
     rel_path: str = ""
+    #: Part configuration (組態) of the part file this component uses; empty = the configuration saved as active.
+    config: str = ""
+    #: Subassembly components only: 彈性 -- its internal mates are solved in this assembly, so its parts can move.
+    flexible: bool = False
+    #: Flexible subassemblies: where the parts inside are, relative to this component (key = id path below it).
+    sub_poses: dict[str, list[list[float]]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -103,6 +110,12 @@ class Component:
         }
         if self.rel_path:
             data["rel_path"] = self.rel_path
+        if self.config:
+            data["config"] = self.config
+        if self.flexible:
+            data["flexible"] = True
+        if self.sub_poses:
+            data["sub_poses"] = copy.deepcopy(self.sub_poses)
         return data
 
     @classmethod
@@ -125,7 +138,20 @@ class Component:
             fixed=bool(d.get("fixed", False)),
             suppressed=bool(d.get("suppressed", False)),
             rel_path=str(d.get("rel_path", "") or ""),
+            config=str(d.get("config", "") or ""),
+            flexible=bool(d.get("flexible", False)),
+            sub_poses=_sub_poses_of(d.get("sub_poses")),
         )
+
+
+def _sub_poses_of(raw: Any) -> dict[str, list[list[float]]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[list[float]]] = {}
+    for key, value in raw.items():
+        P.from_list(value)  # validates
+        out[str(key)] = copy.deepcopy(value)
+    return out
 
 
 @dataclass
@@ -136,7 +162,8 @@ class MateRef:
     part (see ``kernel.references``). ``plane``: ``name`` is top/front/right. ``origin`` and
     ``component`` need nothing more. ``component`` None = the assembly's own origin / planes.
     ``ref_plane``/``ref_axis``: ``feature`` is the id of the part's reference geometry feature
-    (``name`` then only caches its display name).
+    (``name`` then only caches its display name). ``curve``: ``name`` is the id of one of the assembly's own 3D
+    curves (``Assembly.curves``), fixed in the world (only the 路徑 mate uses it).
     """
 
     kind: str
@@ -169,6 +196,8 @@ class MateRef:
         if selector is not None and not isinstance(selector, dict):
             raise ValueError("結合參考的 selector 必須是物件")
         name = d.get("name", "") or ""
+        if kind == "curve" and (component is not None or not name):
+            raise ValueError("曲線參考需要組合件曲線的 id（name），且不屬於任何零組件")
         if kind == "plane" and name not in PLANE_NAMES:
             raise ValueError(f"基準面名稱 {name!r} 不正確（可用：top、front、right）")
         if kind in ("face", "edge", "vertex") and selector is None:
@@ -429,6 +458,44 @@ class ExplodeView:
 
 
 @dataclass
+class Curve:
+    """A 3D curve of the assembly itself (組合件的 3D 曲線), a polyline in world coordinates: a path for 路徑 mates."""
+
+    id: str
+    name: str
+    points: list[list[float]]
+    closed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"id": self.id, "name": self.name, "points": [list(p) for p in self.points]}
+        if self.closed:
+            data["closed"] = True
+        return data
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "Curve":
+        if not isinstance(d, dict):
+            raise ValueError("曲線記錄必須是物件")
+        for key in ("id", "name"):
+            if not isinstance(d.get(key), str) or not d[key]:
+                raise ValueError(f"曲線記錄缺少有效的 {key!r}")
+        points = d.get("points")
+        if not isinstance(points, list) or len(points) < 2:
+            raise ValueError("曲線至少需要兩個點")
+        clean = []
+        for p in points:
+            if not isinstance(p, (list, tuple)) or len(p) != 3 or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in p
+            ):
+                raise ValueError("曲線的每個點必須是三個數字")
+            clean.append([float(v) for v in p])
+        return cls(d["id"], d["name"], clean, bool(d.get("closed", False)))
+
+    def polyline(self) -> list[list[float]]:
+        return self.points + [self.points[0]] if self.closed else list(self.points)
+
+
+@dataclass
 class Assembly:
     components: list[Component] = field(default_factory=list)
     mates: list[Mate] = field(default_factory=list)
@@ -437,6 +504,14 @@ class Assembly:
     routing: Routing = field(default_factory=Routing)
     #: Display-only explosion steps (stored only when there are steps).
     explode: ExplodeView = field(default_factory=ExplodeView)
+    #: The assembly's own 3D curves (stored only when there are some).
+    curves: list[Curve] = field(default_factory=list)
+
+    def curve(self, curve_id: str) -> Curve:
+        for c in self.curves:
+            if c.id == curve_id:
+                return c
+        raise KeyError(f"找不到組合件曲線 '{curve_id}'")
 
     def component(self, component_id: str) -> Component:
         for c in self.components:
@@ -466,6 +541,8 @@ class Assembly:
             data.update(self.routing.to_dict())
         if not self.explode.is_empty():
             data["explode"] = self.explode.to_dict()
+        if self.curves:
+            data["curves"] = [c.to_dict() for c in self.curves]
         return data
 
     @classmethod
@@ -484,9 +561,16 @@ class Assembly:
             target.extend(parser(item) for item in raw)
         out.routing = Routing.from_assembly_dict(d)
         out.explode = ExplodeView.from_dict(d.get("explode"))
+        raw_curves = d.get("curves", [])
+        if not isinstance(raw_curves, list):
+            raise ValueError("組合件的 curves 必須是清單")
+        out.curves = [Curve.from_dict(c) for c in raw_curves]
         ids = [
             x.id
-            for x in (*out.components, *out.mates, *out.motors, *out.routing.routes, *out.routing.wires, *out.explode.steps)
+            for x in (
+                *out.components, *out.mates, *out.motors, *out.routing.routes, *out.routing.wires,
+                *out.explode.steps, *out.curves,
+            )
         ]
         if len(ids) != len(set(ids)):
             raise ValueError("組合件內有重複的 id")

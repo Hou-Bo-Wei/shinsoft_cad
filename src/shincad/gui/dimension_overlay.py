@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QLabel, QMessageBox, QWidget
 
 from shincad.gui.dimension_items import DimItem, feature_items, unit_spec
 from shincad.gui.sketch.inline_edit import InlineValueBox
@@ -57,6 +57,9 @@ class DimensionOverlay(QObject):
         self.labels: list[DimLabel] = []
         #: Replaceable for tests: returns the new value or None, given ``(item, global_pos)``.
         self.ask_value: Callable[[DimItem, QPoint], float | None] = self._ask_value_inline
+        #: Replaceable for tests: asks 此組態／所有組態 when the part has several configurations; returns
+        #: ``"this"``, ``"all"`` or None (cancelled).
+        self.ask_scope: Callable[[], str | None] = self._ask_scope_box
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(0)
@@ -159,8 +162,36 @@ class DimensionOverlay(QObject):
         value = self.ask_value(item, where)
         if value is None:
             return False
-        message = item.apply(value)
+        scope = self._scope()
+        if scope is None:
+            return False
+        self.controller.edit_scope = scope  # type: ignore[attr-defined]  # read by dimension_items when it stores the value
+        try:
+            message = item.apply(value)
+        finally:
+            self.controller.edit_scope = "auto"  # type: ignore[attr-defined]
         if message:
             self.window.statusBar().showMessage(message, 8000)
             return False
         return True
+
+    def _scope(self) -> str | None:
+        """SolidWorks' 「修改」 question: this configuration or all of them (only asked when there are several)."""
+        part = self.controller.part
+        if part is None or not part.configs.multi:
+            return "auto"
+        return self.ask_scope()
+
+    def _ask_scope_box(self) -> str | None:
+        part = self.controller.part
+        box = QMessageBox(self.window)
+        box.setWindowTitle("修改尺寸")
+        box.setText(f"這個尺寸要套用到哪裡？（目前組態：{part.configs.active}）")
+        this_button = box.addButton("此組態", QMessageBox.ButtonRole.AcceptRole)
+        all_button = box.addButton("所有組態", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(this_button)
+        box.exec()
+        clicked = box.clickedButton()
+        box.deleteLater()
+        return "this" if clicked is this_button else "all" if clicked is all_button else None

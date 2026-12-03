@@ -31,6 +31,8 @@ from shincad.kernel import references as kernel_refs
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import feature_icon_name, type_label
 from shincad.gui.icons import icon
+from shincad.gui import body_ui
+from shincad.gui.kind_switch import KIND_SWITCH_TYPES, KindSwitchMixin
 from shincad.gui.selection import Pick, SelectionModel, reference_from_pick
 from shincad.sketch.features import effective_sketch_data
 from shincad.sketch.model import Sketch
@@ -181,6 +183,36 @@ LABEL_OVERRIDES = {
     ("sketched_bend", "position"): "折彎位置",
     ("sketched_bend", "flip"): "反向",
     ("sketched_bend", "bend_radius"): "彎折半徑 (mm，選填)",
+    ("edge_flange", "start_offset"): "起點偏移 (mm)",
+    ("edge_flange", "end_offset"): "終點偏移 (mm)",
+    ("edge_flange", "width"): "凸緣寬度 (mm，選填)",
+    ("edge_flange", "relief_type"): "釋放槽類型 (選填)",
+    ("miter_flange", "edges"): "鈑金邊線（連續的鏈）",
+    ("miter_flange", "sketch"): "凸緣輪廓草圖 (選填)",
+    ("miter_flange", "angle"): "凸緣角度 (°)",
+    ("miter_flange", "length"): "凸緣長度 (mm)",
+    ("miter_flange", "gap"): "斜接間隙 (mm)",
+    ("miter_flange", "flip"): "反向",
+    ("miter_flange", "start_offset"): "起點偏移 (mm)",
+    ("miter_flange", "end_offset"): "終點偏移 (mm)",
+    ("miter_flange", "bend_radius"): "彎折半徑 (mm，選填)",
+    ("miter_flange", "relief_type"): "釋放槽類型 (選填)",
+    ("miter_flange", "corner_relief"): "角落釋放槽",
+    ("miter_flange", "corner_relief_size"): "角落釋放槽大小 (mm)",
+    ("hem", "edges"): "鈑金邊線",
+    ("hem", "hem_type"): "摺邊種類",
+    ("hem", "length"): "摺邊長度 (mm)",
+    ("hem", "gap"): "開放摺邊間隙 (mm)",
+    ("hem", "radius"): "彎折半徑 (mm)",
+    ("hem", "angle"): "角度 (°，淚滴形／捲邊)",
+    ("hem", "flip"): "反向",
+    ("hem", "start_offset"): "起點偏移 (mm)",
+    ("hem", "end_offset"): "終點偏移 (mm)",
+    ("hem", "relief_type"): "釋放槽類型 (選填)",
+    ("closed_corner", "cap_face"): "要延伸的凸緣端面",
+    ("closed_corner", "wall_face"): "相鄰凸緣的壁面",
+    ("closed_corner", "corner_type"): "角落類型",
+    ("closed_corner", "gap"): "間隙 (mm)",
 }
 VALUE_LABELS = {
     "mode": {
@@ -219,7 +251,10 @@ VALUE_LABELS = {
     "fillet_type": {"constant": "固定半徑", "variable": "可變半徑", "face": "面圓角", "full": "完全圓角"},
     "reference": {"centroid": "來源的重心", "origin": "世界原點", "point": "指定座標"},
     "transition": {"right": "尖角", "round": "圓角"},
-    "relief_type": {"rectangular": "矩形", "none": "無"},
+    "relief_type": {"rectangular": "矩形", "obround": "長圓形", "tear": "撕裂", "none": "無"},
+    "hem_type": {"closed": "閉合", "open": "開放", "teardrop": "淚滴形", "rolled": "捲邊"},
+    "corner_relief": {"none": "無", "circular": "圓形", "square": "方形"},
+    "corner_type": {"butt": "對接", "overlap": "重疊"},
     "length_from": {"outer_virtual": "外部虛擬交點", "inner_virtual": "內部虛擬交點", "tangent": "彎折相切處"},
     "position": {
         "material_inside": "材料在內", "material_outside": "材料在外", "bend_outside": "彎折在外",
@@ -297,7 +332,7 @@ MODE_FIELDS = {
 AUTO_ACTIVATE_TYPES = (
     "fillet", "chamfer", "hole", "shell", "draft", "revolve",
     "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",
-    "curve_pattern", "sketch_pattern", "dome", "edge_flange",
+    "curve_pattern", "sketch_pattern", "dome", "edge_flange", "miter_flange", "hem", "closed_corner",
 )
 
 
@@ -388,11 +423,27 @@ REFERENCE_FIELDS: dict[tuple[str, str], RefSpec] = {
     ("rib", "sketch"): RefSpec(("sketch",), id_kind="sketch", hint="選取肋的草圖（開放的線，通常一條直線）"),
     ("dome", "face"): RefSpec(("face",), hint="點選要做圓頂的平面"),
     ("edge_flange", "edge"): RefSpec(("edge",), hint="點選鈑金端面的長直線邊（板厚那一側的窄面）"),
+    ("miter_flange", "edges"): RefSpec(
+        ("edge",), multi=True, hint="依序點選首尾相連的鈑金端面長直線邊（可連續點選多條）"
+    ),
+    ("miter_flange", "sketch"): RefSpec(("sketch",), id_kind="sketch", hint="選填：凸緣輪廓草圖（一條開放的直線串）"),
+    ("hem", "edges"): RefSpec(("edge",), multi=True, hint="點選要摺邊的鈑金端面長直線邊（可連續點選多條）"),
+    ("closed_corner", "cap_face"): RefSpec(("face",), hint="點選要延伸的凸緣端面（凸緣在角落朝向相鄰凸緣的斷面）"),
+    ("closed_corner", "wall_face"): RefSpec(("face",), hint="點選相鄰凸緣的壁面"),
     ("extrude", "up_to"): RefSpec(_PLANE_KINDS, hint="選取終止面（面或基準面）"),
     ("extrude", "direction_ref"): RefSpec(
         ("edge", "axis_feature", *_PLANE_KINDS), hint="選填：直線邊、基準軸或平面（沿其法向）"
     ),
 }
+
+# Wave AB (imported bodies, multibody, direct face editing) adds its own entries to the tables above.
+REFERENCE_FIELDS.update(body_ui.reference_fields(RefSpec, _PLANE_KINDS))
+KEY_LABELS.update(body_ui.KEY_LABELS)
+LABEL_OVERRIDES.update(body_ui.LABEL_OVERRIDES)
+TYPE_VALUE_LABELS = body_ui.TYPE_VALUE_LABELS
+for _type, _rules in body_ui.CONDITIONAL_FIELDS.items():
+    CONDITIONAL_FIELDS.setdefault(_type, []).extend(_rules)
+AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *body_ui.AUTO_ACTIVATE)
 
 
 def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-untyped-def]
@@ -402,6 +453,8 @@ def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-unty
             return Pick("face", kernel_refs.resolve_face_reference(shape, ref.get("selector")))
         if ref.get("kind") == "edge":
             return Pick("edge", kernel_refs.resolve_edge_reference(shape, ref.get("selector")))
+        if ref.get("kind") == "body":
+            return body_ui.body_pick_for_reference(ref, shape)
     except Exception:  # noqa: BLE001
         return None
     return None
@@ -608,7 +661,7 @@ class _Field:
     summary: bool = False
 
 
-class PropertyPanel(QWidget):
+class PropertyPanel(KindSwitchMixin, QWidget):
     """Edit an existing feature, or fill in a new one; commands run through the controller."""
 
     #: A new feature was added; argument is its id.
@@ -633,6 +686,7 @@ class PropertyPanel(QWidget):
         self._type_name: str | None = None
         self._original: dict = {}
         self._original_name = ""
+        self._original_type: str | None = None
         self._fields: dict[str, _Field] = {}
         self._hidden: set[str] = set()
         self._busy = False
@@ -757,6 +811,7 @@ class PropertyPanel(QWidget):
         self._type_name = feature.type
         self._original = dict(feature.params)
         self._original_name = feature.name
+        self._original_type = feature.type
         self._build_form(feature.type, feature.params, feature.name)
         self._reselect_boxes()
         self.title_label.setText(f"編輯特徵：{feature.name}")
@@ -777,6 +832,7 @@ class PropertyPanel(QWidget):
         self._type_name = type_name
         self._original = {}
         self._original_name = ""
+        self._original_type = None
         self._build_form(type_name, dict(initial or {}), "")
         if type_name == "hole":
             self._apply_hole_size(only_empty=True)
@@ -816,7 +872,10 @@ class PropertyPanel(QWidget):
         """Run feature_edit / feature_add; errors are shown inline. True on success."""
         if self._mode == "idle" or self.controller.part_id is None:
             return False
-        if self._mode == "edit":
+        if self._mode == "edit" and self._type_name != self._original_type:
+            payload = self._retype_payload()  # 圓角 <-> 倒角 switched: one command, one undo step
+            name = "feature_retype"
+        elif self._mode == "edit":
             payload = self._edit_payload()
             name = "feature_edit"
             if payload is None:
@@ -873,6 +932,8 @@ class PropertyPanel(QWidget):
         schema = feature_type.schema
         required = set(schema.get("required", []))
         self._required = required
+        if type_name in KIND_SWITCH_TYPES:
+            self._add_kind_row(type_name, values)
         name_edit = QLineEdit(name)
         name_edit.setPlaceholderText("（自動命名）")
         self._add_row("__name__", "名稱", name_edit, _text_field("__name__", name_edit))
@@ -886,6 +947,8 @@ class PropertyPanel(QWidget):
         if type_name == "revolve" and "axis" in self._fields and "sketch" in self._fields:
             self._add_axis_line_chooser()
         self._update_visibility()
+        if type_name in KIND_SWITCH_TYPES:
+            self._finish_kind_row()
 
     def _sketch_lines(self) -> list:
         """The lines of the sketch chosen in the revolve form's 草圖 field."""
@@ -965,6 +1028,8 @@ class PropertyPanel(QWidget):
         if key == "face_ref" and type_name == "sketch":
             text = "—" if value is _UNSET else self._describe(value)
             return self._summary_field(key, f"建立在：{text}")
+        if type_name == "imported_body" and key in ("data", "source", "format"):
+            return self._summary_field(key, body_ui.imported_summary(key, value if value is not _UNSET else None))
         spec = REFERENCE_FIELDS.get((type_name, key))
         if spec is not None:
             return self._reference_box_field(key, spec, value)
@@ -974,6 +1039,8 @@ class PropertyPanel(QWidget):
             return self._skip_field(type_name, key, value)
         if key == "radii" and type_name == "fillet":
             return self._number_list_field(key, value, "例如 1, 2.5, 3（邊鏈上每個頂點一個）")
+        if key == "translate":
+            return self._number_list_field(key, value, "dx, dy, dz（mm）", size=3)
         if key in ("start_direction", "end_direction", "reference_point"):
             return self._number_list_field(key, value, "x, y, z（mm 或無單位向量）", size=3)
         if key == "pins" and type_name == "cpoint":
@@ -1005,6 +1072,8 @@ class PropertyPanel(QWidget):
                         return feature.name
             return feature_id
 
+        if isinstance(ref, dict) and ref.get("kind") == "body":
+            return body_ui.describe_body(ref, self.controller.display_shape)
         return describe_reference(ref, name_of)
 
     def _reference_box_field(self, key: str, spec: RefSpec, value: Any) -> _Field:
@@ -1132,6 +1201,8 @@ class PropertyPanel(QWidget):
         for pick in self._selection.items():
             try:
                 ref = reference_from_pick(pick, shape)
+                if "body" in box.spec.accepts and pick.kind == "face":
+                    ref = body_ui.body_ref_from_face_pick(pick, shape)  # a face stands for its body
                 if "feature" in box.spec.accepts and pick.kind == "face":
                     # a face stands for the feature that made it (patterns repeat features)
                     owner = feature_for_face(part, pick.index, shape, self.controller.edit_context)
@@ -1205,6 +1276,8 @@ class PropertyPanel(QWidget):
 
     def _on_choice_changed(self, key: str) -> None:
         self._update_visibility()
+        if key == "fillet_type":
+            self._sync_kind_combo()
         self._schedule_preview()
         if self._type_name == "hole" and key in ("size", "hole_type"):
             self._apply_hole_size(only_empty=key == "hole_type")
@@ -1273,7 +1346,7 @@ class PropertyPanel(QWidget):
 
     def _enum_field(self, key: str, choices: list, value: Any, default: Any) -> _Field:
         combo = QComboBox()
-        labels = VALUE_LABELS.get(key, {})
+        labels = TYPE_VALUE_LABELS.get((self._type_name, key)) or VALUE_LABELS.get(key, {})
         optional = default is _UNSET and key not in self._required
         if optional:
             combo.addItem("（不指定）", _UNSET)
