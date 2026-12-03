@@ -27,9 +27,9 @@ def isolated_cache(tmp_path, monkeypatch):
 
 def test_catalog_lists_every_required_standard():
     names = {s.standard for s in stdparts.all_standards()}
-    assert names == {"ISO 4762", "ISO 4017", "ISO 4032", "ISO 7089", "ISO 15", "ISO 2338"}
+    assert {"ISO 4762", "ISO 4017", "ISO 4032", "ISO 7089", "ISO 15", "ISO 2338"} <= names  # Wave AF added ISO 4026, ISO 4035, DIN 127
     cap = stdparts.get_standard("iso 4762")
-    assert cap.sizes == ("M3", "M4", "M5", "M6", "M8", "M10", "M12")
+    assert {"M3", "M4", "M5", "M6", "M8", "M10", "M12"} <= set(cap.sizes)  # Wave AF widened it to M2..M20
     assert 20.0 in cap.lengths("M6") and 5.0 not in cap.lengths("M6")
     assert stdparts.get_standard("4017").standard == "ISO 4017"
     assert stdparts.get_standard("ISO 15").sizes[0] == "6000" and stdparts.get_standard("ISO 15").sizes[-1] == "6010"
@@ -127,7 +127,7 @@ def test_stdpart_list_command(plate_rig):
     result = plate_rig["session"].execute("stdpart_list", {})
     assert result.ok
     standards = {s["standard"]: s for s in result.data["standards"]}
-    assert set(standards) == {"ISO 4762", "ISO 4017", "ISO 4032", "ISO 7089", "ISO 15", "ISO 2338"}
+    assert {"ISO 4762", "ISO 4017", "ISO 4032", "ISO 7089", "ISO 15", "ISO 2338"} <= set(standards)
     assert 20.0 in standards["ISO 4762"]["lengths_mm"]["M6"]
     assert "lengths_mm" not in standards["ISO 4032"]
     only = plate_rig["session"].execute("stdpart_list", {"standard": "ISO 15"})

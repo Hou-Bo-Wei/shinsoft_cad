@@ -54,6 +54,7 @@ class BodyInfo:
     center: Vec3
     bbox_min: Vec3
     bbox_max: Vec3
+    kind: str = "solid"  # surface bodies (曲面) are listed by ``kernel.surfaces`` with kind "surface"
 
     @property
     def size(self) -> float:

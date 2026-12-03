@@ -8,6 +8,8 @@ import numpy as np
 from shincad.gui import vtk_api as vtk
 from vtkmodules.util import numpy_support
 
+from shincad.core.appearance import Look, LookSet
+
 from shincad.gui.camera import (
     MAX_PARALLEL_SCALE,
     MIN_CAMERA_DISTANCE,
@@ -19,7 +21,8 @@ from shincad.gui.camera import (
 )
 from shincad.gui.datum import DEFAULT_HALF_EXTENT, DatumDisplay
 from shincad.gui.reference_display import ReferenceDisplay
-from shincad.kernel.mesh import tessellate
+from shincad.kernel.mesh import tessellate, tessellate_faces
+from shincad.kernel.surfaces import has_surface_bodies, join_bodies, split_surface_bodies
 
 # Target fill of the window half-extent used when framing the model: the
 # most extreme projected model point lands at exactly this NDC magnitude.
@@ -28,6 +31,10 @@ FRAMING_FILL = 0.80
 # is kept at least this multiple of the model's half depth so that no part of
 # the model ends up behind the camera.
 FRAMING_OUTSIDE_FACTOR = 1.05
+
+#: Surface bodies (曲面) are drawn in this colour, slightly translucent.
+SURFACE_COLOR = (0.96, 0.78, 0.28)
+SURFACE_OPACITY = 0.8
 
 #: Display styles of the model (顯示樣式): name -> menu text.
 DISPLAY_STYLES = {
@@ -78,6 +85,8 @@ class Scene:
         self._surface_actors: list = []
         self._edge_actors: list = []
         self._base_looks: dict[int, tuple[tuple[float, float, float], float]] = {}
+        #: per surface actor: (opacity factor, specular power, specular colour) of an 外觀
+        self._extra_looks: dict[int, tuple[float, float, tuple[float, float, float]]] = {}
         self.display_style = "shaded_edges"
         self.datum = DatumDisplay(self.renderer)
         self.reference = ReferenceDisplay(self.renderer)
@@ -133,17 +142,58 @@ class Scene:
         specular: float = 0.4,
         specular_power: int = 40,
         edge_line_width: float = 1.2,
+        looks: LookSet | None = None,
+        surfaces: bool = False,
     ) -> tuple[vtk.vtkActor, vtk.vtkActor]:
-        """Add ``shape`` to the scene; returns its (surface, edge) actors (an assembly moves them)."""
-        vertices, triangles = tessellate(shape, tolerance, angular_tolerance)
-        poly = to_polydata(vertices, triangles)
+        """Add ``shape`` to the scene; returns its (surface, edge) actors (an assembly moves them).
 
+        With ``surfaces`` the surface bodies (曲面) of the shape are drawn apart from its solids: two-sided and
+        slightly translucent (the returned actors are the solids', or the surfaces' when there are no solids).
+
+        ``looks`` (外觀) gives the part's finish and, per face, a different one; the shape is then drawn as one
+        surface actor per distinct look (the first one is returned).
+        """
+        surface_pair = None
+        if surfaces and has_surface_bodies(shape):
+            solids, bodies = split_surface_bodies(shape)
+            surface_pair = self._show_surfaces(join_bodies(None, bodies), tolerance, angular_tolerance, edge_line_width)
+            if solids is None:
+                return surface_pair
+            shape = solids
+        if looks is not None:
+            base = looks.base
+            color = base.color if base.color is not None else color
+            specular, specular_power = base.specular, base.specular_power
+        extra = (looks.base.opacity, specular_power, looks.base.specular_color) if looks is not None else None
+        if looks is not None and looks.faces:
+            return self._show_shape_looks(shape, looks, tolerance, angular_tolerance, tuple(color), edge_line_width)
+        vertices, triangles = tessellate(shape, tolerance, angular_tolerance)
+        actor, normals = self._add_surface(to_polydata(vertices, triangles), tuple(color), specular, specular_power, extra)
+        edge_actor = self._add_edges(normals, edge_line_width)
+        self._apply_appearance()
+        self.update_datum_size()
+        return actor, edge_actor
+
+    def _show_surfaces(self, shape, tolerance, angular_tolerance, edge_line_width):  # type: ignore[no-untyped-def]
+        """The surface bodies of a part: yellowish, 80% opaque, both sides lit."""
+        vertices, triangles = tessellate(shape, tolerance, angular_tolerance)
+        actor, normals = self._add_surface(
+            to_polydata(vertices, triangles), SURFACE_COLOR, 0.3, 30, (SURFACE_OPACITY, 30, (1.0, 1.0, 1.0)), oriented=False
+        )
+        actor.GetProperty().SetBackfaceCulling(False)
+        edge_actor = self._add_edges(normals, edge_line_width)
+        edge_actor.GetProperty().SetLineWidth(max(edge_line_width, 1.6))
+        self._apply_appearance()
+        self.update_datum_size()
+        return actor, edge_actor
+
+    def _add_surface(self, poly, color, specular, specular_power, extra=None, oriented=True):  # type: ignore[no-untyped-def]
         normals = vtk.vtkPolyDataNormals()
         normals.SetInputData(poly)
         normals.SetFeatureAngle(30.0)
         normals.SplittingOn()
         normals.ConsistencyOn()
-        normals.AutoOrientNormalsOn()
+        normals.SetAutoOrientNormals(oriented)  # an open surface has no outside to orient towards
         normals.Update()
 
         mapper = vtk.vtkPolyDataMapper()
@@ -161,7 +211,11 @@ class Scene:
         self._actors.append(actor)
         self._surface_actors.append(actor)
         self._base_looks[id(actor)] = (tuple(color), specular)
+        if extra is not None:
+            self._extra_looks[id(actor)] = extra
+        return actor, normals
 
+    def _add_edges(self, normals, edge_line_width: float):  # type: ignore[no-untyped-def]
         edges = vtk.vtkFeatureEdges()
         edges.SetInputConnection(normals.GetOutputPort())
         edges.BoundaryEdgesOn()
@@ -180,9 +234,49 @@ class Scene:
         self.renderer.AddActor(edge_actor)
         self._actors.append(edge_actor)
         self._edge_actors.append(edge_actor)
+        return edge_actor
+
+    def _show_shape_looks(self, shape, looks: LookSet, tolerance, angular_tolerance, color, edge_line_width):  # type: ignore[no-untyped-def]
+        """Draw ``shape`` with per-face looks: one surface actor per distinct look, one edge actor for all."""
+        groups: dict[Look, list] = {}
+        for index, mesh in enumerate(tessellate_faces(shape, tolerance, angular_tolerance)):
+            if len(mesh.triangles):
+                groups.setdefault(looks.faces.get(index, looks.base), []).append(mesh)
+        first = None
+        every_vertex: list[np.ndarray] = []
+        every_triangle: list[np.ndarray] = []
+        total = 0
+        for look, meshes in groups.items():
+            vertices, triangles, offset = [], [], 0
+            for mesh in meshes:
+                vertices.append(mesh.vertices)
+                triangles.append(mesh.triangles + offset)
+                offset += len(mesh.vertices)
+            group_vertices, group_triangles = np.concatenate(vertices), np.concatenate(triangles)
+            every_vertex.append(group_vertices)
+            every_triangle.append(group_triangles + total)
+            total += len(group_vertices)
+            actor, _ = self._add_surface(
+                to_polydata(group_vertices, group_triangles),
+                look.color if look.color is not None else color,
+                look.specular,
+                look.specular_power,
+                (look.opacity, look.specular_power, look.specular_color),
+            )
+            first = first or actor
+        # the outline edges come from all faces together (a boundary between two looks is still no edge)
+        edge_poly = to_polydata(np.concatenate(every_vertex), np.concatenate(every_triangle))
+        normals = vtk.vtkPolyDataNormals()
+        normals.SetInputData(edge_poly)
+        normals.SetFeatureAngle(30.0)
+        normals.SplittingOn()
+        normals.ConsistencyOn()
+        normals.AutoOrientNormalsOn()
+        normals.Update()
+        edge_actor = self._add_edges(normals, edge_line_width)
         self._apply_appearance()
         self.update_datum_size()
-        return actor, edge_actor
+        return first, edge_actor
 
     def remove_shape_actors(self, surface_actor: vtk.vtkActor, edge_actor: vtk.vtkActor) -> None:
         """Take one shape added by ``show_shape`` out of the scene again."""
@@ -195,6 +289,7 @@ class Scene:
         if edge_actor in self._edge_actors:
             self._edge_actors.remove(edge_actor)
         self._base_looks.pop(id(surface_actor), None)
+        self._extra_looks.pop(id(surface_actor), None)
 
     def set_shape_color(self, surface_actor: vtk.vtkActor, color: tuple[float, float, float]) -> None:
         """Change the base colour of one shape (hover/selection of whole components, interference marks)."""
@@ -209,6 +304,7 @@ class Scene:
         self._surface_actors.clear()
         self._edge_actors.clear()
         self._base_looks.clear()
+        self._extra_looks.clear()
         self.update_datum_size()
 
     def set_preview(self, shape) -> None:  # type: ignore[no-untyped-def]
@@ -270,11 +366,15 @@ class Scene:
         for actor in self._surface_actors:
             props = actor.GetProperty()
             color, specular = self._base_looks.get(id(actor), ((0.75, 0.80, 0.86), 0.4))
-            props.SetOpacity(dim * (0.12 if style == "hidden_visible" else 1.0))
+            opacity, power, spec_color = self._extra_looks.get(id(actor), (1.0, None, None))
+            props.SetOpacity(dim * (0.12 if style == "hidden_visible" else opacity))
             props.SetColor(*((1.0, 1.0, 1.0) if flat else color))
             props.SetAmbient(1.0 if flat else 0.0)
             props.SetDiffuse(0.0 if flat else 1.0)
             props.SetSpecular(0.0 if flat else specular)
+            if power is not None:
+                props.SetSpecularPower(power)
+                props.SetSpecularColor(*spec_color)
             actor.SetVisibility(style != "wireframe")
             actor.SetPickable(not self._dimmed and style != "wireframe")
         for actor in self._edge_actors:
@@ -284,6 +384,10 @@ class Scene:
             # hidden lines are drawn through the faint faces, so thin and grey
             props.SetColor(*((0.35, 0.35, 0.40) if style == "hidden_visible" else (0.0, 0.0, 0.0)))
             actor.SetPickable(not self._dimmed)
+
+    def export_actors(self) -> list:
+        """The model's surface and edge actors (what an exported image shows; no datum planes or markers)."""
+        return [*self._surface_actors, *self._edge_actors]
 
     def actor_count(self) -> int:
         return len(self._actors)

@@ -172,6 +172,15 @@ class BuildContext:
             raise FeatureError(self._missing_message(feature_id))
         return copy.deepcopy(self._resolved[feature_id])
 
+    def publish_resolved(self, data: dict) -> None:
+        """Keep ``data`` as this feature's resolved data although it builds geometry.
+
+        Non-geometry features return their data from ``build``; a geometry feature that also has data later features
+        read (the weldment members and their cut list) publishes it here, at the end of a successful build.
+        """
+        if isinstance(self._resolved, dict):
+            self._resolved[self.feature.id] = copy.deepcopy(data)
+
     def upstream_feature(self, feature_id: str) -> Feature:
         """Return a deep copy of the successful earlier feature with ``feature_id``."""
         if not isinstance(feature_id, str) or feature_id not in self.upstream:
@@ -267,6 +276,9 @@ class FeatureType:
     #: Maps a feature's params to the name stem of new features of this type
     #: (SolidWorks terms such as 伸長填料 / 伸長除料); ``label`` when not given.
     label_for: Callable[[dict], str] | None = None
+    #: True for the surface features (曲面): they get the whole part shape, surface bodies included. Other
+    #: geometry features are built on the solids only and the surface bodies are put back after them.
+    surface_aware: bool = False
 
     def display_label(self, params: dict | None = None) -> str:
         """Label that depends on the parameters (e.g. fill vs. cut), else ``label``."""

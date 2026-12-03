@@ -531,7 +531,17 @@ def test_registry_has_only_builtin_types_after_all_tests():
     # imported bodies, multibody editing and direct face editing (Wave AB), also lazily loaded
     wave_ab = {"imported_body", "combine", "move_body", "delete_body", "move_face", "offset_face", "delete_face", "split_body"}
     assert wave_ab <= set(features._REGISTRY)
-    assert set(features._REGISTRY) - wave_u - wave_ab == {
+    wave_ac = {"sketch3d", "structural_member", "weld_trim", "end_cap", "gusset"}  # 3D sketch and weldments
+    assert wave_ac <= set(features._REGISTRY)
+    wave_ad = {  # surfaces (曲面)
+        "offset_surface", "fill_surface", "extend_surface", "knit_surface", "thicken", "surface_cut",
+        "delete_surface_faces", "delete_surface", "extruded_surface", "revolved_surface", "swept_surface",
+        "lofted_surface", "planar_surface", "trim_surface",
+    }
+    assert wave_ad <= set(features._REGISTRY)
+    wave_ae = {"cosmetic_thread", "thread", "replace_face"}  # threads and 取代面
+    assert wave_ae <= set(features._REGISTRY)
+    assert set(features._REGISTRY) - wave_u - wave_ab - wave_ac - wave_ad - wave_ae == {
         "box", "cylinder", "sketch", "extrude", "revolve", "ref_plane", "ref_axis",
         "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",

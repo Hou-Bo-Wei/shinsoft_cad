@@ -9,6 +9,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 
+from shincad.assembly import nested
 from shincad.assembly.drag import DragError, DragSession
 from shincad.assembly.model import Assembly
 from shincad.gui.assembly.picking import AssemblyPickScene, local_mesh
@@ -59,6 +60,8 @@ class AssemblyPicker(QObject):
         self.handle_move: Callable[[float, float], None] | None = None
         self.handle_end: Callable[[], None] | None = None
         self._handle_active = False
+        #: (component id, world point) of the face the last click landed on (a hole form takes its position from it).
+        self.last_hit: tuple[str, np.ndarray] | None = None
         self._hover_target: Pick | None = None
         self._drag: DragSession | None = None
         self._drag_press: tuple[float, float] | None = None
@@ -82,7 +85,10 @@ class AssemblyPicker(QObject):
 
     # -- content -----------------------------------------------------------------------------
 
-    def refresh(self, shapes: dict, poses: dict[str, np.ndarray], datums: list | None = None, shown: set | None = None) -> None:
+    def refresh(
+        self, shapes: dict, poses: dict[str, np.ndarray], datums: list | None = None, shown: set | None = None,
+        curves: dict[Pick, np.ndarray] | None = None,
+    ) -> None:
         """Rebuild what can be picked from the drawn components (``poses`` as drawn; ``datums``: reference geometry)."""
         items = []
         for cid, shape in shapes.items():
@@ -94,6 +100,7 @@ class AssemblyPicker(QObject):
                 _logger.exception("could not prepare component %s for picking", cid)
         self.scene.set_components(items)
         self.scene.set_datum_items(datums or [], shown or set())
+        self.scene.set_curves(curves or {})
         self._components = {cid for cid, _, _ in items}
         self.selection.retain(self._still_valid)
         self._hover_target = None
@@ -102,7 +109,9 @@ class AssemblyPicker(QObject):
 
     def _still_valid(self, pick: Pick) -> bool:
         if pick.kind == "component":
-            return pick.key in self._components
+            return pick.key in self._components or (nested.is_nested(pick.key) and nested.top_id(pick.key) in self._components)
+        if pick.kind == "curve":
+            return self.scene.has_datum(pick)
         if pick.kind in ("datum_plane", "origin", "ref_plane", "ref_axis"):
             return self.scene.has_datum(pick)
         return self.scene.to_global_pick(pick) is not None
@@ -137,6 +146,14 @@ class AssemblyPicker(QObject):
         self.viewport.render()
 
     def _on_click(self, x: float, y_top: float) -> None:
+        self.last_hit = None
+        try:
+            view = View(self.viewport.scene.renderer)
+            hit = self.scene.face_point_of(view, x, view.height - 1 - y_top)
+            if hit is not None:
+                self.last_hit = (hit[0], np.array(hit[1], dtype=float))
+        except Exception:  # noqa: BLE001
+            _logger.exception("could not read the clicked point")
         if self.click_override is not None and self.click_override(x, y_top):
             return
         if self.enabled:

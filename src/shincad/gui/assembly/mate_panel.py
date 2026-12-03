@@ -56,10 +56,10 @@ _FLIP_LABELS = {
     "rack_pinion": "反向",
     "screw": "左旋",
 }
-_PICKABLE = ("face", "edge", "vertex", "component", "datum_plane", "origin", "ref_plane", "ref_axis")
+_PICKABLE = ("face", "edge", "vertex", "component", "datum_plane", "origin", "ref_plane", "ref_axis", "curve")
 _PROMPT = (
     "在圖形區或特徵樹選取兩個要結合的面、邊、頂點、基準面、原點或參考幾何（Ctrl＋點選可取消）。"
-    "寬度：4 個平面（寬度的 2 面＋凸耳的 2 面）；對稱：2 個實體＋對稱平面；路徑：1 個點＋路徑的邊。"
+    "寬度：4 個平面（寬度的 2 面＋凸耳的 2 面）；對稱：2 個實體＋對稱平面；路徑：1 個點＋路徑的邊（或特徵樹裡的一條組合件曲線）。"
 )
 
 
@@ -347,7 +347,7 @@ class MatePanel(QWidget):
         for pick in picks:
             try:
                 ref = self._ref_of(pick)
-                entity = entity_from_ref(ref, self._shape_of(ref.component) if ref.component else None, self._datums_of(ref))
+                entity = self._entity_of(ref)
             except MateReferenceError as exc:
                 self._say(str(exc), error=True)
                 continue
@@ -357,6 +357,15 @@ class MatePanel(QWidget):
         self._choose_default_type()
         self._update_options()
         self._preview()
+
+    def _entity_of(self, ref: MateRef) -> Entity | None:
+        if ref.kind == "curve":  # one of the assembly's own 3D curves (only the 路徑 mate takes it)
+            try:
+                world = np.array(self.controller.assembly.curve(ref.name).polyline(), dtype=float)
+            except KeyError as exc:
+                raise MateReferenceError(str(exc)) from None
+            return Entity("curve", world[0], path=world)
+        return entity_from_ref(ref, self._shape_of(ref.component) if ref.component else None, self._datums_of(ref))
 
     def _datums_of(self, ref: MateRef) -> tuple:
         if ref.kind not in ("ref_plane", "ref_axis") or ref.component is None:
@@ -368,6 +377,8 @@ class MatePanel(QWidget):
         """The persistent mate reference of a pick (topology of a component, reference geometry, or a whole component)."""
         if pick.kind == "component":
             return MateRef("component", pick.key)
+        if pick.kind == "curve":
+            return MateRef("curve", None, name=pick.key)
         if pick.kind in ("datum_plane", "origin", "ref_plane", "ref_axis"):
             component, name = split_key(pick)
             if pick.kind == "origin":
@@ -403,10 +414,11 @@ class MatePanel(QWidget):
         if mate_type == "path":
             owners = {r.component for r in refs[1:]}
             first = entities[0]
-            return (
-                first is not None and first.kind == "point" and all(r.kind == "edge" for r in refs[1:])
-                and len(owners) == 1 and None not in owners
-            )
+            if first is None or first.kind != "point":
+                return False
+            if len(refs) == 2 and refs[1].kind == "curve":
+                return True
+            return all(r.kind == "edge" for r in refs[1:]) and len(owners) == 1 and None not in owners
         first, second = entities[0], entities[1]
         if first is None or second is None:
             return False
@@ -428,6 +440,8 @@ class MatePanel(QWidget):
             kinds = [e.kind if e is not None else None for e in self._entities]
             if all(r.kind == "component" for r in self._refs) or None in kinds:
                 wanted = "lock"
+            elif self._refs[1].kind == "curve" and self._type_allowed("path"):
+                wanted = "path"
             else:
                 e1, e2 = self._entities
                 assert e1 is not None and e2 is not None
@@ -618,10 +632,7 @@ class MatePanel(QWidget):
         entities = self._entities
         if self.mode == "edit" and self._edit_id is not None and not entities:
             try:
-                entities = [
-                    entity_from_ref(r, self._shape_of(r.component) if r.component else None, self._datums_of(r))
-                    for r in self._refs
-                ]
+                entities = [self._entity_of(r) for r in self._refs]
             except (MateReferenceError, KeyError):
                 entities = []
         if trial is None or self._type != "angle" or not entities or entities[0] is None:
@@ -649,6 +660,8 @@ class MatePanel(QWidget):
         for ref in self._refs:
             if self._type == "lock" or ref.kind == "component":
                 refs.append({"kind": "component", "component": ref.component})
+            elif ref.kind == "curve":
+                refs.append({"kind": "curve", "name": ref.name})
             elif ref.kind in ("plane", "origin", "ref_plane", "ref_axis"):
                 spec = {"kind": ref.kind, "component": ref.component}
                 if ref.feature:

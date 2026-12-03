@@ -10,6 +10,7 @@ from shincad.core.materials import Material, MaterialError
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.reference_display import RefAxisItem, RefPlaneItem
 from shincad.gui.sketch.render import SketchWireDisplay, sketch_wire_polylines
+from shincad.gui.thread_display import ThreadDisplay
 from shincad.gui.viewport import ViewportWidget
 from shincad.sketch.features import effective_sketch_data
 
@@ -29,6 +30,8 @@ class ViewportSync:
         self._had_shape = False
         self._fit_next = False
         self.wires = SketchWireDisplay(viewport.scene.renderer)
+        self.threads = ThreadDisplay(viewport.scene.renderer)
+        self._thread_cache: tuple | None = None  # (shape the marks belong to, marks)
         self._selected_sketch: str | None = None
         self._hidden_sketch: str | None = None
         #: Called after every redraw of the shape (the 3D picker refreshes itself here).
@@ -83,9 +86,11 @@ class ViewportSync:
                 consumed.update(f.params["guides"])
             elif f.type in ("curve_pattern", "sketch_pattern", "rib"):
                 consumed.add(f.params.get("sketch"))
+            elif f.type == "structural_member":
+                consumed.update(g.get("sketch") for g in f.params.get("groups", []) if isinstance(g, dict))
         entries = []
         for feature in part.features:
-            if feature.type != "sketch" or feature.suppressed or feature.id == self._hidden_sketch:
+            if feature.type not in ("sketch", "sketch3d") or feature.suppressed or feature.id == self._hidden_sketch:
                 continue
             status = part.statuses.get(feature.id)
             if status is not None and status.state in ("suppressed", "rolled_back"):
@@ -95,12 +100,35 @@ class ViewportSync:
                 continue
             data = feature.params.get("sketch")
             if isinstance(data, dict):
-                data = effective_sketch_data(feature.params, part.resolved.get(feature.id))
+                if feature.type == "sketch":  # a 3D sketch stores its solved positions as they are
+                    data = effective_sketch_data(feature.params, part.resolved.get(feature.id))
                 entries.append((feature.id, data, highlighted))
         return entries
 
     def refresh_wires(self) -> None:
         self.wires.set_sketches([(data, highlighted) for _, data, highlighted in self._wire_entries()])
+
+    def refresh_threads(self) -> None:
+        """Cosmetic threads (裝飾螺紋, tapped holes) of the part as dashed marks; computed once per rebuilt shape."""
+        part = self.controller.part
+        shape = None if part is None else part.shape
+        if part is None or shape is None or self.controller.flat_mode or self.controller.document.is_hidden("threads"):
+            self.threads.set_marks([])
+            return
+        cached = self._thread_cache
+        signature = tuple(
+            (f.id, f.suppressed, repr(f.params)) for f in part.features if f.type in ("hole", "cosmetic_thread", "thread")
+        )
+        if cached is None or cached[0] is not shape or cached[2] != signature:
+            from shincad.core.thread_features import thread_marks
+
+            try:
+                marks = thread_marks(part)
+            except Exception:  # noqa: BLE001  (a decoration must never break the display)
+                _logger.exception("could not compute the cosmetic threads")
+                marks = []
+            cached = self._thread_cache = (shape, marks, signature)
+        self.threads.set_marks(cached[1])
 
     def _flat_changed(self) -> None:
         """The flat pattern replaces (or gives back) the folded part: frame the new shape."""
@@ -120,7 +148,7 @@ class ViewportSync:
         try:
             # first shape after an empty view fits; losing the last shape goes back to the default view
             fit = self._fit_next or has_shape != self._had_shape
-            self.viewport.set_shape(shape, fit=fit, color=self.body_color(part))
+            self.viewport.set_shape(shape, fit=fit, color=self.body_color(part), looks=self.part_looks(part, shape))
         except Exception:  # noqa: BLE001  (a display failure must not break editing)
             _logger.exception("could not display the part shape")
             self.viewport.set_shape(None, fit=False)
@@ -128,8 +156,24 @@ class ViewportSync:
         self._had_shape = has_shape
         self._fit_next = False
         self.refresh_wires()
+        self.refresh_threads()
         self.apply_view(render=False)
         self.viewport.render()
+
+    @staticmethod
+    def part_looks(part, shape):  # type: ignore[no-untyped-def]
+        """The part's 外觀 (finish of the part and of single bodies / faces); ``None`` when it has none to show."""
+        if part is None or shape is None:
+            return None
+        if not (part.appearances or part.material):
+            return None
+        from shincad.core.appearance import resolve_looks
+
+        try:
+            return resolve_looks(part, shape)
+        except Exception:  # noqa: BLE001  (a finish must never stop the model from showing)
+            _logger.exception("could not resolve the appearances")
+            return None
 
     @staticmethod
     def body_color(part) -> tuple[float, float, float] | None:  # type: ignore[no-untyped-def]

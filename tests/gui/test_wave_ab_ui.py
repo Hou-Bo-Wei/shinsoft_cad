@@ -354,7 +354,7 @@ def test_delete_face_form_removes_a_fillet(block, qapp):
 def test_buttons_follow_the_document_and_the_direct_edit_tab(window, qapp):
     manager = window.command_manager
     assert "直接編輯" in manager.tab_names()
-    assert [a.text() for a in manager.actions_in("直接編輯")] == ["移動面", "偏移面", "刪除面", "輸入檔案…"]
+    assert [a.text() for a in manager.actions_in("直接編輯")] == ["移動面", "偏移面", "刪除面", "輸入檔案…", "取代面", "裝飾螺紋", "螺紋"]
     feature_tab = [a.text() for a in manager.actions_in("特徵")]
     for text in ("組合", "分割", "移動/複製本體", "刪除/保留本體"):
         assert text in feature_tab

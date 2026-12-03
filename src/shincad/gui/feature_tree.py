@@ -11,6 +11,8 @@ from shincad.core.sheetmetal_features import part_settings
 from shincad.kernel.bodies import body_reference, list_bodies
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.icons import faded_icon, icon, overlay_icon
+from shincad.gui.surface_ui import SURFACE_FEATURE_ICONS
+from shincad.kernel.surfaces import list_surface_bodies, surface_reference
 
 KIND_ROLE = int(Qt.ItemDataRole.UserRole)
 VALUE_ROLE = KIND_ROLE + 1
@@ -24,6 +26,10 @@ KIND_FLAT = "flat_pattern"
 KIND_MATERIAL = "material"
 KIND_BODIES = "bodies_folder"  # the 實體 folder of a multibody part
 KIND_BODY = "body"  # one body in it (value = its index in the part's shape)
+KIND_SURFACES = "surfaces_folder"  # the 曲面實體 folder (Wave AD)
+KIND_SURFACE = "surface"  # one surface body in it (value = its index among the part's surface bodies)
+KIND_CUTLIST = "cutlist_folder"  # the 除料清單 folder of a weldment (Wave AC)
+KIND_CUTLIST_ROW = "cutlist_row"  # one row in it (value = the row's 項次)
 
 #: Fixed datum items; the plane names are the ones the sketch plane API uses.
 DATUM_ITEMS = (
@@ -63,6 +69,12 @@ BODY_FEATURE_ICONS = {
     "move_face": "face_move",
     "offset_face": "face_offset",
     "delete_face": "face_delete",
+    **SURFACE_FEATURE_ICONS,
+    "sketch3d": "sketch3d",
+    "structural_member": "structural_member",
+    "weld_trim": "weld_trim",
+    "end_cap": "end_cap",
+    "gusset": "gusset",
 }
 
 
@@ -102,7 +114,7 @@ def feature_icon_name(type_name: str, params: dict | None = None) -> str:
         "hole": "hole",
         "shell": "shell",
         "draft": "draft",
-    }.get(type_name) or BODY_FEATURE_ICONS.get(type_name, "")
+    }.get(type_name) or BODY_FEATURE_ICONS.get(type_name) or {"cosmetic_thread": "cosmetic_thread", "thread": "thread", "replace_face": "face_replace"}.get(type_name, "")
 
 
 def blank_icon() -> QIcon:
@@ -156,6 +168,10 @@ class FeatureTree(QTreeWidget):
     flat_export_requested = Signal()
     #: User asked to edit the part's material (double-click or menu on the 材質 item).
     material_requested = Signal()
+    #: The 除料清單 folder was double-clicked or its menu asked to show the table.
+    cutlist_requested = Signal()
+    #: The 除料清單 menu asked for the CSV export.
+    cutlist_export_requested = Signal()
 
     def __init__(self, controller: DocumentController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -202,6 +218,8 @@ class FeatureTree(QTreeWidget):
                 item.setForeground(0, _GREY)
         self._add_material(root, part)
         self._add_bodies(root, part)
+        self._add_surface_bodies(root, part)
+        self._add_cutlist(root, part)
         for index, feature in enumerate(part.features):
             if part.rollback is not None and index == part.rollback:
                 self._add_rollback_marker(root)
@@ -241,6 +259,44 @@ class FeatureTree(QTreeWidget):
             item = QTreeWidgetItem(folder, [f"本體{info.index + 1}（{info.volume:.0f} mm³）"])
             item.setData(0, KIND_ROLE, KIND_BODY)
             item.setData(0, VALUE_ROLE, str(info.index))
+            item.setIcon(0, icon("body"))
+        folder.setExpanded(True)
+
+    def _add_surface_bodies(self, root: QTreeWidgetItem, part) -> None:  # type: ignore[no-untyped-def]
+        """SolidWorks' 曲面實體 folder; shown as soon as the part has a surface body."""
+        infos = list_surface_bodies(part.shape)
+        if not infos:
+            return
+        folder = QTreeWidgetItem(root, [f"曲面實體({len(infos)})"])
+        folder.setData(0, KIND_ROLE, KIND_SURFACES)
+        folder.setIcon(0, icon("surfaces"))
+        folder.setToolTip(0, "零件裡的所有曲面實體；點選曲面實體可在修剪、縫織、加厚等表單中使用")
+        for info in infos:
+            state = "（封閉）" if info.closed else ""
+            item = QTreeWidgetItem(folder, [f"曲面實體{info.index + 1}（{info.area:.0f} mm²）{state}"])
+            item.setData(0, KIND_ROLE, KIND_SURFACE)
+            item.setData(0, VALUE_ROLE, str(info.index))
+            item.setIcon(0, icon("surface"))
+        folder.setExpanded(True)
+
+    def _add_cutlist(self, root: QTreeWidgetItem, part) -> None:  # type: ignore[no-untyped-def]
+        """SolidWorks' 除料清單 folder of a weldment: one row per group of identical members."""
+        from shincad.core.cutlist import cut_list
+
+        try:
+            rows = cut_list(part)
+        except Exception:  # noqa: BLE001  (a list that cannot be made must not break the tree)
+            rows = []
+        if not rows:
+            return
+        folder = QTreeWidgetItem(root, [f"除料清單({sum(r.quantity for r in rows)})"])
+        folder.setData(0, KIND_ROLE, KIND_CUTLIST)
+        folder.setIcon(0, icon("cutlist"))
+        folder.setToolTip(0, "熔接件的構件，相同的合併成一列；按兩下開啟表格，按右鍵可匯出 CSV")
+        for row in rows:
+            item = QTreeWidgetItem(folder, [f"{row.name}  {row.description}  L={row.length:g}"])
+            item.setData(0, KIND_ROLE, KIND_CUTLIST_ROW)
+            item.setData(0, VALUE_ROLE, str(row.item))
             item.setIcon(0, icon("body"))
         folder.setExpanded(True)
 
@@ -305,9 +361,10 @@ class FeatureTree(QTreeWidget):
     def item_for_key(self, key: Key) -> QTreeWidgetItem | None:
         """Tree item of ``(kind, value)`` (datum item or feature), else None."""
         found = next((i for i in self._items() if _key_of(i) == key), None)
-        if found is not None or key is None or key[0] != KIND_BODY:
+        if found is not None or key is None or key[0] not in (KIND_BODY, KIND_SURFACE):
             return found
-        folder = next((i for i in self._items() if _key_of(i) == (KIND_BODIES, "")), None)
+        folder_kind = KIND_BODIES if key[0] == KIND_BODY else KIND_SURFACES
+        folder = next((i for i in self._items() if _key_of(i) == (folder_kind, "")), None)
         children = [folder.child(n) for n in range(folder.childCount())] if folder is not None else []
         return next((c for c in children if _key_of(c) == key), None)
 
@@ -356,6 +413,17 @@ class FeatureTree(QTreeWidget):
         result = self.controller.execute(
             "feature_add",
             {"part_id": part.id, "type": "delete_body", "params": {"bodies": [reference], "keep": keep}},
+        )
+        return result.ok
+
+    def act_delete_surface(self, index: int) -> bool:
+        """Add a 刪除曲面實體 feature for surface body ``index`` of the part."""
+        part = self.controller.part
+        if part is None or part.shape is None:
+            return False
+        reference = surface_reference(part.shape, index)
+        result = self.controller.execute(
+            "feature_add", {"part_id": part.id, "type": "delete_surface", "params": {"surfaces": [reference]}}
         )
         return result.ok
 
@@ -415,6 +483,8 @@ class FeatureTree(QTreeWidget):
             self.material_requested.emit()
         elif item.data(0, KIND_ROLE) == KIND_FLAT:
             self.flat_pattern_requested.emit()
+        elif item.data(0, KIND_ROLE) in (KIND_CUTLIST, KIND_CUTLIST_ROW):
+            self.cutlist_requested.emit()
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
         item = self.itemAt(pos)
@@ -444,10 +514,18 @@ class FeatureTree(QTreeWidget):
             if part is not None and part.material is not None:
                 menu.addAction("不指定材質", lambda: self._run("part_material_set", part_id=part.id, name=""))
             return menu
+        if kind in (KIND_CUTLIST, KIND_CUTLIST_ROW):
+            menu.addAction(icon("cutlist"), "顯示除料清單", self.cutlist_requested.emit)
+            menu.addAction("匯出 CSV…", self.cutlist_export_requested.emit)
+            return menu
         if kind == KIND_BODY and part is not None:
             index = int(item.data(0, VALUE_ROLE))
             menu.addAction(icon("body_delete"), "刪除本體", lambda: self.act_delete_body(index, keep=False))
             menu.addAction(icon("body"), "保留本體（刪除其他本體）", lambda: self.act_delete_body(index, keep=True))
+            return menu
+        if kind == KIND_SURFACE and part is not None:
+            index = int(item.data(0, VALUE_ROLE))
+            menu.addAction(icon("surface_delete"), "刪除曲面實體", lambda: self.act_delete_surface(index))
             return menu
         if kind in (KIND_PLANE, KIND_ORIGIN):
             token = item.data(0, VALUE_ROLE) or "origin"
@@ -459,7 +537,7 @@ class FeatureTree(QTreeWidget):
         feature_id = item.data(0, VALUE_ROLE)
         index = part.index_of(feature_id)
         feature = part.features[index]
-        if feature.type == "sketch":
+        if feature.type in ("sketch", "sketch3d"):
             menu.addAction(icon("edit_sketch"), "編輯草圖", lambda: self.edit_sketch_requested.emit(feature_id))
         else:
             menu.addAction(icon("edit_feature"), "編輯特徵", lambda: self.edit_requested.emit(feature_id))

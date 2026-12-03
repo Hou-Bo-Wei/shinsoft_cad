@@ -102,6 +102,9 @@ class GraphicsContext(QObject):
                 menu.addSeparator()
             menu.addAction(icon("sketch"), "草圖", lambda: window.sketch_editor.insert_sketch())  # type: ignore[attr-defined]
             menu.addAction(icon("normal_to"), "正視於", window.view_actions.normal_to)  # type: ignore[attr-defined]
+        appearance = getattr(window, "appearance", None)  # Wave AE: 右鍵 → 外觀 on a face or a body
+        if appearance is not None:
+            appearance.add_context_actions(menu, pick)
         return menu if menu.actions() else None
 
     def _is_plane_face(self, pick: Pick) -> bool:

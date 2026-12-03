@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QInputDialog, QMenu, QTreeWidget, QTreeWidgetItem, QWidget
 
+from shincad.assembly import nested
 from shincad.assembly.library import ASSEMBLY_SUFFIX, SubNode, library
 from shincad.assembly.model import MATE_LABELS, Assembly
 from shincad.assembly.routing_solve import get_routing_result
@@ -35,6 +36,10 @@ KIND_EXPLODE = "explode"
 KIND_XSTEP = "xstep"
 #: A component inside a subassembly (read-only, value: ``"<component id>/<path of names>"``).
 KIND_SUBCOMP = "subcomp"
+#: Wave AF: an assembly feature (除料／孔), a component pattern (value: its id) and an assembly 3D curve.
+KIND_AFEATURE = "afeature"
+KIND_PATTERN = "cpattern"
+KIND_CURVE = "curve"
 DATUM_KINDS = (KIND_ORIGIN, KIND_PLANE, KIND_CPLANE, KIND_CORIGIN, KIND_CREF_PLANE, KIND_CREF_AXIS)
 
 MATE_ICONS = {
@@ -79,6 +84,9 @@ class AssemblyTree(QTreeWidget):
     edit_explode_requested = Signal(str)
     #: 動畫爆炸 (True) / 動畫解除爆炸 (False).
     animate_explode_requested = Signal(bool)
+    #: Edit an assembly feature / a component pattern (its id).
+    edit_feature_requested = Signal(str)
+    edit_pattern_requested = Signal(str)
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -106,6 +114,8 @@ class AssemblyTree(QTreeWidget):
             for name, text, icon_name in _PLANES:
                 self._item(root, KIND_PLANE, name, text, icon_name)
             for component in assembly.components:
+                if component.derived:  # shown under its pattern
+                    continue
                 state = status.components.get(component.id)
                 prefix = component_prefix(component.fixed, state.dof if state else 0, status.solved)
                 label = f"{prefix}{component.name}" + (f" <{component.config}>" if component.config else "")
@@ -135,6 +145,7 @@ class AssemblyTree(QTreeWidget):
                     item.setForeground(0, _RED)
                     item.setIcon(0, overlay_icon(MATE_ICONS[mate.type], "status_error"))
                     item.setToolTip(0, message)
+            self._af_items(root, assembly)
             for motor in assembly.motors:
                 self._item(root, KIND_MOTOR, motor.id, motor.name, "motor")
             self._explode_items(root, assembly)
@@ -146,6 +157,10 @@ class AssemblyTree(QTreeWidget):
                     child.setExpanded(keep is not None and keep[1].split(":")[0] == child.data(0, VALUE_ROLE))
                     if self._has_subcomponents(child):
                         child.setExpanded(True)
+            for item in self._all_items():  # the copies of a pattern stay folded (their datums would fill the tree)
+                parent = item.parent()
+                if parent is not None and parent.data(0, KIND_ROLE) == KIND_PATTERN and item.data(0, KIND_ROLE) == KIND_COMPONENT:
+                    item.setExpanded(False)
             self._restore(keep)
         finally:
             self._blocked = False
@@ -155,28 +170,76 @@ class AssemblyTree(QTreeWidget):
         return any(item.child(i).data(0, KIND_ROLE) == KIND_SUBCOMP for i in range(item.childCount()))
 
     def _sub_items(self, parent: QTreeWidgetItem, prefix: str, nodes: tuple[SubNode, ...]) -> None:
-        """The components of a subassembly under its node, nested as deep as the subassemblies go."""
+        """The components of a subassembly under its node, nested as deep as the subassemblies go.
+
+        Items carry the nested id (``comp3/comp1``) so a click can be used in a mate; a part has its own 原點,
+        基準面 and reference features below it, like a top-level component."""
         for i, node in enumerate(nodes):
-            key = f"{prefix}/{i}"
+            key = f"{prefix}/{node.id or i}"
             item = self._item(parent, KIND_SUBCOMP, key, node.name, "assembly" if node.kind == "assembly" else "part")
             item.setToolTip(0, node.path)
             if node.suppressed:
                 item.setForeground(0, _GREY)
                 item.setText(0, f"{node.name}（抑制）")
             self._sub_items(item, key, node.children)
+            if node.kind != "assembly" and not node.suppressed and node.id:
+                self._datum_items(item, key, node.path, node.config)
             if node.children:
                 item.setExpanded(True)
 
     def _component_datums(self, parent: QTreeWidgetItem, component) -> None:  # type: ignore[no-untyped-def]
         """Under a component: its 原點, 前／上／右基準面 and the 基準面／基準軸 features of its part (clickable in a mate)."""
-        self._item(parent, KIND_CORIGIN, component.id, "原點", "origin")
+        self._datum_items(parent, component.id, "" if component.suppressed else component.part_path, component.config, component.suppressed)
+
+    def _datum_items(self, parent: QTreeWidgetItem, owner: str, part_path: str, config: str = "", suppressed: bool = False) -> None:
+        self._item(parent, KIND_CORIGIN, owner, "原點", "origin")
         for name, text, icon_name in _PLANES:
-            self._item(parent, KIND_CPLANE, f"{component.id}:{name}", text, icon_name)
-        if component.suppressed:
+            self._item(parent, KIND_CPLANE, f"{owner}:{name}", text, icon_name)
+        if suppressed or not part_path:
             return
-        for datum in library.datums(component.part_path):
+        for datum in library.datums(part_path, config):
             kind = KIND_CREF_PLANE if datum.kind == "plane" else KIND_CREF_AXIS
-            self._item(parent, kind, f"{component.id}:{datum.id}", datum.name, "ref_plane" if datum.kind == "plane" else "ref_axis")
+            self._item(parent, kind, f"{owner}:{datum.id}", datum.name, "ref_plane" if datum.kind == "plane" else "ref_axis")
+
+    def _af_items(self, root: QTreeWidgetItem, assembly: Assembly) -> None:
+        """Wave AF: 組合件特徵 (除料、孔), 零組件排列 (with the copies below) and 曲線."""
+        from shincad.assembly import asm_features
+
+        names = {c.id: c.name for c in assembly.components}
+        if assembly.features:
+            folder = self._item(root, KIND_FOLDER, "features", "組合件特徵", "mate_folder")
+            for feature in assembly.features:
+                label = feature.name + ("（抑制）" if feature.suppressed else "")
+                item = self._item(folder, KIND_AFEATURE, feature.id, label, "extrude_cut" if feature.type == "cut" else "hole")
+                hit = "、".join(self._name_in(assembly, c, names) for c in feature.components) or "（沒有）"
+                item.setToolTip(0, f"受影響的零組件：{hit}" + ("\n已傳播到零件檔" if feature.propagated else ""))
+                error = None if feature.suppressed else asm_features.feature_error(assembly, feature)
+                if feature.suppressed:
+                    item.setForeground(0, _GREY)
+                elif error:
+                    item.setForeground(0, _RED)
+                    item.setToolTip(0, error)
+        for pattern in assembly.patterns:
+            label = {"linear": "線性排列", "circular": "環狀排列", "feature": "特徵驅動排列", "mirror": "鏡射"}.get(pattern.kind, "排列")
+            item = self._item(root, KIND_PATTERN, pattern.id, f"{pattern.name}（{label}）", {"linear": "pattern_linear", "circular": "pattern_circular", "mirror": "mirror"}.get(pattern.kind, "pattern_linear"))
+            item.setToolTip(0, f"種子：{self._name_in(assembly, pattern.seed, names)}；複製品 {len(pattern.instances)} 個")
+            for cid in pattern.instances:
+                if cid in names:
+                    child = self._item(item, KIND_COMPONENT, cid, f"{names[cid]}（複製品）", "part")
+                    self._component_datums(child, assembly.component(cid))
+        if assembly.curves:
+            folder = self._item(root, KIND_FOLDER, "curves", "曲線", "sweep_boss")
+            for curve in assembly.curves:
+                self._item(folder, KIND_CURVE, curve.id, curve.name, "sweep_boss")
+
+    @staticmethod
+    def _name_in(assembly: Assembly, component_id: str, names: dict[str, str]) -> str:
+        if component_id in names:
+            return names[component_id]
+        try:
+            return nested.component_record(assembly, component_id).name
+        except KeyError:
+            return component_id
 
     def _explode_items(self, root: QTreeWidgetItem, assembly: Assembly) -> None:
         """爆炸視圖1 with its 爆炸步驟."""
@@ -341,6 +404,10 @@ class AssemblyTree(QTreeWidget):
             self.edit_explode_requested.emit("")
         elif kind == KIND_XSTEP:
             self.edit_explode_requested.emit(value)
+        elif kind == KIND_AFEATURE:
+            self.edit_feature_requested.emit(value)
+        elif kind == KIND_PATTERN:
+            self.edit_pattern_requested.emit(value)
 
     # -- context menu -----------------------------------------------------------------------
 
@@ -396,6 +463,21 @@ class AssemblyTree(QTreeWidget):
         elif kind == KIND_XSTEP:
             menu.addAction("編輯", lambda: self.edit_explode_requested.emit(value))
             menu.addAction("刪除", lambda: self.controller.execute("explode_step_delete", {"step_id": value}))
+        elif kind == KIND_AFEATURE:
+            feature = assembly.feature(value)
+            menu.addAction("編輯特徵", lambda: self.edit_feature_requested.emit(value))
+            menu.addAction(
+                "解除抑制" if feature.suppressed else "抑制",
+                lambda: self.controller.execute("assembly_feature_suppress", {"feature_id": value, "suppressed": not feature.suppressed}),
+            )
+            menu.addSeparator()
+            menu.addAction("刪除", lambda: self.controller.execute("assembly_feature_delete", {"feature_id": value}))
+        elif kind == KIND_PATTERN:
+            menu.addAction("編輯排列", lambda: self.edit_pattern_requested.emit(value))
+            menu.addSeparator()
+            menu.addAction("刪除（複製品一併刪除）", lambda: self.controller.execute("component_pattern_delete", {"pattern_id": value}))
+        elif kind == KIND_CURVE:
+            menu.addAction("刪除曲線", lambda: self.controller.execute("assembly_curve_delete", {"curve_id": value}))
         elif kind == KIND_WIRE:
             menu.addAction("電線指派…", self.edit_wires_requested.emit)
             menu.addAction("刪除", lambda: self.controller.execute("wire_delete", {"wire_id": value}))

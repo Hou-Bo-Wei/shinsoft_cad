@@ -356,17 +356,19 @@ class ViewportWidget(QWidget):
         self._style.user_manipulated = False
         self.render()
 
-    def set_shape(self, shape, *, fit: bool, color=None) -> None:  # type: ignore[no-untyped-def]
+    def set_shape(self, shape, *, fit: bool, color=None, looks=None) -> None:  # type: ignore[no-untyped-def]
         """Replace the displayed shape (None clears); the camera moves only when ``fit``.
 
-        ``color`` is an (r, g, b) triple of 0..1 floats; None keeps the default body colour.
+        ``color`` is an (r, g, b) triple of 0..1 floats; None keeps the default body colour. ``looks`` is the
+        part's 外觀 (``core.appearance.LookSet``): finish of the part and of single faces.
         """
         self.scene.clear()
         if shape is not None:
+            kwargs = {"surfaces": True} if looks is None else {"looks": looks, "surfaces": True}
             if color is None:
-                self.scene.show_shape(shape)
+                self.scene.show_shape(shape, **kwargs)
             else:
-                self.scene.show_shape(shape, color=color)
+                self.scene.show_shape(shape, color=color, **kwargs)
         if fit:
             self.scene.reset_camera_iso()
             self._style.user_manipulated = False

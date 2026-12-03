@@ -222,7 +222,7 @@ def apply_post(geometry, view: dict[str, Any]):  # type: ignore[no-untyped-def]
     """The geometry with the crop (curves outside the profile dropped) and the broken strips (curves inside them dropped)."""
     from dataclasses import replace
 
-    names = ("visible", "hidden", "tangent_visible", "tangent_hidden")
+    names = ("visible", "hidden", "tangent_visible", "tangent_hidden", "threads", "threads_hidden")
     fields = {name: list(getattr(geometry, name)) for name in names}
     clip = geometry.clip
     polygon: list[Vec2] | None = None

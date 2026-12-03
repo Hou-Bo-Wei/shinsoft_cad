@@ -20,6 +20,7 @@ from shincad.assembly.bom import BOM_MODES, build_bom, write_bom_csv
 from shincad.assembly.interference import DEFAULT_TOLERANCE, check_interference
 from shincad.assembly import nested
 from shincad.assembly.explode_commands import register_explode_commands
+from shincad.assembly.wave_af_commands import register_wave_af_commands
 from shincad.assembly.wave_y_commands import register_wave_y_commands
 from shincad.assembly.library import library
 from shincad.assembly.model import (
@@ -227,6 +228,8 @@ def _cmd_component_move(document: "Document", params: dict) -> dict:
         current = virtual[component.id]
     if component.fixed:
         raise CommandError(f"零組件「{component.name}」是固定的，請先設為浮動再移動")
+    if component.derived:
+        raise CommandError(f"零組件「{component.name}」是零組件排列產生的複製品，請移動它的種子零組件")
     if component.suppressed:
         raise CommandError(f"零組件「{component.name}」已被抑制")
     target = _pose_from(params, current)
@@ -251,19 +254,47 @@ def _cmd_component_move(document: "Document", params: dict) -> dict:
 def _cmd_component_delete(document: "Document", params: dict) -> dict:
     assembly = _assembly(document)
     component = _component(assembly, params["component_id"])
-    assembly.components.remove(component)
-    gone_mates = [m for m in assembly.mates if component.id in {nested.top_id(c) for c in m.components()}]
+    removed = [component.id, *_drop_from_patterns(assembly, component)]
+    gone_mates = [m for m in assembly.mates if {nested.top_id(c) for c in m.components()} & set(removed)]
     assembly.mates = [m for m in assembly.mates if m not in gone_mates]
-    assembly.motors = [m for m in assembly.motors if m.component != component.id]
+    assembly.motors = [m for m in assembly.motors if m.component not in removed]
+    for gone in removed:
+        _forget_component(assembly, gone)
     drop_component(assembly)
     for step in assembly.explode.steps:
-        step.components = [c for c in step.components if c != component.id]
+        step.components = [c for c in step.components if c not in removed]
     assembly.explode.steps = [
         st for st in assembly.explode.steps
-        if st.components and not (st.direction.get("ref", {}).get("component") == component.id)
+        if st.components and not (st.direction.get("ref", {}).get("component") in removed)
     ]
     _commit(document, assembly)
-    return {"removed_mates": [m.id for m in gone_mates]}
+    return {"removed_mates": [m.id for m in gone_mates], "removed_components": removed[1:]}
+
+
+def _drop_from_patterns(assembly: Assembly, component: Component) -> list[str]:
+    """A deleted seed takes its pattern and instances with it; a deleted instance just leaves its pattern."""
+    gone: list[str] = []
+    for pattern in list(assembly.patterns):
+        if pattern.seed == component.id:
+            gone.extend(pattern.instances)
+            assembly.patterns.remove(pattern)
+        elif component.id in pattern.instances:
+            pattern.instances.remove(component.id)
+            if not pattern.instances:
+                assembly.patterns.remove(pattern)
+    return gone
+
+
+def _forget_component(assembly: Assembly, component_id: str) -> None:
+    """Remove ``component_id`` from the lists of the assembly features and the explode steps."""
+    assembly.components = [c for c in assembly.components if c.id != component_id]
+    for feature in assembly.features:
+        feature.components = [c for c in feature.components if c != component_id]
+        feature.propagated = [c for c in feature.propagated if c != component_id]
+    assembly.mates = [m for m in assembly.mates if component_id not in {nested.top_id(c) for c in m.components()}]
+    for step in assembly.explode.steps:
+        step.components = [c for c in step.components if c != component_id]
+    assembly.explode.steps = [st for st in assembly.explode.steps if st.components]
 
 
 def _cmd_component_fix(document: "Document", params: dict) -> dict:
@@ -325,6 +356,10 @@ def _cmd_mate_add(document: "Document", params: dict) -> dict:
             f"（{_REF_ROLES.get(mate_type, '兩個參考')}）"
         )
     shapes, _ = component_shapes(assembly)
+    for spec in params["refs"]:
+        owner = next((c for c in assembly.components if c.id == nested.top_id(spec.get("component") or "")), None)
+        if owner is not None and owner.derived:
+            raise CommandError(f"零組件「{owner.name}」是零組件排列產生的複製品，不能結合；請改對種子零組件結合")
     refs = [_make_ref(assembly, shapes, spec) for spec in params["refs"]]
     if mate_type == "lock" and any(r.kind != "component" for r in refs):
         refs = [MateRef("component", r.component) for r in refs]
@@ -553,6 +588,14 @@ def _cmd_assembly_info(document: "Document", params: dict) -> dict:
             for m in assembly.mates
         ],
         "motors": [{"id": m.id, "name": m.name, "component": m.component} for m in assembly.motors],
+        "features": [
+            {"id": f.id, "name": f.name, "type": f.type, "suppressed": f.suppressed, "components": list(f.components)}
+            for f in assembly.features
+        ],
+        "patterns": [
+            {"id": p.id, "name": p.name, "kind": p.kind, "seed": p.seed, "instances": list(p.instances)}
+            for p in assembly.patterns
+        ],
         "total_degrees_of_freedom": status.total_dof,
         "messages": list(status.messages),
     }
@@ -560,12 +603,19 @@ def _cmd_assembly_info(document: "Document", params: dict) -> dict:
 
 def _cmd_interference_check(document: "Document", params: dict) -> dict:
     assembly = _assembly(document)
-    names = {c.id: c.name for c in assembly.components}
     found = check_interference(assembly, params["tolerance"])
+
+    def name_of(component_id: str) -> str:
+        try:
+            record = nested.component_record(assembly, component_id)
+        except KeyError:
+            return component_id
+        return record.name if not nested.is_nested(component_id) else f"{assembly.component(nested.top_id(component_id)).name}/{record.name}"
+
     return {
         "interferences": [
             {"first": f.first, "second": f.second, "volume": round(f.volume, 6),
-             "names": [names[f.first], names[f.second]]}
+             "names": [name_of(f.first), name_of(f.second)]}
             for f in found
         ],
         "count": len(found),
@@ -919,3 +969,4 @@ def register_commands(registry: CommandRegistry) -> None:
     register_routing_commands(registry)
     register_explode_commands(registry)
     register_wave_y_commands(registry)
+    register_wave_af_commands(registry)

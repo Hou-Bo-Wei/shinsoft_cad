@@ -325,6 +325,15 @@ _DELETE_FACE_SCHEMA: dict = {
     "type": "object",
     "properties": {
         "faces": _ref_array("要刪除並修補的面（同一個本體上的面）。刪掉圓角面會回到尖角，刪掉孔壁會把孔補平，刪掉凸台的面會把凸台削掉。" + FACE_LIST_TEXT),
+        "mode": {
+            "type": "string",
+            "enum": ["patch", "fill"],
+            "default": "patch",
+            "description": (
+                "patch＝刪除並修補（預設）：周圍的面延伸到相交；fill＝刪除並填補：用貼合開口邊界的曲面把開口補起來"
+                "（圓角面會被一個連接兩條邊的面取代，而不是回到尖角）"
+            ),
+        },
     },
     "required": ["faces"],
     "additionalProperties": False,
@@ -335,6 +344,8 @@ def _build_delete_face(ctx: BuildContext) -> cadquery.Shape:
     ctx = _build_context(ctx, _DELETE_FACE_SCHEMA)
     shape = _need_solid(ctx)
     faces = _resolve_refs(ctx, "faces", "face")
+    if ctx.choice("mode", ("patch", "fill"), "patch") == "fill":
+        return _run(ctx, lambda: direct_edit.fill_faces(shape, faces), "刪除並填補")
     return _run(ctx, lambda: direct_edit.delete_faces(shape, faces), "刪除面")
 
 
@@ -404,7 +415,10 @@ _TYPES = (
         label="刪除面",
         schema=_DELETE_FACE_SCHEMA,
         build=_build_delete_face,
-        description="直接編輯：刪除並修補面。刪掉圓角面回到尖角、刪掉孔壁補平孔、刪掉凸台面削掉凸台；周圍的面延伸到相交為止。",
+        description=(
+            "直接編輯：刪除並修補面。刪掉圓角面回到尖角、刪掉孔壁補平孔、刪掉凸台面削掉凸台；周圍的面延伸到相交為止。"
+            "mode=fill 則是刪除並填補：用貼合開口邊界的曲面補起來。"
+        ),
     ),
 )
 

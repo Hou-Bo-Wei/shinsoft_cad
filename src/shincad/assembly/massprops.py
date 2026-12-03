@@ -84,6 +84,19 @@ def _rigid_leaves(label: str, frame_id: str, path: str, pose: np.ndarray) -> lis
     return found
 
 
+def _cut_shapes(assembly: Assembly) -> dict[str, object]:
+    """Part shapes with the assembly features (組合件除料／孔) cut out, for the parts those features touch."""
+    touched = {cid for f in assembly.features if not f.suppressed for cid in f.components if cid not in f.propagated}
+    if not touched:
+        return {}
+    from shincad.assembly import asm_features
+    from shincad.assembly.problem import component_shapes
+
+    shapes, _ = component_shapes(assembly)
+    cut = asm_features.effective_shapes(assembly, shapes)
+    return {cid: cut[cid] for cid in touched if cut.get(cid) is not None and cut[cid] is not shapes.get(cid)}
+
+
 def assembly_mass_properties(assembly: Assembly) -> AssemblyMass:
     """Mass, centre of mass and inertia of ``assembly`` (see the module docstring)."""
     result = AssemblyMass()
@@ -91,10 +104,13 @@ def assembly_mass_properties(assembly: Assembly) -> AssemblyMass:
     total_mass = 0.0
     weighted = np.zeros(3)
     entries: list[tuple[float, np.ndarray, np.ndarray]] = []  # mass, centre, inertia about the centre (world axes)
+    cut = _cut_shapes(assembly)
     for cid, name, path, config, pose in _leaves(assembly):
-        key = (path, config)
+        key = (path, config) if cid not in cut else (path, config, cid)  # a part cut by an assembly feature: its own entry
         if key not in cache:
             shape, _error = library.load(path, config)
+            if cid in cut:
+                shape = cut[cid]
             if shape is None:
                 cache[key] = None
             else:

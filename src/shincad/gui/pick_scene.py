@@ -19,6 +19,7 @@ from shincad.gui import vtk_api as vtk
 from shincad.gui.selection import Pick
 from shincad.kernel.bodies import face_body_indices
 from shincad.kernel.mesh import discretize_edges, tessellate_faces
+from shincad.kernel.surfaces import has_surface_bodies, surface_face_owners
 
 VERTEX_TOL_PX = 8.0
 EDGE_TOL_PX = 6.0
@@ -185,6 +186,7 @@ class PickScene:
         self._tri = np.zeros((0, 3, 3))
         self._tri_face = np.zeros(0, dtype=int)
         self._face_body = np.zeros(0, dtype=int)  # body index of every face (only filled for multibody parts)
+        self._face_surface = np.zeros(0, dtype=int)  # surface body index of every face (-1: a solid's face)
         self._edge_lines = _Lines()
         self._edge_polylines: list[np.ndarray] = []
         self._vertices = np.zeros((0, 3))
@@ -218,6 +220,7 @@ class PickScene:
                 self._vertices = np.array([[v.X, v.Y, v.Z] for v in vertices], dtype=float)
         owners_of_faces = face_body_indices(shape) if shape is not None and len(shape.Solids()) > 1 else []
         self._face_body = np.array(owners_of_faces, dtype=int)
+        self._face_surface = np.array(surface_face_owners(shape) if has_surface_bodies(shape) else [], dtype=int)
         self._tri = np.concatenate(tris) if tris else np.zeros((0, 3, 3))
         self._tri_face = np.concatenate(owners) if owners else np.zeros(0, dtype=int)
         self._edge_lines = _Lines.build(edge_items)
@@ -322,6 +325,10 @@ class PickScene:
             return Geometry(triangles=self._tri[mask]) if mask.any() else Geometry()
         if pick.kind == "body":
             wanted = np.flatnonzero(self._face_body == pick.index)
+            mask = np.isin(self._tri_face, wanted)
+            return Geometry(triangles=self._tri[mask]) if mask.any() else Geometry()
+        if pick.kind == "surface":
+            wanted = np.flatnonzero(self._face_surface == pick.index)
             mask = np.isin(self._tri_face, wanted)
             return Geometry(triangles=self._tri[mask]) if mask.any() else Geometry()
         if pick.kind == "edge":

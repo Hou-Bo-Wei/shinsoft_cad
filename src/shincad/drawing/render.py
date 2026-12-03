@@ -197,6 +197,9 @@ def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeo
             out += _curve_prims(drawn(geometry.tangent_hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
     elif display == "wireframe":
         out += _curve_prims(drawn(geometry.hidden), to_paper, scale, "VISIBLE", "continuous", 0.35, owner)
+    out += _curve_prims(drawn(geometry.threads), to_paper, scale, "VISIBLE", "continuous", 0.25, owner)  # ISO 6410 thin lines
+    if display == "hidden_dashed":
+        out += _curve_prims(drawn(geometry.threads_hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
     out += _hatch_prims(geometry, to_paper, scale, owner, view, bmap)
     for a, b in geometry.bend_lines:
         out.append(P.line("CENTER", to_paper(a), to_paper(b), style="center", width=0.25, owner=owner))
@@ -365,6 +368,10 @@ def table_data(drawing: dict[str, Any], table: dict[str, Any], source: ModelSour
         return [w for _h, w in WIRE_COLUMNS], wire_table(source)
     if table.get("kind") == "hole":
         return hole_table_data(drawing, table, source)
+    if table.get("kind") == "cutlist":
+        from shincad.drawing.cutlist_table import CUTLIST_COLUMNS, cutlist_table
+
+        return [w for _h, w in CUTLIST_COLUMNS], cutlist_table(source)
     if table.get("kind") == "bend":
         from shincad.drawing.flat_view import BEND_COLUMNS, bend_table
 

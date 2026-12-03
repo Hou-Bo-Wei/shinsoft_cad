@@ -34,7 +34,7 @@ __all__ = [
 
 HOLE_COLUMNS = [("標籤", 16.0), ("X 位置", 24.0), ("Y 位置", 24.0), ("尺寸", 58.0)]
 REVISION_COLUMNS = [("版次", 14.0), ("說明", 70.0), ("日期", 26.0), ("核准", 22.0)]
-TABLE_KIND_LABELS = {"bom": "材料明細表", "wire_list": "電線清單", "hole": "孔表", "bend": "彎折表", "revision": "修訂表", "general": "一般表格"}
+TABLE_KIND_LABELS = {"bom": "材料明細表", "wire_list": "電線清單", "hole": "孔表", "bend": "彎折表", "cutlist": "除料清單", "revision": "修訂表", "general": "一般表格"}
 
 
 @dataclass(frozen=True)

@@ -14,3 +14,13 @@ _plugins.register_provider("shincad.core.sheetmetal_more_features")
 # Wave AB: imported bodies, multibody editing and direct face editing (split_body needs sketches).
 _plugins.register_provider("shincad.core.body_features")
 _plugins.register_provider("shincad.sketch.split_features")
+# Wave AC: 3D sketch (sketch3d) and weldments (structural members, trim/extend, end caps, gussets, cut list).
+_plugins.register_provider("shincad.sketch3d")
+_plugins.register_provider("shincad.core.weldment_features")
+# Wave AE: cosmetic thread, modeled thread and replace face.
+_plugins.register_provider("shincad.core.thread_features")
+_plugins.register_provider("shincad.core.face_replace_features")
+
+# Wave AD: surfaces (曲面): surface bodies, trim / knit / thicken / cut with a surface.
+_plugins.register_provider("shincad.core.surface_features")
+_plugins.register_provider("shincad.sketch.surface_features")

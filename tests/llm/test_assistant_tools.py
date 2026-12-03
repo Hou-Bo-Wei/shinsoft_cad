@@ -115,6 +115,13 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
         # wave AB: direct editing picks faces, moving bodies / splitting take an axis or plane reference
         "feature_add__move_face", "feature_add__offset_face", "feature_add__delete_face",
         "feature_add__move_body", "feature_add__split_body",
+        # wave AD: surfaces take face / edge references (offset, fill, extend, delete faces, planar from edges, trim tool)
+        "feature_add__offset_surface", "feature_add__fill_surface", "feature_add__extend_surface",
+        "feature_add__delete_surface_faces", "feature_add__planar_surface", "feature_add__trim_surface",
+        # wave AC: trimming members and gussets take face references
+        "feature_add__weld_trim", "feature_add__gusset",
+        # wave AE: threads and 取代面 take face / edge references
+        "feature_add__cosmetic_thread", "feature_add__thread", "feature_add__replace_face", "part_appearance_set",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

@@ -78,6 +78,11 @@ class AssemblyPickScene(PickScene):
         self._d_axes: dict[Pick, np.ndarray] = {}
         self._d_origins: dict[Pick, np.ndarray] = {}
         self._shown_origins: list[Pick] = []
+        #: the assembly's own 3D curves (Pick("curve", key=id)); highlightable, chosen in the tree
+        self._d_curves: dict[Pick, np.ndarray] = {}
+
+    def set_curves(self, curves: dict[Pick, np.ndarray]) -> None:
+        self._d_curves = dict(curves)
 
     def set_components(self, items: list[tuple[str, LocalMesh, np.ndarray]]) -> None:
         """Load ``(component id, mesh, 4x4 pose)`` for every visible component."""
@@ -126,7 +131,7 @@ class AssemblyPickScene(PickScene):
         self._shown_origins = [p for p in self._d_origins if p in shown]
 
     def has_datum(self, pick: Pick) -> bool:
-        return pick in self._d_planes or pick in self._d_axes or pick in self._d_origins
+        return pick in self._d_planes or pick in self._d_axes or pick in self._d_origins or pick in self._d_curves
 
     def pick(self, view: View, x: float, y: float) -> Pick | None:
         found = super().pick(view, x, y)
@@ -180,6 +185,9 @@ class AssemblyPickScene(PickScene):
         if pick.kind == "origin":
             point = self._d_origins.get(pick)
             return Geometry(points=point[None, :]) if point is not None else Geometry()
+        if pick.kind == "curve":
+            polyline = self._d_curves.get(pick)
+            return Geometry(lines=[polyline]) if polyline is not None else Geometry()
         if pick.kind == "component":
             faces = self._component_faces.get(pick.key, [])
             if not faces:

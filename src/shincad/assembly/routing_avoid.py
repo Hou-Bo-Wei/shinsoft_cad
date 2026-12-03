@@ -103,10 +103,15 @@ def component_obstacles(
     overrides the stored transforms, ``fine=False`` gives one bounding box per component."""
     from shincad.assembly.problem import library_shape
 
+    from shincad.assembly import nested
+
     shape_of = shape_of or library_shape
     out: list[Obstacle] = []
-    for component in assembly.components:
-        if component.suppressed:
+    # a flexible subassembly is not one block: its frame has no geometry, each of its parts is an obstacle on its own
+    flexible = {c.id for c in assembly.components if c.flexible and nested.is_subassembly(c.part_path) and not c.suppressed}
+    frames = nested.flexible_ids(assembly) if flexible else set()
+    for component in [*assembly.components, *(nested.virtual_components(assembly) if flexible else [])]:
+        if component.suppressed or component.id in frames:
             continue
         try:
             shape, _error = shape_of(component)

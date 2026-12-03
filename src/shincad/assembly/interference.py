@@ -7,12 +7,11 @@ from dataclasses import dataclass
 
 import cadquery
 
-from shincad.assembly import poses as P
 from shincad.assembly.model import Assembly
 from shincad.assembly.problem import component_shapes, world_shape
 from shincad.kernel import booleans
 
-__all__ = ["Interference", "check_interference", "check_shapes"]
+__all__ = ["Interference", "check_interference", "check_shapes", "placed_shapes"]
 
 #: Overlaps below this volume (mm^3) count as touching, not interfering.
 DEFAULT_TOLERANCE = 1e-3
@@ -51,12 +50,25 @@ def check_shapes(
     return found
 
 
-def check_interference(assembly: Assembly, tolerance: float = DEFAULT_TOLERANCE) -> list[Interference]:
-    """Interferences between the (unsuppressed, loadable) components of ``assembly``."""
-    shapes, _ = component_shapes(assembly)
-    placed = {
-        c.id: world_shape(shapes[c.id], P.from_list(c.transform))
-        for c in assembly.components
-        if not c.suppressed and shapes.get(c.id) is not None
+def placed_shapes(assembly: Assembly, shapes: dict | None = None, poses: dict | None = None) -> dict[str, cadquery.Shape]:
+    """World-space shape of every part: top-level components and, for flexible subassemblies, each part of them
+    (a rigid subassembly is one block). Assembly features (組合件除料／孔) are cut out of the parts they list."""
+    from shincad.assembly import asm_features, nested
+
+    if shapes is None:
+        shapes, _ = component_shapes(assembly)
+    if poses is None:
+        poses = nested.stored_poses(assembly)
+    suppressed = {c.id for c in assembly.components if c.suppressed}
+    shapes = asm_features.effective_shapes(assembly, shapes, poses)
+    return {
+        cid: world_shape(shape, poses[cid])
+        for cid, shape in shapes.items()
+        if shape is not None and cid in poses and nested.top_id(cid) not in suppressed
     }
-    return check_shapes(placed, tolerance)
+
+
+def check_interference(assembly: Assembly, tolerance: float = DEFAULT_TOLERANCE) -> list[Interference]:
+    """Interferences between the (unsuppressed, loadable) parts of ``assembly``; the parts of a flexible subassembly
+    are checked one by one, a rigid subassembly counts as one block."""
+    return check_shapes(placed_shapes(assembly), tolerance)

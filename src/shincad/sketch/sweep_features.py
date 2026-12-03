@@ -22,6 +22,7 @@ from shincad.kernel import sweep as sweep_ops
 from shincad.kernel.errors import KernelError
 from shincad.kernel.topology import get_face
 from shincad.sketch.features import (
+    _BODY_PROPERTIES,
     _SKETCH_FEATURE_TYPE,
     _THIN_PROPERTIES,
     _apply_schema,
@@ -74,7 +75,7 @@ _SWEEP_SCHEMA = {
             **_SKETCH_ID,
             "description": (
                 "路徑草圖特徵 id：草圖中所有非建構的線與弧必須連成一條不分岔的連續曲線（可開放可封閉），"
-                "可以與輪廓在不同平面（例如 L 形路徑畫在前視基準面）"
+                "可以與輪廓在不同平面（例如 L 形路徑畫在前視基準面）；也可以是 3D 草圖特徵（sketch3d）的 id，沿空間中的曲線掃出"
             ),
         },
         "mode": _MODE,
@@ -100,6 +101,7 @@ _SWEEP_SCHEMA = {
             "description": "路徑有尖角（不相切）時的轉角：right＝尖角接合（預設）；round＝圓角；有引導曲線或扭轉時不適用",
         },
         **_THIN_PROPERTIES,
+        **_BODY_PROPERTIES,  # Wave AE: 合併結果 / 特徵範圍
     },
     "required": ["profile", "path"],
     "additionalProperties": False,
@@ -159,6 +161,7 @@ _LOFT_SCHEMA = {
         },
         **_end_properties("start", "起始"),
         **_end_properties("end", "結束"),
+        **_BODY_PROPERTIES,  # Wave AE: 合併結果 / 特徵範圍
     },
     "required": ["profiles"],
     "additionalProperties": False,
@@ -169,6 +172,8 @@ def _sketch_record(ctx: BuildContext, key: str, sketch_id: object):  # type: ign
     if not isinstance(sketch_id, str):
         raise FeatureError(f"特徵 {ctx.feature.name!r} 的參數 {key!r} 必須是草圖特徵 id，目前為 {sketch_id!r}")
     record = ctx.upstream_feature(sketch_id)
+    if record.type == "sketch3d" and key == "path":  # Wave AC: a 3D sketch is a sweep path too
+        return record
     if record.type != _SKETCH_FEATURE_TYPE:
         raise FeatureError(
             f"特徵 {ctx.feature.name!r} 的參數 {key!r}（值 {sketch_id!r}）指向特徵 {record.name!r}"
@@ -212,7 +217,13 @@ def _build_sweep(ctx: BuildContext) -> cadquery.Shape:
     guides = _guide_wires(ctx, {profile_record.id, path_record.id})
     faces = _thin_profile_faces(ctx, profile_record)
     try:
-        path = sketch_to_wire(_upstream_sketch_model(ctx, path_record))
+        if path_record.type == "sketch3d":
+            from shincad.sketch3d.model import Sketch3D
+            from shincad.sketch3d.wire import sketch3d_to_wire
+
+            path = sketch3d_to_wire(Sketch3D.from_dict(path_record.params["sketch"]))
+        else:
+            path = sketch_to_wire(_upstream_sketch_model(ctx, path_record))
     except FeatureError:
         raise
     except Exception as exc:  # noqa: BLE001

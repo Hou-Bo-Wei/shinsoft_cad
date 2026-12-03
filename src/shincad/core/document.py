@@ -30,6 +30,7 @@ from shincad.core import configurations
 from shincad.core.configurations import PartConfigs
 from shincad.core.params import ParameterTable
 from shincad.kernel.inspect import shape_summary
+from shincad.kernel.surfaces import has_surface_bodies, join_bodies, split_surface_bodies
 
 __all__ = ["Document", "FeatureStatus", "Part", "RebuildResult"]
 
@@ -104,6 +105,8 @@ class Part:
         # assigned material (``Material.to_dict()`` snapshot) and a display colour that overrides the material's
         self.material: dict[str, Any] | None = None
         self.color_override: str | None = None
+        #: 外觀 of the part, its bodies and faces (``shincad.core.appearance``); saved with the part
+        self.appearances: list[dict[str, Any]] = []
         #: configurations (設定組態); the live features/params/material above are those of the active one
         self.configs = PartConfigs(self)
         self.shape: cadquery.Shape | None = None
@@ -236,8 +239,17 @@ class Part:
             try:
                 feature_copy = replace(feature, params=copy.deepcopy(feature.params))
                 record = replace(feature, params=copy.deepcopy(feature.params))
+                # surface bodies (曲面) ride along: only surface-aware features see them, the others work on the solids
+                build_shape, carried = current, []
+                if (
+                    current is not None
+                    and feature_type.produces_geometry
+                    and not feature_type.surface_aware
+                    and has_surface_bodies(current)
+                ):
+                    build_shape, carried = split_surface_bodies(current)
                 context = BuildContext(
-                    self.params, feature_copy, current, upstream, make_explainer(index), resolved, traces
+                    self.params, feature_copy, build_shape, upstream, make_explainer(index), resolved, traces
                 )
                 built: Any = feature_type.build(context)
             except FeatureError as exc:
@@ -250,8 +262,8 @@ class Part:
                 if not isinstance(built, cadquery.Shape):
                     fail(index, "特徵未回傳有效的實體")
                     continue
-                traces[feature.id] = (current, built)
-                current = built
+                traces[feature.id] = (build_shape, built)
+                current = join_bodies(built, carried) if carried else built
             elif isinstance(built, dict):
                 resolved[feature.id] = built
             statuses[feature.id] = FeatureStatus(state="ok")
@@ -354,6 +366,7 @@ class Part:
             "rollback": self.rollback,
             **({"material": material} if material is not None else {}),
             **({"color_override": self.color_override} if self.color_override is not None else {}),
+            **({"appearances": copy.deepcopy(self.appearances)} if self.appearances else {}),
             **({"configurations": configs} if configs is not None else {}),
         }
 
@@ -391,6 +404,11 @@ class Part:
             if not isinstance(override, str):
                 raise ValueError(f"part {d['id']!r}: color_override must be a string or null")
             part.color_override = override
+        appearances = d.get("appearances")
+        if appearances is not None:
+            if not isinstance(appearances, list) or not all(isinstance(e, dict) for e in appearances):
+                raise ValueError(f"part {d['id']!r}: appearances must be a list of objects")
+            part.appearances = copy.deepcopy(appearances)
         part._normalize_rollback()
         part.configs.load(d.get("configurations"))
         return part

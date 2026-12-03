@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "shincad"
-BANNED_LAYERS = ["core", "kernel", "sketch", "assembly", "drawing", "llm"]
+BANNED_LAYERS = ["core", "kernel", "sketch", "sketch3d", "assembly", "drawing", "llm"]
 BANNED_MODULES = {"PySide6", "vtk", "vtkmodules"}
 
 

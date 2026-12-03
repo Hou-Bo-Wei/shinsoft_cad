@@ -101,12 +101,26 @@ def build_part(standard: str, size: str, length: float | None, path: str | os.Pa
     elif kind.key == "iso4017":
         builder.extrude("頭部", 0.0, lambda s: _hexagon(s, d["s"]), d["k"])
         builder.extrude("桿部", 0.0, _circle(d["d"] / 2), spec.length or 0.0, down=True)
-    elif kind.key == "iso4032":
+    elif kind.key == "iso4026":
+        builder.extrude("桿部", 0.0, _circle(d["d"] / 2), spec.length or 0.0, down=True)
+        builder.extrude("六角窩", 0.0, lambda s: _hexagon(s, d["s"]), d["t"], down=True, cut=True)
+    elif kind.key in ("iso4032", "iso4035"):
         def nut(sketch: Sketch) -> None:
             _hexagon(sketch, d["s"])
             sketch.add_circle_xy(0.0, 0.0, d["d"] / 2)
 
         builder.extrude("螺帽本體", 0.0, nut, d["m"])
+    elif kind.key == "din127":
+        def spring(sketch: Sketch) -> None:
+            sketch.add_circle_xy(0.0, 0.0, d["d2"] / 2)
+            sketch.add_circle_xy(0.0, 0.0, d["d1"] / 2)
+
+        height = 2.0 * d["s"]
+        builder.extrude("墊圈本體", 0.0, spring, height)
+        gap = max(0.15 * d["s"], 0.15)  # the split of the ring
+        builder.extrude(
+            "開口", 0.0, lambda s: s.add_rectangle(d["d1"] / 2 - 0.5, -gap / 2, d["d2"] / 2 + 0.5, gap / 2), height, cut=True
+        )
     elif kind.key == "iso7089":
         def washer(sketch: Sketch) -> None:
             sketch.add_circle_xy(0.0, 0.0, d["d2"] / 2)

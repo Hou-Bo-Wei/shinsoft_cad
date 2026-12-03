@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shincad.assembly import nested
+from shincad.assembly import asm_features, nested
 from shincad.assembly import poses as P
 from shincad.assembly.explode import explode_offsets
 from shincad.assembly.explode_commands import ANIMATION_FRAMES
@@ -36,13 +36,15 @@ from shincad.assembly.routing_solve import get_routing_result
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.assembly import ai_context
+from shincad.gui.assembly.af_display import AfOverlay
+from shincad.gui.assembly.af_panel import MODE_TITLES, AfPanel
 from shincad.gui.assembly.bom_panel import BomPanel
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, component_items, datum_plane_pick, origin_pick
 from shincad.gui.assembly.display import AssemblyDisplay
 from shincad.gui.assembly.explode_panel import ExplodePanel
 from shincad.gui.assembly.explode_triad import ExplodeTriad
-from shincad.gui.assembly.library_panel import DesignLibraryPanel
+from shincad.gui.assembly.library_panel import STDPART_MIME, DesignLibraryPanel
 from shincad.gui.assembly.mass_dialog import MassPropertiesDialog
 from shincad.gui.assembly.mate_panel import MatePanel
 from shincad.gui.assembly.motion_panel import MotionPanel
@@ -51,16 +53,20 @@ from shincad.gui.assembly.route_panel import RoutePanel
 from shincad.gui.assembly.routing_display import RoutingDisplay
 from shincad.gui.assembly.tree import (
     DATUM_KINDS,
+    KIND_AFEATURE,
     KIND_COMPONENT,
     KIND_CORIGIN,
     KIND_CPLANE,
     KIND_CREF_AXIS,
     KIND_CREF_PLANE,
+    KIND_CURVE,
     KIND_EXPLODE,
     KIND_MATE,
     KIND_ORIGIN,
+    KIND_PATTERN,
     KIND_PLANE,
     KIND_ROUTE,
+    KIND_SUBCOMP,
     KIND_WIRE,
     KIND_XSTEP,
     AssemblyTree,
@@ -118,7 +124,9 @@ class AssemblyWindow(QMainWindow):
         self.viewport = ViewportWidget(self)
         self.display = AssemblyDisplay(self.viewport)
         self.component_datums = ComponentDatumDisplay(self.viewport.scene.renderer)
-        self.display.pose_listeners.append(self.component_datums.set_poses)
+        #: nested id -> (body id, matrix) of the parts inside rigid subassemblies (their reference geometry follows the body)
+        self._nested_alias: dict[str, tuple[str, np.ndarray]] = {}
+        self.display.pose_listeners.append(lambda shown: self.component_datums.set_poses(self._datum_poses(shown)))
         self.explode_triad = ExplodeTriad(self.viewport)
         #: The small arrow of an angle mate's reference direction (the mate form shows it, 「反向」 turns it around).
         self.reference_arrow = ExplodeTriad(self.viewport)
@@ -147,6 +155,8 @@ class AssemblyWindow(QMainWindow):
         self.tree = AssemblyTree(self.controller)
         self.mate_panel = MatePanel(self.controller, self.selection)
         self.explode_panel = ExplodePanel(self.controller, self.selection)
+        self.af_panel = AfPanel(self.controller, self.selection, hit_point=lambda: self.picker.last_hit)
+        self.af_overlay = AfOverlay(self.viewport)
         self.route_panel = RoutePanel(self.controller)
         self.wire_dialog: WireDialog | None = None
         self.motion_panel = MotionPanel(self.controller, self.display)
@@ -166,6 +176,9 @@ class AssemblyWindow(QMainWindow):
         self.task_pane = TaskPane()
         self.task_pane.add_tab("AI 助手", self.chat_panel)
         self.library_panel = DesignLibraryPanel(self.controller, self.selection)
+        self.library_panel.toward_provider = self.toward_viewer
+        self.viewport.setAcceptDrops(True)
+        self.viewport.installEventFilter(self)
         self.task_pane.add_tab("設計庫", self.library_panel)
 
         self._build_layout()
@@ -183,6 +196,7 @@ class AssemblyWindow(QMainWindow):
         self.left_stack.addWidget(self.mate_panel)
         self.left_stack.addWidget(self.route_panel)
         self.left_stack.addWidget(self.explode_panel)
+        self.left_stack.addWidget(self.af_panel)
         self.left_stack.setMinimumWidth(280)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
@@ -225,6 +239,14 @@ class AssemblyWindow(QMainWindow):
         self.move_action = action("移動零組件", "move_component", "在圖形區拖曳浮動的零組件；結合允許的自由度內才會動", self.use_move_tool, checkable=True)
         self.rotate_action = action("旋轉零組件", "rotate_component", "在圖形區拖曳以旋轉浮動的零組件", self.use_rotate_tool, checkable=True)
         self.move_action.setChecked(True)
+        self.cut_action = action("組合件除料", "extrude_cut", "在組合件裡用輪廓切除穿過的零組件（只存在組合件，可選擇傳播到零件）", lambda: self.begin_af("cut"))
+        self.hole_action = action("組合件孔", "hole", "在零組件的平面上打孔，穿過幾個零組件就切幾個", lambda: self.begin_af("hole"))
+        self.pattern_linear_action = action("線性零組件排列", "pattern_linear", "把零組件沿一個（或兩個）方向複製排列", lambda: self.begin_af("linear"))
+        self.pattern_circular_action = action("環狀零組件排列", "pattern_circular", "把零組件繞軸複製排列", lambda: self.begin_af("circular"))
+        self.pattern_feature_action = action("特徵驅動零組件排列", "pattern_linear", "零組件跟著零件上相同的孔排列（例如螺釘跟著孔陣列）", lambda: self.begin_af("feature"))
+        self.mirror_action = action("鏡射零組件", "mirror", "把零組件對稱放到鏡射面的另一側", lambda: self.begin_af("mirror"))
+        self.fastener_action = action("智慧扣件", "hole", "在選取的孔（或孔陣列）裡一次放入螺釘、墊圈與螺帽（設定在右側的設計庫）", self.begin_smart_fasteners)
+        self.curve_action = action("由邊建立曲線", "sweep_boss", "把選取的邊串成一條組合件曲線，可當路徑結合的路徑", self.curve_from_selected_edges)
         self.interference_action = action("干涉檢查", "interference", "找出體積互相重疊的零組件", self.check_interference)
         self.collision_action = action(
             "碰撞偵測", "interference", "拖曳零組件時偵測碰撞：停止在碰撞處，或把碰撞的區域標成紅色", self.toggle_collision, checkable=True
@@ -290,6 +312,12 @@ class AssemblyWindow(QMainWindow):
         for item in (self.insert_action, self.mate_action, self.explode_action, self.motor_action):
             insert_menu.addAction(item)
         insert_menu.addSeparator()
+        for item in (
+            self.cut_action, self.hole_action, self.pattern_linear_action, self.pattern_circular_action,
+            self.pattern_feature_action, self.mirror_action, self.fastener_action, self.curve_action,
+        ):
+            insert_menu.addAction(item)
+        insert_menu.addSeparator()
         self.electrical_menu = insert_menu.addMenu("電氣零件")
         self.electrical_actions: dict[str, QAction] = {}
         for item in BUILTIN_PARTS:
@@ -337,6 +365,15 @@ class AssemblyWindow(QMainWindow):
                 self.interference_action,
                 self.bom_action,
                 self.mass_action,
+                None,
+                self.cut_action,
+                self.hole_action,
+                self.pattern_linear_action,
+                self.pattern_circular_action,
+                self.pattern_feature_action,
+                self.mirror_action,
+                self.fastener_action,
+                self.curve_action,
             ],
         )
         manager.add_tab(
@@ -365,6 +402,10 @@ class AssemblyWindow(QMainWindow):
         self.tree.edit_mate_requested.connect(self.edit_mate)
         self.tree.edit_explode_requested.connect(lambda step_id: self.begin_explode(step_id or None))
         self.tree.animate_explode_requested.connect(self.animate_explode)
+        self.tree.edit_feature_requested.connect(self.edit_af_feature)
+        self.tree.edit_pattern_requested.connect(self.edit_af_pattern)
+        self.af_panel.finished.connect(self._af_finished)
+        self.af_panel.preview_changed.connect(self.af_overlay.set_tool)
         self.explode_panel.finished.connect(self._explode_finished)
         self.explode_panel.preview_changed.connect(self._explode_preview_changed)
         self.explode_panel.triad_changed.connect(self._triad_changed)
@@ -401,6 +442,8 @@ class AssemblyWindow(QMainWindow):
             return "請先完成或取消目前的佈線，再請 AI 助手操作。"
         if self.explode_panel.mode != "idle":
             return "請先完成或取消目前的爆炸視圖，再請 AI 助手操作。"
+        if self.af_panel.mode != "idle":
+            return "請先完成或取消目前的組合件特徵／排列，再請 AI 助手操作。"
         if self.motion_panel.playing:
             return "請先停止動作研究，再請 AI 助手操作。"
         return None
@@ -441,12 +484,14 @@ class AssemblyWindow(QMainWindow):
         self.display.clear_overlaps()
         self._refreshing = True
         try:
-            self.display.sync(shapes, poses)
+            # assembly features cut what is drawn (not what is picked: mates keep the part's own faces)
+            self.display.sync(self._drawn_shapes(assembly, shapes, poses), poses)
             self._sync_explode(render=False)
         finally:
             self._refreshing = False
         self._sync_route_visibility()
         self._sync_datums(shapes)
+        self.af_overlay.sync_curves(assembly, {p.key for p in self.selection.items() if p.kind == "curve"})
         self._refresh_picking(shapes)
         self.routing_display.sync(assembly, get_routing_result(self.controller.document))
         if self._fit_next and self.display.drawn():
@@ -456,6 +501,17 @@ class AssemblyWindow(QMainWindow):
             self.viewport.scene.reset_camera_iso()
         self.viewport.render()
         self._refresh_state()
+
+    @staticmethod
+    def _drawn_shapes(assembly, shapes: dict, poses: dict) -> dict:  # type: ignore[no-untyped-def]
+        """The shapes to draw: the parts with the assembly features cut out of them."""
+        if not assembly.features:
+            return shapes
+        try:
+            return asm_features.effective_shapes(assembly, shapes, poses)
+        except Exception:  # noqa: BLE001  (a broken feature must not blank the view)
+            _logger.exception("assembly features could not be applied")
+            return shapes
 
     def _poses_drawn(self, _shown: dict) -> None:
         """The display moved the components (a drag, the motion study, an explosion): routes follow live.
@@ -479,25 +535,58 @@ class AssemblyWindow(QMainWindow):
         if shapes is None:
             shapes, _ = component_shapes(self.controller.assembly)
         items, shown = self._world_datum_items(shapes)
-        self.picker.refresh(shapes, self.display.shown_poses(), items, shown)
+        curves = {Pick("curve", key=c.id): np.array(c.polyline(), dtype=float) for c in self.controller.assembly.curves}
+        self.picker.refresh(shapes, self.display.shown_poses(), items, shown, curves)
 
     # -- reference geometry ------------------------------------------------------------------------------
 
+    def _datum_owners(self, shapes: dict) -> list[tuple[str, object, str, str]]:
+        """(id, shape, part path, config) of everything that carries reference geometry: the components and the parts of
+        subassemblies (``comp3/comp1``)."""
+        owners: list[tuple[str, object, str, str]] = []
+        assembly = self.controller.assembly
+        for component in assembly.components:
+            shape = shapes.get(component.id)
+            if shape is not None:
+                owners.append((component.id, shape, component.part_path, component.config))
+            if component.suppressed or not component.part_path.lower().endswith(ASSEMBLY_SUFFIX):
+                continue
+            for node in nested.walk(component.id, component.part_path):
+                if node.is_sub:
+                    continue
+                part = shapes.get(node.id)
+                if part is None:
+                    part = library.load(node.part_path, node.config)[0]
+                if part is not None:
+                    owners.append((node.id, part, node.part_path, node.config))
+        return owners
+
+    def _datum_poses(self, shown: dict | None = None) -> dict[str, np.ndarray]:
+        """Shown poses plus those of the parts inside rigid subassemblies (the subassembly's pose times their own)."""
+        shown = dict(self.display.shown_poses() if shown is None else shown)
+        for nested_id, (body, matrix) in self._nested_alias.items():
+            if nested_id not in shown and body in shown:
+                shown[nested_id] = shown[body] @ matrix
+        return shown
+
     def _sync_datums(self, shapes: dict) -> None:
         entries: dict[str, tuple[object, list[DatumItem]]] = {}
-        for component in self.controller.assembly.components:
-            shape = shapes.get(component.id)
-            if shape is None:
-                continue
-            datums = library.datums(component.part_path)
+        keep: set[str] = set()
+        self._nested_alias = dict(nested.alias_matrices(self.controller.assembly))
+        for cid, shape, part_path, config in self._datum_owners(shapes):
+            datums = library.datums(part_path, config)
             key = (id(shape), datums)
-            cached = self._datum_cache.get(component.id)
+            cached = self._datum_cache.get(cid)
             if cached is None or cached[0] != key:
-                cached = (key, component_items(component.id, shape, datums))
-                self._datum_cache[component.id] = cached
-            entries[component.id] = cached
+                cached = (key, component_items(cid, shape, datums))
+                self._datum_cache[cid] = cached
+            entries[cid] = cached
+            keep.add(cid)
+        for cid in list(self._datum_cache):
+            if cid not in keep:
+                del self._datum_cache[cid]
         self.component_datums.sync(entries)
-        self.component_datums.set_poses(self.display.shown_poses())
+        self.component_datums.set_poses(self._datum_poses())
 
     def _world_datum_items(self, shapes: dict) -> tuple[list[DatumItem], set[Pick]]:
         """Every selectable piece of reference geometry in world coordinates, and which of them are drawn now."""
@@ -515,9 +604,9 @@ class AssemblyWindow(QMainWindow):
         items.append(origin)
         if datum.is_visible("origin"):
             shown.add(origin.pick)
-        poses = self.display.shown_poses()
+        poses = self._datum_poses()
         for cid, (_key, local) in self._datum_cache.items():
-            if cid not in poses or shapes.get(cid) is None:
+            if cid not in poses:
                 continue
             for item in local:
                 moved = item.moved(poses[cid])
@@ -660,7 +749,10 @@ class AssemblyWindow(QMainWindow):
             self._sync_explode()
 
     def _busy_forms(self) -> bool:
-        return self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.explode_panel.mode != "idle"
+        return (
+            self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.explode_panel.mode != "idle"
+            or self.af_panel.mode != "idle"
+        )
 
     # -- the tree as a fly-out while a PropertyManager form is open ----------------------------------------
 
@@ -685,8 +777,13 @@ class AssemblyWindow(QMainWindow):
         self.redo_action.setEnabled(controller.session.can_redo and not locked)
         status = controller.status
         count = len(controller.assembly.components)
-        busy = self.mate_panel.mode != "idle" or self.route_panel.mode != "idle" or self.explode_panel.mode != "idle" or locked
+        busy = self._busy_forms() or locked
         self.mate_action.setEnabled(count >= 2 and not busy)
+        for widget in (self.cut_action, self.hole_action, self.pattern_linear_action, self.pattern_circular_action,
+                       self.pattern_feature_action, self.mirror_action):
+            widget.setEnabled(count >= 1 and not busy)
+        self.fastener_action.setEnabled(count >= 1 and not busy)
+        self.curve_action.setEnabled(count >= 1 and not busy)
         stepped = not controller.assembly.explode.is_empty()
         exploded = stepped and controller.assembly.explode.active
         self.explode_action.setEnabled(count >= 1 and not busy)
@@ -724,6 +821,10 @@ class AssemblyWindow(QMainWindow):
     def _pick_of_tree(kind: str, value: str) -> Pick | None:
         if kind == KIND_COMPONENT:
             return Pick("component", key=value)
+        if kind == KIND_SUBCOMP:
+            return Pick("component", key=value) if nested.is_nested(value) else None
+        if kind == KIND_CURVE:
+            return Pick("curve", key=value)
         if kind == KIND_ORIGIN:
             return Pick("origin", key="")
         if kind == KIND_PLANE:
@@ -741,7 +842,9 @@ class AssemblyWindow(QMainWindow):
     @staticmethod
     def _tree_key_of(pick: Pick) -> tuple[str, str] | None:
         if pick.kind == "component":
-            return KIND_COMPONENT, pick.key
+            return (KIND_SUBCOMP, pick.key) if nested.is_nested(pick.key) else (KIND_COMPONENT, pick.key)
+        if pick.kind == "curve":
+            return KIND_CURVE, pick.key
         if pick.kind == "origin":
             return (KIND_CORIGIN, pick.key) if pick.key else (KIND_ORIGIN, "")
         if pick.kind == "datum_plane":
@@ -756,7 +859,7 @@ class AssemblyWindow(QMainWindow):
         pick = self._pick_of_tree(kind, value)
         if pick is not None:
             # while a form collects picks, the tree adds to the selection (like Ctrl＋click in the view)
-            if self.mate_panel.mode == "new" or self.explode_panel.mode == "open":
+            if self.mate_panel.mode == "new" or self.explode_panel.mode == "open" or self.af_panel.mode in ("cut", "hole", "linear", "circular", "feature", "mirror"):
                 self.selection.toggle(pick)
             else:
                 self.selection.set([pick])
@@ -768,7 +871,7 @@ class AssemblyWindow(QMainWindow):
     def _selection_changed(self) -> None:
         picks = self.selection.items()
         topology = [p for p in picks if p.kind in ("face", "edge", "vertex")]
-        datums = [p for p in picks if p.kind in ("datum_plane", "origin", "ref_plane", "ref_axis")]
+        datums = [p for p in picks if p.kind in ("datum_plane", "origin", "ref_plane", "ref_axis", "curve")]
         if datums and (key := self._tree_key_of(datums[-1])) is not None:
             self.tree.select_item(*key)
         elif topology:
@@ -930,6 +1033,124 @@ class AssemblyWindow(QMainWindow):
             self.selection.clear()
         self.refresh()
 
+    # -- assembly features, component patterns, smart fasteners, curves (Wave AF) ----------------------------------
+
+    def begin_af(self, mode: str) -> None:
+        """組合件除料／孔 or a component pattern: the PropertyManager reads what is selected, then ✓."""
+        if self._busy_forms() or self.controller.locked or not self.controller.assembly.components:
+            return
+        self._open_af_panel()
+        self.af_panel.open_new(mode)
+        self.statusBar().showMessage(MODE_TITLES[mode] + "：" + self.af_panel.prompt.text(), 8000)
+        self._refresh_state()
+
+    def edit_af_feature(self, feature_id: str) -> None:
+        if self._busy_forms() or self.controller.locked:
+            return
+        self._open_af_panel()
+        self.af_panel.open_edit_feature(feature_id)
+        self._refresh_state()
+
+    def edit_af_pattern(self, pattern_id: str) -> None:
+        if self._busy_forms() or self.controller.locked:
+            return
+        self._open_af_panel()
+        self.af_panel.open_edit_pattern(pattern_id)
+        self._refresh_state()
+
+    def _open_af_panel(self) -> None:
+        self._tree_to_flyout()
+        self.left_stack.setCurrentWidget(self.af_panel)
+        self.picker.drag_enabled = False
+        self.picker.additive = True
+        self.confirmation_corner.set_open(True)
+
+    def _af_finished(self, accepted: bool) -> None:
+        self._tree_from_flyout()
+        self.picker.drag_enabled = True
+        self.picker.additive = False
+        self.confirmation_corner.set_open(False)
+        self.af_overlay.set_tool(None)
+        self.selection.clear()
+        self.refresh()
+
+    def toward_viewer(self) -> list[float] | None:
+        """The direction from the model towards the camera (what 智慧扣件 and a drop on a hole use to pick the head side)."""
+        camera = self.viewport.scene.renderer.GetActiveCamera()
+        vector = np.array(camera.GetPosition(), dtype=float) - np.array(camera.GetFocalPoint(), dtype=float)
+        norm = float(np.linalg.norm(vector))
+        return None if norm < 1e-9 else [float(v) for v in vector / norm]
+
+    def begin_smart_fasteners(self) -> None:
+        """智慧扣件: the options live on the 設計庫 page; open it, and fill the selected hole when there is one."""
+        self.task_pane.expand("設計庫")
+        hole, _stop = self.library_panel.fastener_picks()
+        if hole is None:
+            self.statusBar().showMessage("智慧扣件：先在圖形區選一個孔（圓柱面），設定好選項後按「智慧扣件」", 8000)
+            return
+        self.library_panel.smart_fasteners()
+
+    def curve_from_selected_edges(self) -> bool:
+        """由邊建立曲線: the selected edges become one 3D curve of the assembly (a path for 路徑結合)."""
+        edges = []
+        for pick in self.selection.items():
+            if pick.kind == "edge" and pick.key:
+                component_id, index = nested.locate(self.controller.assembly, pick.key, "edge", pick.index)
+                edges.append({"component": component_id, "index": index})
+        if not edges:
+            self.statusBar().showMessage("請先在圖形區選取要串成曲線的邊", 6000)
+            return False
+        result = self.controller.execute("assembly_curve_from_edges", {"edges": edges}, report=True)
+        if result.ok:
+            self.selection.clear()
+            self.statusBar().showMessage(f"已建立曲線「{result.data['name']}」，可在結合的路徑選它", 6000)
+        return result.ok
+
+    def drop_standard_part(self, params: dict, x: float, y_top: float) -> bool:
+        """A standard part dropped on the view at pixel (x, y_top) (from the 設計庫): onto a hole it is inserted and mated."""
+        pick = self.picker.pick_at(x, y_top)
+        if pick is None or pick.kind != "face" or not pick.key:
+            self.statusBar().showMessage("請把標準件拖到孔的圓柱面上", 6000)
+            return False
+        return self.drop_standard_part_on(params, pick)
+
+    def drop_standard_part_on(self, params: dict, pick: Pick) -> bool:
+        from shincad.kernel.topology import list_faces
+
+        assembly = self.controller.assembly
+        component_id, index = nested.locate(assembly, pick.key, "face", pick.index)
+        try:
+            record = nested.component_record(assembly, component_id)
+            faces = list_faces(library.load(record.part_path, record.config)[0])
+            cylinder = faces[index].surface_type == "cylinder"
+        except (KeyError, IndexError, TypeError):
+            cylinder = False
+        if not cylinder:
+            self.statusBar().showMessage("請把標準件拖到孔的圓柱面上", 6000)
+            return False
+        return self.library_panel.drop_on_hole(params, {"component": component_id, "index": index}, self.toward_viewer())
+
+    def eventFilter(self, watched, event) -> bool:  # type: ignore[no-untyped-def]
+        """Standard parts dragged from the 設計庫 onto the view."""
+        from PySide6.QtCore import QEvent
+
+        if watched is self.viewport and event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            data = event.mimeData()
+            if data.hasFormat(STDPART_MIME):
+                if event.type() == QEvent.Type.Drop:
+                    import json
+
+                    try:
+                        params = json.loads(bytes(data.data(STDPART_MIME)).decode("utf-8"))
+                    except ValueError:
+                        params = {}
+                    point = event.position()
+                    if params and not self._busy_forms():
+                        self.drop_standard_part(params, float(point.x()), float(point.y()))
+                event.acceptProposedAction()
+                return True
+        return super().eventFilter(watched, event)
+
     # -- electrical routing -------------------------------------------------------------------------------
 
     def begin_route(self, mode: str = "orthogonal") -> None:
@@ -973,6 +1194,8 @@ class AssemblyWindow(QMainWindow):
             self.route_panel.accept()
         elif self.explode_panel.mode != "idle":
             self.explode_panel.accept()
+        elif self.af_panel.mode != "idle":
+            self.af_panel.accept()
         else:
             self.mate_panel.accept()
 
@@ -981,6 +1204,8 @@ class AssemblyWindow(QMainWindow):
             self.route_panel.cancel()
         elif self.explode_panel.mode != "idle":
             self.explode_panel.cancel()
+        elif self.af_panel.mode != "idle":
+            self.af_panel.cancel()
         else:
             self.mate_panel.cancel()
 
@@ -1165,6 +1390,12 @@ class AssemblyWindow(QMainWindow):
             self.controller.execute("route_delete", {"route_id": value})
         elif kind == KIND_WIRE:
             self.controller.execute("wire_delete", {"wire_id": value})
+        elif kind == KIND_AFEATURE:
+            self.controller.execute("assembly_feature_delete", {"feature_id": value})
+        elif kind == KIND_PATTERN:
+            self.controller.execute("component_pattern_delete", {"pattern_id": value})
+        elif kind == KIND_CURVE:
+            self.controller.execute("assembly_curve_delete", {"curve_id": value})
 
     def rebuild(self) -> None:
         """重新計算: reload part files and solve again."""
@@ -1191,6 +1422,13 @@ class AssemblyWindow(QMainWindow):
         self.last_interferences = found
         self.display.show_overlaps([f.shape for f in found if f.shape is not None])
         names = {c.id: c.name for c in assembly.components}
+        for f in found:  # parts of a flexible subassembly are named by their own ids (comp3/comp1)
+            for cid in (f.first, f.second):
+                if cid not in names:
+                    try:
+                        names[cid] = nested.component_record(assembly, cid).name
+                    except KeyError:
+                        names[cid] = cid
         if found:
             lines = [f"「{names[f.first]}」與「{names[f.second]}」：干涉體積 {f.volume:.3f} mm³" for f in found]
             self.statusBar().showMessage(f"發現 {len(found)} 組干涉", 8000)

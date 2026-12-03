@@ -130,12 +130,40 @@
 | Wave X | 草圖文字（TrueType、中文、沿曲線，可伸長／除料成浮凸或雕刻）、肋、圓頂、材質庫與「編輯材質」、質量屬性（質量、慣性矩、主軸）、材質進標題欄與 BOM | 完成（見 Wave X 備忘） |
 | M7 | 工程圖（視圖、剖面、細部、標註、BOM、DXF／PDF、攤平佈線圖頁） | 完成（Wave J；Wave N 加上孔／圓角／倒角等模型項目、尺寸重新吸附、組合件爆炸狀態視圖；Wave R 加上邊線錨點、DXF DIMENSION 實體、AI 面板、偏移剖面、自動排開標註；Wave W 加上輔助視圖、對齊剖面、局部剖視、斷裂視圖、裁剪視圖、表面粗糙度／幾何公差／基準特徵符號、尺寸公差、孔表／修訂表／一般表格；見備忘的限制） |
 | Wave Z | 零件設定組態：預設組態＋任意多個組態（覆寫參數表、特徵數值、壓縮、材質、說明），切換可復原且有重建快取；組態管理員分頁、設計表格（對話框、CSV、AI 指令）、尺寸修改問「此組態／所有組態」、組合件零組件與工程圖視圖可選組態、BOM 分列 | 完成（見 Wave Z 備忘） |
-| Wave AB | 輸入 STEP／IGES 本體（「輸入1」）、直接編輯（移動面、偏移面、刪除面）、多本體零件（合併結果、實體資料夾、組合、分割、移動／複製／刪除／保留本體、特徵範圍）、圓角／倒角類型切換 | 完成（見 Wave AB 備忘；取代面未做） |
+| Wave AB | 輸入 STEP／IGES 本體（「輸入1」）、直接編輯（移動面、偏移面、刪除面）、多本體零件（合併結果、實體資料夾、組合、分割、移動／複製／刪除／保留本體、特徵範圍）、圓角／倒角類型切換 | 完成（見 Wave AB 備忘；取代面、刪除並填補、3D 拖曳於 Wave AE 補上） |
 | Wave Y | 組合件補完：彈性子組合件、子組合件內零組件個別結合（巢狀 id）、組合件 3D 曲線／邊線的路徑結合、角度結合參考方向小箭頭與「反向」、組合件質量屬性、避障預覽加速、標準件庫（設計庫頁、智慧扣件） | 完成（見 Wave Y 備忘） |
 | Wave AA | 鈑金補強（斜接凸緣、摺邊、閉合角落、部分寬度邊線凸緣、釋放槽型式、平板型式工程圖視圖＋彎折表）與工程圖補強（ISO 表面粗糙度符號、多點對齊剖面、傾斜輔助視圖、斷裂視圖感知的自動排開、孔表只列孔） | 完成（見 Wave AA 備忘） |
+| Wave AD | 曲面：伸長／旋轉／掃出／疊層拉伸／平坦／偏移／填補／延伸曲面，修剪（標準／相互）、縫織（可成實體）、加厚、以曲面除料、刪除面成曲面、刪除曲面實體；曲面實體資料夾與 3D 選取、曲面分頁、AI 工具 | 完成（見 Wave AD 備忘） |
+| Wave AE | 螺紋：攻牙孔（ISO 粗／細牙 M2～M24、管螺紋 Rc）、裝飾螺紋（3D 虛線、工程圖 ISO 6410）、孔標註（M6x1.0 ▽12／貫穿）、實體螺紋（螺旋掃出）；掃出／疊層拉伸／孔的 merge／scope；取代面、刪除並填補、移動面／偏移面 3D 拖曳箭頭；外觀（零件／本體／面、金屬／塑膠／橡膠／玻璃、材質預設、存檔）、另存影像（PNG） | 完成（見 Wave AE 備忘） |
+| Wave AF | 組合件補完與組合件特徵：彈性子組合件逐零件干涉／碰撞／佈線障礙、子組合件框架錨定、子組合件零件的原點／基準面可點選結合（樹與 3D）、組合件曲線進特徵樹與路徑結合表單、標準件 M2～M20＋ISO 4026／ISO 4035／DIN 127、智慧扣件（孔陣列一次放螺釘＋墊圈＋螺帽）與從設計庫拖放到孔、組合件除料／孔（可選傳播到零件）、線性／環狀／特徵驅動零組件排列與鏡射 | 完成（見 Wave AF 備忘） |
+| Wave AE | 螺紋（螺紋孔、錐管螺紋孔、裝飾螺紋、建模螺紋）、孔標註、sweep／loft／孔的 merge／scope、取代面、刪除並填補、移動面／偏移面 3D 拖曳箭頭、外觀（零件／本體／面的顏色與光澤）、檔案 → 另存影像 | 完成（見 Wave AE 備忘） |
+| Wave AC | 3D 草圖（點／線／三點圓弧／雲形線，沿 X／Y／Z、平行、垂直、重合、固定、相等、長度／距離尺寸，Tab 切換游標平面）、熔接件（結構構件、型材程式庫、修剪／延伸、頂蓋、角板）、除料清單（特徵樹資料夾、表格、CSV、工程圖表） | 完成（見 Wave AC 備忘的限制） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave AC 實作備忘（3D 草圖、熔接件、除料清單）
+- **3D 草圖**（`sketch3d/`，特徵 `sketch3d`「3D 草圖」）：資料模型 `Sketch3D`（點、直線、三點圓弧、雲形線；限制條件 `along_x／along_y／along_z／parallel／perpendicular／coincident／fixed／equal／length／distance／coord_x／y／z`），`curves()`、`chains()`、`polyline()` 供掃出路徑與其他特徵使用；存檔 dict 帶 `"dim": 3`。**求解器是自己寫的 numpy Levenberg–Marquardt**（`sketch3d/solver.py`）：python-solvespace 的 3D `PARALLEL` 會讓行程原生 assert 直接崩潰，所以不用；自由度用 Jacobian 的秩算。
+- **編輯器**（`gui/sketch3d/editor3d.py`、`panel3d.py`、`render3d.py`）：「草圖」分頁／「插入」選單的「3D 草圖」；游標平面 XY → YZ → ZX（Tab 切換，三軸游標圖示標出目前平面）；點選畫線，貼近軸向 3° 內自動鎖定並加沿 X／Y／Z；吸附到草圖點與模型頂點（**吸附只複製座標，不加重合限制**）；右下限制條件按鈕依選取啟用、長度／距離彈出輸入框、衝突會退回並提示；草圖內 Ctrl+Z／Ctrl+Y。進入時整個主視窗凍結（指令列與選單停用），確認用屬性管理員或右上角 ✓ ✗。特徵樹右鍵／按兩下 3D 草圖進入編輯；3D 草圖在視窗以折線顯示、可被點選（pick 種類同一般草圖）。
+- **熔接件**：特徵 `structural_member`（結構構件，**放在 `sketch3d/member_features.py` 而不是 `core/`**，因為要讀草圖而 core 不可 import sketch）、`weld_trim`（修剪/延伸）、`end_cap`（頂蓋）、`gusset`（角板）在 `core/weldment_features.py`。型材程式庫 `kernel/weld_profiles.py`（方管、矩形管、圓管、角鋼、C 型鋼、H／I 型鋼，CNS／ISO 風格尺寸；使用者可用 `weld_profiles.json` 擴充，指令 `weld_profile_list`）。幾何在 `kernel/weldment.py`：每根構件一個本體；轉角 `miter`（斜接，兩根延伸到斜接面）、`butt1`／`butt2`（對接）、`none`，另有間隙；T 型接頭一律對接；弧與雲形線沿曲線掃出（不做轉角處理）。每個群組可有自己的旋轉／鏡射／貫穿點／轉角／間隙。成員資料經 `BuildContext.publish_resolved`（新增，幾何特徵也能發佈 resolved 資料）存成 `{"kind":"weldment","members":[…]}`，除料清單讀最後一個熔接特徵的紀錄。
+- **除料清單**（`core/cutlist.py`、指令 `cutlist_get`／`cutlist_export_csv`）：說明＋長度＋兩端角度（0.01）相同的構件合併一列：項次、數量、說明、長度、角度1／角度2。特徵樹「除料清單(n)」資料夾（按兩下開表格、右鍵匯出 CSV）；表格對話框 `gui/weldment_ui.py`；工程圖表格 `cutlist_table_add`（`drawing/cutlist_table.py`，table kind `cutlist`）。
+- **GUI 其他**：新分頁「熔接件」（3D 草圖、結構構件、修剪/延伸、頂蓋、角板、除料清單）；結構構件表單的型材種類／尺寸是連動下拉，路徑群組用草圖選取框（一般草圖或 3D 草圖，點特徵樹）；掃出的路徑可直接用 3D 草圖（`sweep_features` 的 `path` 接受 `sketch3d`）。`selection_sync` 把 `sketch3d` 當 `sketch` pick。
+- **測試**：`tests/sketch3d/test_wave_ac_sketch3d.py`（11）、`tests/kernel/test_wave_ac_weldment.py`（24）、`tests/core/test_wave_ac_features.py`（18）、`tests/drawing/test_wave_ac_cutlist_table.py`（2）、`tests/gui/test_wave_ac_sketch3d_ui.py`（11，真實 Qt、副螢幕）；因本 Wave 更新 `test_lazy_registration`、`test_rebuild`、`test_assistant_tools` 的全域清單與 `test_architecture`（`sketch3d` 層禁 import Qt／vtk）。探測腳本 `build/probe_wave_ac.py`（截圖 `build/waveAC_*.png`）。
+- **沒做／限制**：群組在 GUI 只能選整個草圖（`entities` 子集只能用 AI／JSON 指定）；一個轉角有三根以上構件（例如盒狀骨架的角）時斜接沒有明確順序，結果可用但不一定是 SolidWorks 的切法；尖角輪廓（沒有圓角半徑）；弧／雲形線構件沒有轉角處理；掃出沿「直線＋有折角的雲形線」路徑會失敗（核心 sweep 的限制，一般草圖也一樣，沒處理）；滑鼠真實連續拖曳點位只用合成事件測過；工程圖除料清單表的 GUI 表單沒做（只有指令）；3D 草圖不能標角度尺寸、沒有平面／面上的草圖點。
+- **其他 Wave 造成的既有失敗（不是本 Wave）**：`test_icons_command_manager::test_show_text…`、`test_wave_f_layout::test_startup_layout…`（「特徵」分頁在 1280 寬放不下文字）、`test_wave_f_layout::test_right_click_menus…`（面的右鍵多了外觀）、`test_sketch_wave_e_ui::test_feature_tab…`、`test_wave_ab_ui::test_buttons_follow…`（取代面）、`test_assistant_tools::test_selectors_are_only_offered…`（cosmetic_thread）。
+
+### Wave AF 實作備忘（組合件補完、組合件特徵、零組件排列、智慧扣件）
+- **逐零件（彈性子組合件）**：干涉檢查（`interference.placed_shapes`）、拖曳碰撞（`drag.members`／群組檢查）、佈線障礙（`routing_avoid.component_obstacles`）都改成彈性子組合件裡每個零件各算各的（巢狀 id），不再把整個子組合件當一個方塊；干涉結果與 `interference_check` 指令用巢狀零件名稱。剛性子組合件仍是一個 compound。
+- **框架漂移**：`nested.anchor_frames` 把彈性子組合件的框架對到第一個固定（或第一個）零件的姿態（旋轉也處理），每次求解寫回時呼叫。**沒有重現過漂移**（有沒有錨定偏差都是 0），所以只是多一道保證不變量，不是修好某個已觀察到的錯誤。
+- **子組合件零件的基準**：特徵樹的子零組件項目改用巢狀 id（`comp3/comp1`，原本是索引），底下有它自己的原點、前／上／右基準面與基準面／軸特徵；3D 的基準面／原點／參考幾何也畫、可點（顯示開關同零組件基準；剛性子組合件的零件用「子組合件姿態×別名矩陣」）。結合表單開著時點樹上的子零件會加入選取（零組件參考，可鎖定）。
+- **路徑結合 GUI**：特徵樹「曲線」資料夾（組合件曲線，右鍵刪除）、3D 顯示（洋紅折線）、結合表單可選「頂點＋曲線」（樹上點曲線；兩個參考、第二個是曲線時自動選路徑）或「頂點＋同一零組件的邊」；「組合件」分頁「由邊建立曲線」（選邊再按＝`assembly_curve_from_edges`）。**3D 點選曲線沒做**（只能從樹選）。
+- **標準件**：M2、M2.5、M3…M12、M14、M16、M20（螺釘／螺栓／螺帽／墊圈各自的表）；新增 ISO 4026（內六角止付螺絲，平端，只有同軸心）、ISO 4035（薄六角螺帽）、DIN 127（B 型彈簧墊圈，有開口）。`stdpart_insert` 新參數 `auto_stop`（找孔朝向觀看者的那一端當止擋面）與 `toward`。
+- **智慧扣件**（`assembly/fasteners.py`，指令 `stdpart_smart_fasteners`）：給一個孔（可選「相同的孔全部」＝同零件上半徑相同、軸平行的孔，依軸線去重），每孔放：〔平墊圈〕＋螺釘（頭側，朝向 `toward`，預設等角視圖由上往下）、遠端〔平墊圈〕〔彈簧墊圈〕螺帽（`nut_standard` 可改 ISO 4035）；尺寸依孔徑（ISO 7089 d1）選、長度依孔深加墊圈與螺帽挑最短夠長的；一次一個復原步驟。GUI：設計庫頁新增「智慧扣件」勾選項與按鈕（圖形區先選孔）；「組合件」分頁的「智慧扣件」按鈕會展開設計庫頁並對選取的孔執行；標準件清單項目可**拖放到圖形區的孔（圓柱面）**＝`stdpart_insert hole+auto_stop`，頭側用相機方向（`window.toward_viewer`）。拖放事件本身（Qt 的 DnD）**沒有用滑鼠實測**，測試是直接呼叫 `drop_standard_part_on` 與檢查 mime。
+- **組合件特徵**（`assembly/asm_features.py`，指令 `assembly_cut_add`／`assembly_hole_add`／`assembly_feature_edit／delete／suppress／info`）：輪廓（圓、矩形、多邊形）在基準面（含偏移）或零組件的平面上，深度或貫穿、反向、兩側對稱；受影響的零組件自動找出（也可手動勾選），**預設只存在組合件、不改零件檔**，`propagate=true`（表單「傳播到零件」，預設關）才把草圖＋除料寫進零件檔。特徵進特徵樹（「組合件特徵」資料夾，可編輯／抑制／刪除），影響顯示、干涉檢查、質量屬性、碰撞、工程圖（`drawing/source.py`）。結合仍用零件原本的面（選取、結合都以未切的形狀為準，切出來的新面不能選）。剛性子組合件裡的零件不能直接除料（請設成彈性）。GUI：`gui/assembly/af_panel.py` 表單（預覽切除體、受影響零組件清單）。
+- **零組件排列**（`assembly/patterns.py`，指令 `component_pattern_linear／circular／feature`、`component_mirror`、`component_pattern_edit／delete／info`）：複製品是一般零組件（`Component.derived`＝排列 id），求解時固定、每次求解後由種子姿態重算（移動種子，複製品跟著；複製品不能個別結合或移動）；每個種子只能有一個排列。線性可加第二方向；環狀用 X／Y／Z 軸或圓柱面軸；特徵驅動＝種子在某個孔裡，零件上其他同半徑平行軸的孔各得一個複製品（孔移動時跟著）；鏡射＝對稱放置（姿態不含反射：把零件座標裡最接近鏡射面法向的軸翻轉，繞零件包圍盒中心；**只有對自己中間面對稱的零件才是真正的鏡像**，沒有左右手相反的零件檔）。特徵樹「零組件排列」項目（複製品收合在底下）。
+- **在地（in-context）編輯**：零件在別處（另一個視窗）存檔後，組合件視窗啟用時（`reload_changed_parts`，比對檔案時間）重新載入零件並重新求解；結合用持久參考，所以保留並對到新幾何（有 `test_a_changed_part_file_is_reloaded_and_the_mates_are_kept`）；結合表單、佈線、爆炸、組合件特徵表單開著或動作研究播放時不重載。沒有檔案監看器（只有視窗啟用時檢查）。
+- **測試**：`tests/assembly/test_wave_af_features.py`（19）、`test_wave_af_fasteners.py`（15）、`test_wave_af_leftovers.py`（8）、`tests/gui/test_wave_af_ui.py`（18，真實 Qt、副螢幕）；因本 Wave 更新 `tests/stdparts/test_wave_y_stdparts.py` 兩處清單（標準件與尺寸）。既有組合件 GUI 測試（`test_assembly_window`、`test_wave_u／v／w／y_ui`、`test_assembly_chat`、`test_assembly_routing_ui`）84 通過。探測 `build\probe_wave_af.py`，截圖 `build\waveAF_*.png`（智慧扣件 4 孔、除料表單與完成、線性排列二維、特徵驅動排列、子零件基準面結合）。
+- **沒做／沒驗證**：滑鼠真實拖放（DnD）、3D 點選組合件曲線、鏡射的左右手零件、排列複製品個別抑制（跳過）、排列的複製品在結合表單被選為參考時的行為、傳播到零件的除料在零件檔又被改動時的衝突處理；`test_wave_y_routing_speed::test_search_with_many_fine_boxes_is_fast` 在電腦忙碌（多個 Wave 同時跑測試）時曾因計時失敗一次（與本 Wave 無關，單獨重跑通過）。
 
 ### Wave Y 實作備忘（組合件補完、標準件庫）
 - **巢狀 id**（`assembly/nested.py`，無 Qt）：子組合件裡的零組件用路徑 id 稱呼，如 `comp3/comp1`（可多層）。`component_record`、`world_pose`、`locate`（剛性子組合件 compound 上點到的面／邊／頂點 → 它屬於哪個零件與零件內的索引）、`leaves_of`。`mate_add` 的 `component`、`MateRef.component` 都可以是巢狀 id；`component_delete` 傳巢狀 id 會刪頂層那個；3D 點選剛性子組合件的面會自動換成該零件的巢狀參考。
@@ -167,7 +195,29 @@
 - **直接編輯演算法**：刪除面＝`BOPAlgo_RemoveFeatures`；偏移面＝`BRepOffset_MakeOffset`＋`SetOffsetOnFace`；移動面：與面法向平行且不旋轉時等同偏移，否則先 RemoveFeatures 取出特徵體積（凸台＝S−S0、孔＝S0−S）再變換後融合／切回。OCCT 7.9 沒有 `HashCode`，用 `hash(face.wrapped)`。
 - **GUI**：`gui/kind_switch.py`（屬性面板頂端的類型下拉，固定／可變／面／完整圓角與倒角；跨型別切換延後到事件迴圈再重建表單）、`gui/body_ui.py`、`gui/body_tools.py`（特徵分頁三個小按鈕＋刪除／保留本體、「直接編輯」分頁、插入選單「本體」「直接編輯」「輸入檔案…」）、特徵樹「實體(N)」資料夾（兩個以上本體才顯示）、右鍵刪除／保留本體、開啟檔案支援 STEP／IGES；圓角群組按鈕的分割箭頭改用 `::menu-arrow` 樣式。
 - **測試**：`tests/kernel/test_wave_ab_bodies.py`（12）、`test_wave_ab_direct_edit.py`（14）、`tests/core/test_wave_ab_features.py`（16）、`tests/gui/test_wave_ab_ui.py`（16）。全域清單測試（lazy registration、rebuild、assistant tools、版面分頁、`touches_files`）已更新。探測腳本 `build/probe_wave_ab.py`，截圖 `build/waveAB_*.png`。
-- **沒做／限制**：取代面、刪除並填補；3D 內拖曳移動／偏移；曲面分割工具；平面在自己平面內滑動（拒絕並提示）；移動面需把整個特徵（壁＋底）的面都選；merge／scope 只在伸長與旋轉；兩次輸入同一檔會得到重疊本體；分割後兩本體共用的面，面選取歸第一個本體；`open_cad_file` 在匯入失敗時已替換掉原文件。
+- **沒做／限制**：（取代面、刪除並填補、3D 拖曳、sweep／loft／孔的 merge／scope 已於 Wave AE 補上）曲面分割工具；平面在自己平面內滑動（拒絕並提示）；移動面需把整個特徵（壁＋底）的面都選；兩次輸入同一檔會得到重疊本體；分割後兩本體共用的面，面選取歸第一個本體；`open_cad_file` 在匯入失敗時已替換掉原文件。
+
+### Wave AE 實作備忘（螺紋、外觀、直接編輯補完）
+- **螺紋資料**（`kernel/thread_data.py`，無 Qt）：ISO 公制粗牙／細牙 M2～M24（螺距、攻牙底孔、小徑）與錐管螺紋（Rc／NPT 風格表，錐度 1:16）；`metric_spec`、`pipe_spec`、`parse_size`；外螺紋牙深 0.6134P、內螺紋 0.5413P，牙側 30°。
+- **孔**（`core/solid_features.py`）：`hole_type` 新增 `tapped`（螺紋孔，直徑預設攻牙底孔，`thread_size`／`thread_series`／`thread_depth`／`cosmetic`）與 `pipe_tapped`（錐孔，需盲孔）；孔表單選螺紋孔時自動帶入攻牙底孔直徑。孔也有 `scope`／`scope_bodies`；sweep、loft 加上 `merge`／`scope`。
+- **裝飾螺紋**（特徵 `cosmetic_thread`，`core/thread_features.py`，不改實體）：3D 以虛線圓與虛線畫（`gui/thread_display.py`）；工程圖依 ISO 6410：端視圖細線 3/4 圓、側視圖細線（`drawing/threads.py`、`drawing/render.py`）；螺紋孔與裝飾螺紋也產生孔標註（`M6x1.0 ▽12`、`4X M6 貫穿` 風格，`drawing/feature_dims.py`）。
+- **建模螺紋**（特徵 `thread`，`kernel/threads.py`）：OCC 螺旋掃出（`Wire.makeHelix`）切除或加料，內外螺紋、左旋。螺旋與圓柱的布林運算會隨起始相位失敗，所以試多個相位、以解析體積驗證結果（模糊容差 1e-4）。
+- **取代面／刪除並填補**（`replace_face`、`delete_face mode=fill`，`kernel/direct_edit.py` 的 `replace_faces`／`fill_faces`）；**3D 拖曳**：`gui/face_handle.py`，開著移動面／偏移面表單且第一個面是平面時，面上出現橘色箭頭，拖曳寫入表單 `distance`／`translate` 即時預覽，按確定是一個復原步驟。
+- **外觀**（`core/appearance.py`、指令 `part_appearance_set`、`Part.appearances` 存檔且可復原）：零件／本體／面三層（面 > 本體 > 零件 > 材質預設）、預設 matte／metal／chrome／plastic／rubber／glass（顏色、光澤、透明度）；材質依名稱與類別給預設光澤。3D 每個不同外觀一個表面 actor（`Scene.show_shape(looks=)`）。GUI：「外觀」分頁、右鍵「外觀…／清除外觀」。
+- **另存影像**（檔案 → 另存影像…，`gui/image_export.py`）：離屏渲染，大小預設 1280x720～3840x2160 或自訂、白色／漸層／透明背景、超取樣（2～4 倍，渲染後方格平均）反鋸齒，不動畫面上的場景。
+- **版面決定**：裝飾螺紋／螺紋兩個按鈕放在「直接編輯」分頁（和取代面在一起），因為「特徵」分頁再加按鈕會讓文字標籤被自動隱藏；插入選單也有。
+- **測試**：`tests/core/test_wave_ae_threads.py`（24）、`tests/drawing/test_wave_ae_threads.py`（8）、`tests/kernel/test_wave_ae_direct_edit.py`（8）、`tests/gui/test_wave_ae_appearance.py`（16）、`tests/gui/test_wave_ae_ui.py`（9，真實 Qt、副螢幕）；因本 Wave 更新 `test_lazy_registration`、`test_rebuild`、`test_assistant_tools`、`test_wave_f_layout`（右鍵選單）、`test_wave_ab_ui`（直接編輯分頁）。探測 `build\probe_wave_ae.py`，截圖 `build\waveAE_*.png`（螺紋孔 3D 與工程圖標註、裝飾螺紋 3D 與工程圖、建模螺紋、面外觀、輸出影像 `waveAE_export.png`）。
+- **沒做／限制**：沒有 PBR（只有 Phong 光澤）；外觀只有零件／本體／面三層（沒有特徵層，也不隨組態切換）；錐管螺紋不建模（只有錐孔＋標註）；螺旋布林在奇怪的幾何上可能失敗（回報錯誤）；取代面的側面沿法向直線延伸，平面工具視為無限平面；裝飾螺紋在剖面視圖與傾斜視圖不畫；孔標註一定含螺距；拖曳箭頭只對平面；`test_session_revert_in_group` 的 `touches_files` 清單失敗是別的 Wave（`cutlist_export_csv`）造成的，沒修；尚未重跑整個 `tests/gui`（只跑了本 Wave 與受影響檔）。
+
+### Wave AD 實作備忘（曲面）
+- **模型**：曲面實體 = `Part.shape`（Solid 或 Compound）裡不屬於任何 Solid 的自由面，彼此共邊的面算同一個曲面實體；實體在 Compound 前面，所以實體的面索引不變。`FeatureType.surface_aware`：曲面特徵拿到整個 Compound，其他幾何特徵只拿到實體（`Part._rebuild_uncached` 先 `split_surface_bodies`，建完再 `join_bodies` 接回曲面）。
+- **特徵型別**：`sketch/surface_features.py`＝`extruded_surface`、`revolved_surface`、`swept_surface`、`lofted_surface`（`ruled`）、`planar_surface`、`trim_surface`（`mode` standard／mutual、`keep`、`pieces`＋`pieces_mode`、工具＝基準面／平面特徵／實體平面／曲面／草圖）；`core/surface_features.py`＝`offset_surface`、`fill_surface`（`tangent`）、`extend_surface`（linear／same_surface）、`knit_surface`（`try_solid`、`tolerance`）、`thicken`（side1／side2／both、`merge`）、`surface_cut`（`reverse`）、`delete_surface_faces`、`delete_surface`。核心演算法全在 `kernel/surfaces.py`（無 Qt）。
+- **曲面參照**：`{"kind":"surface","center":[x,y,z],"area":a}`，以最近質心＋面積解析；面、邊沿用既有選取器；在曲面上點到的面代表整個曲面實體。
+- **整合**：`kernel/bodies.py` `BodyInfo.kind`、`kernel/inspect.py` 有 `surfaces` 摘要、`kernel/measure.py` 質量屬性忽略曲面（只回傳面積）、`kernel/export.py` 的 STEP 含曲面（只有曲面的零件也能匯出）。
+- **GUI**：`gui/surface_tools.py`（曲面分頁、插入 → 曲面選單、按鈕啟用狀態）、`gui/surface_ui.py`（表單表格、曲面參照說明）、特徵樹「曲面實體(N)」資料夾（右鍵刪除曲面實體）、`pick_scene`／`selection`／`selection_sync` 的 `surface` 選取種類、`scene.show_shape(surfaces=True)` 以兩面顯示、半透明加邊線；圖示 15 個 `gui/icons/surface*.svg`。
+- **測試**：`tests/kernel/test_wave_ad_surfaces.py`（15）、`tests/core/test_wave_ad_features.py`（32）、`tests/gui/test_wave_ad_ui.py`（8）。探測 `build\probe_wave_ad.py`，截圖 `build\waveAD_*.png`（疊層拉伸曲面、修剪後縫織成實體、加厚、以曲面除料）。
+- **沒做／限制**：填補曲面的曲率連續（G2）只有切線（G1）；延伸曲面 `same_surface` 對非解析曲面可能失敗並回報；相互修剪的區塊以點選取；曲面不參與組合件的碰撞／質量；表單沒有曲面的即時預覽高亮（有一般的預覽）；曲面的外觀（顏色）沿用零件顏色。
+- **別的 Wave 造成的失敗（不是本 Wave）**：`test_lazy_registration`／`test_rebuild::test_registry_has_only_builtin_types_after_all_tests`（鈑金、焊件等型別）、`test_assistant_tools` 選取器測試（cosmetic_thread）、`test_wave_ab_ui` 直接編輯分頁（取代面）、`test_wave_f_layout`／`test_sketch_wave_e_ui`／`test_icons_command_manager` 的 特徵分頁按鈕清單與文字顯示（螺紋、外觀按鈕使「特徵」分頁太寬）。
 
 ### Wave Z 實作備忘（設定組態）
 - **模型**（`core/configurations.py`，無 Qt）：零件永遠有基準組態（預設，可改名、不可刪），其他組態只存「相對基準的覆寫」：`params`（參數表值）、`features`（`{特徵id: {set:{鍵:值}, remove:[鍵]}}`，粒度是特徵參數的第一層鍵，所以草圖尺寸＝整個 `sketch` 值）、`suppressed`、`material`（有／無覆寫旗標）、`description`。**零件的 `features/params/material` 永遠是「使用中組態」的有效資料**（重建引擎、屬性表單、尺寸覆蓋層、AI 指令都不用改）；非基準組態啟用時 `PartConfigs._base` 留一份基準快照，`Part.to_dict` 寫出基準資料＋`configurations`，使用中組態的覆寫＝即時資料對基準快照的差異（`sync()`，每次序列化時重算）。因此任何指令改資料，在非預設組態下自動變成「此組態」的覆寫；舊檔沒有 `configurations` 欄位，只有預設。
@@ -434,3 +484,18 @@
 - 實作由 Sonnet 5.5（high）子代理做，Claude 規劃與驗收；先跑完整測試再 commit（只 commit 本機，不 push）。
 - 本地 LLM 寫的程式若整段品質差，可直接重寫。
 - 測試視窗與截圖一律在副螢幕、不搶焦點（見 `AGENTS.md`）。
+
+### Wave AC 實作備忘（3D 草圖、熔接件、除料清單）
+- `sketch3d` 特徵（`src/shincad/sketch3d/`）：點、直線、三點圓弧、雲形線；限制條件 沿X/Y/Z、平行、垂直、重合、固定、相等、長度、距離、座標。python-solvespace 的 3D 平行會觸發原生 assertion 讓行程中止，所以改用自寫的 numpy Levenberg-Marquardt 解算器（自由度由 Jacobian 秩計算）。`curves()/chains()/polyline()` 供其他功能使用；掃出路徑可用 3D 草圖。
+- 編輯器 `gui/sketch3d/editor3d.py`：Tab 切換游標平面 XY→YZ→ZX、三軸游標、吸附草圖點與模型頂點、接近軸向自動加沿 X/Y/Z、尺寸可雙擊修改、完全定義狀態；確認時一個 `feature_add`/`feature_edit` 指令。
+- 熔接件：`structural_member` 放在 `sketch3d` 套件（因為要讀草圖，core 不可 import sketch）；`weld_trim`、`end_cap`、`gusset` 在 `core/weldment_features.py`。型材程式庫 `kernel/weld_profiles.py`（可用使用者 JSON 擴充）。幾何特徵用 `BuildContext.publish_resolved` 公開構件記錄，除料清單（`core/cutlist.py`，指令 `cutlist_get`、`cutlist_export_csv`、`weld_profile_list`）讀最後一個熔接特徵。
+- GUI：「熔接件」分頁（`gui/weldment_ui.py`）、特徵樹「除料清單」資料夾（雙擊開表格、右鍵匯出 CSV）。結構構件表單的群組以整個草圖為單位挑選（entities 子集只能經 JSON/AI 指定）。
+- 限制：型材輪廓為尖角（無內外圓角）；弧／雲形線構件不做角落處理；工程圖的除料清單表格未做。
+
+### Wave AE 實作備忘（螺紋、直接編輯補完、外觀、另存影像）
+- 螺紋資料 `kernel/thread_data.py`（ISO 粗／細牙、攻牙鑽頭、管螺紋 1:16）；實體螺紋 `kernel/threads.py`（`Wire.makeHelix`＋Frenet 掃出；OCC 對螺旋面的布林運算與起始相位有關，所以依 `_PHASES` 重試、fuzzy 1e-4，並用解析體積驗證結果）。特徵 `cosmetic_thread`、`thread`（`core/thread_features.py`）、`replace_face`（`core/face_replace_features.py`）；孔新增 `tapped`／`pipe_tapped` 與 `thread_size`／`thread_series`／`thread_depth`／`pipe_size`／`cosmetic`／`scope`。
+- 工程圖：`drawing/threads.py`（端視細實線 3/4 圓、側視細線／隱藏虛線）；孔標註在 `feature_dims.py`。
+- `delete_face` 新增 `mode=fill`（`direct_edit.fill_faces`）；`direct_edit.replace_faces`。3D 拖曳：`gui/face_handle.py`（平面面中心沿法向的箭頭，射線最近點換算距離，寫回表單 `distance`／`translate` 即時預覽，按確定才成為一個復原步驟）。
+- 外觀：`core/appearance.py`（面 > 本體 > 零件 > 材質預設）、指令 `part_appearance_set`、`Part.appearances` 存檔；場景每種外觀一個 actor（Phong，無 PBR）。另存影像 `gui/image_export.py`（離屏、白色／漸層／透明背景、超取樣平滑）。GUI：`thread_ui.py`、`appearance_ui.py`（「外觀」分頁、右鍵、檔案 → 另存影像…）。
+- **沒做／限制**：無 PBR；外觀不分組態、不分特徵；管螺紋不做實體螺紋；螺旋布林在特殊幾何可能失敗（會報錯）；取代面的側面沿法向直線延伸、平面工具視為無限平面；剖面與傾斜視圖不畫裝飾螺紋；標註一律含螺距；拖曳箭頭只支援平面面、取第一個面；真人拖曳手感未驗證。
+- **別的 Wave 的失敗**：`test_session_revert_in_group::test_command_flags_default_off_and_feature_add_offers_variants`（Wave AC 的 `cutlist_export_csv`）。

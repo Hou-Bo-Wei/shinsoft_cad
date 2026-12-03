@@ -57,11 +57,22 @@ class DragSession:
         body_pose = self.start[self.index]
         self.local_grab = None if grab_world is None else P.inverse(body_pose) @ np.append(grab_world, 1.0)
         shape = self.problem.shapes.get(component_id)
+        #: A flexible subassembly dragged as a whole moves all its parts; they are tested for collisions one by one.
+        self.members = self._members_of(assembly, component_id)
         center = np.zeros(3)
         if shape is not None:
             box = shape.BoundingBox()
             center = np.array([box.center.x, box.center.y, box.center.z])
-        self.center_world = body_pose[:3, :3] @ center + body_pose[:3, 3]
+            self.center_world = body_pose[:3, :3] @ center + body_pose[:3, 3]
+        elif self.members:
+            centres = []
+            for member in self.members:
+                box = self.problem.shapes[member].BoundingBox()  # type: ignore[union-attr]
+                pose = self.start[self.problem.index[member]]
+                centres.append(pose[:3, :3] @ np.array([box.center.x, box.center.y, box.center.z]) + pose[:3, 3])
+            self.center_world = np.mean(centres, axis=0)
+        else:
+            self.center_world = body_pose[:3, :3] @ center + body_pose[:3, 3]
         self.last: SolveResult | None = None
         self.collision = collision
         #: Components the dragged one overlaps right now (the attempted pose when it was stopped).
@@ -72,9 +83,23 @@ class DragSession:
         self._initial = {cid: self.start[i].copy() for cid, i in self.problem.index.items()}
         self._good = {cid: p.copy() for cid, p in self._initial.items()}
         self._last_param: np.ndarray | None = None
-        if collision != "off" and shape is not None:
-            self._checker = CollisionChecker(self.problem.shapes, component_id)
+        if collision != "off" and (shape is not None or self.members):
+            from shincad.assembly import asm_features
+
+            shapes = asm_features.effective_shapes(assembly, self.problem.shapes, self._initial)
+            moving = component_id if shape is not None else self.members[0]
+            self._checker = CollisionChecker(shapes, moving, group=frozenset(self.members))
             self._checker.begin(self._good)
+
+    def _members_of(self, assembly: Assembly, component_id: str) -> list[str]:
+        """The parts (with a shape) that move when the frame of a flexible subassembly is dragged."""
+        if component_id not in self.problem.frames:
+            return []
+        return [
+            cid for cid in self.problem.index
+            if cid not in self.problem.frames and nested.top_id(cid) == nested.top_id(component_id)
+            and self.problem.shapes.get(cid) is not None
+        ]
 
     def _poses(self, result: SolveResult) -> dict[str, np.ndarray]:
         self.last = result

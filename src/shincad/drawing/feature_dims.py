@@ -95,7 +95,8 @@ def _hole_info(source, part, feature) -> dict[str, Any] | None:  # type: ignore[
 
 
 def _compute_hole(part, feature) -> dict[str, Any] | None:  # type: ignore[no-untyped-def]
-    from shincad.core.solid_features import HOLE_SIZES
+    from shincad.core.solid_features import HOLE_SIZES, hole_thread_spec
+    from shincad.kernel.thread_data import ThreadError
 
     params = feature.params
     trace = part.traces.get(feature.id)
@@ -117,11 +118,25 @@ def _compute_hole(part, feature) -> dict[str, Any] | None:  # type: ignore[no-un
     if not centres:
         return None
     size = HOLE_SIZES.get(params["size"]) if params.get("size") else None
-    diameter = _evaluate(part, params.get("diameter")) if "diameter" in params else (size.clearance if size else None)
+    try:
+        thread = hole_thread_spec(params)
+    except ThreadError:
+        thread = None
+    default_diameter = thread.tap_drill if thread else (size.clearance if size else None)
+    diameter = _evaluate(part, params.get("diameter")) if "diameter" in params else default_diameter
     if not diameter:
         return None
     hole_type = params.get("hole_type", "simple")
-    lines = [f"Ø{fmt(diameter)} " + ("通孔" if params.get("end") == "through_all" else f"▽{fmt(_evaluate(part, params.get('depth')) or 0.0)}")]
+    through = params.get("end") == "through_all"
+    depth = _evaluate(part, params.get("depth")) or 0.0
+    if thread is not None:
+        # tapped hole: the thread note first (M6x1.0 ▽12 / M6x1.0 貫穿), then the tap drill
+        thread_depth = _evaluate(part, params.get("thread_depth")) if "thread_depth" in params else 0.8 * depth
+        lines = [f"{thread.designation} " + ("貫穿" if through else f"▽{fmt(min(thread_depth or 0.0, depth))}")]
+        if not through:
+            lines.append(f"Ø{fmt(diameter)} ▽{fmt(depth)}")
+    else:
+        lines = [f"Ø{fmt(diameter)} " + ("通孔" if through else f"▽{fmt(depth)}")]
     outer = diameter
     if hole_type == "counterbore":
         cd = _evaluate(part, params.get("cbore_diameter")) if "cbore_diameter" in params else (size.cbore_diameter if size else None)
@@ -151,6 +166,26 @@ def _hole_item(source, part, feature, ctx: ViewContext) -> dict[str, Any] | None
             lines[0] = f"{len(info['centres'])}X {lines[0]}"
         return {"type": "callout", "pts": [list(centre)], "radius": radius, "lines": lines, "ref": {"feature": feature.id, "callout": "hole"}}
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# cosmetic threads
+
+
+def _thread_item(source, part, feature, ctx: ViewContext) -> dict[str, Any] | None:  # type: ignore[no-untyped-def]
+    """Callout of a cosmetic thread in the view that looks along its axis: ``M6x1.0-6g ▽8``."""
+    data = part.resolved.get(feature.id)
+    if not isinstance(data, dict) or data.get("kind") != "thread_mark":
+        return None
+    if abs(_dot(tuple(data["axis"]), ctx.frame.eye)) < 1.0 - 1e-6:
+        return None
+    centre = ctx.to_view(tuple(data["origin"]))
+    low = float(data["minor"]) / 2 - (0.6 if data["internal"] else 0.0)
+    radius = _round_curve_at(ctx, centre, low, float(data["major"]) / 2)
+    if radius is None:
+        return None
+    text = f"{data['label']} ▽{fmt(float(data['length']))}"
+    return {"type": "callout", "pts": [list(centre)], "radius": radius, "lines": [text], "ref": {"feature": feature.id, "callout": "thread"}}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -396,6 +431,7 @@ def _revolve_item(source, part, feature, ctx: ViewContext) -> dict[str, Any] | N
 
 _BUILDERS: dict[str, Callable[..., dict[str, Any] | None]] = {
     "hole": _hole_item,
+    "cosmetic_thread": _thread_item,
     "fillet": _fillet_item,
     "chamfer": _chamfer_item,
     "shell": _shell_item,

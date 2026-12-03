@@ -590,6 +590,13 @@ class SketchRenderer:
 
 def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:
     """3D polylines of every line, circle and arc of stored sketch ``data`` (``[]`` if invalid)."""
+    if isinstance(data, dict) and data.get("dim") == 3:  # a 3D sketch (Wave AC)
+        try:
+            from shincad.sketch3d.model import Sketch3D
+
+            return Sketch3D.from_dict(data).polylines()
+        except Exception:  # noqa: BLE001
+            return []
     try:
         sketch = Sketch.from_dict(data)
     except Exception:  # noqa: BLE001  (a broken sketch must not break the view)

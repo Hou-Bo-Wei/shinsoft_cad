@@ -13,6 +13,7 @@ from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 
 from shincad.kernel.errors import KernelError
 from shincad.kernel.mesh import tessellate
+from shincad.kernel.surfaces import has_surface_bodies
 
 _MIN_TOLERANCE = 1e-6
 _MAX_TOLERANCE = 1e6
@@ -46,7 +47,7 @@ def _check_tolerance(name: str, value: object) -> float:
 def _check_shape(shape: object, target: Path) -> cadquery.Shape:
     if not isinstance(shape, cadquery.Shape):
         raise KernelError("傳入的形狀不是有效的 cadquery.Shape")
-    if len(shape.Solids()) == 0:
+    if len(shape.Solids()) == 0 and not has_surface_bodies(shape):  # surface bodies (曲面) are exported too
         raise KernelError(f"形狀沒有任何實體（Solid），無法匯出到 {target.name}")
     return shape
 

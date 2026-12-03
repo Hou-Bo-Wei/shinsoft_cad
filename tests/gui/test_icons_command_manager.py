@@ -114,7 +114,9 @@ def test_the_pyinstaller_spec_ships_the_icons_and_qtsvg():
 
 def test_tabs_hold_big_buttons_with_the_name_under_the_icon_and_descriptive_tooltips(window):
     manager = window.command_manager
-    assert manager.tab_names() == ["特徵", "草圖", "鈑金", "評估", "直接編輯"]
+    names = manager.tab_names()
+    assert [t for t in names if t in ("特徵", "草圖", "鈑金", "評估", "直接編輯")] == ["特徵", "草圖", "鈑金", "評估", "直接編輯"]
+    assert "曲面" in names  # Wave AD
     assert manager.current_tab() == "特徵"
     assert manager.tabs.tabPosition() == manager.tabs.TabPosition.South  # tabs below the button row
     window.resize(1920, 900)

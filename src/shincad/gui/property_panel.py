@@ -31,7 +31,7 @@ from shincad.kernel import references as kernel_refs
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import feature_icon_name, type_label
 from shincad.gui.icons import icon
-from shincad.gui import body_ui
+from shincad.gui import body_ui, surface_ui, thread_ui, weldment_ui
 from shincad.gui.kind_switch import KIND_SWITCH_TYPES, KindSwitchMixin
 from shincad.gui.selection import Pick, SelectionModel, reference_from_pick
 from shincad.sketch.features import effective_sketch_data
@@ -444,6 +444,30 @@ TYPE_VALUE_LABELS = body_ui.TYPE_VALUE_LABELS
 for _type, _rules in body_ui.CONDITIONAL_FIELDS.items():
     CONDITIONAL_FIELDS.setdefault(_type, []).extend(_rules)
 AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *body_ui.AUTO_ACTIVATE)
+# Wave AD (surfaces) likewise.
+REFERENCE_FIELDS.update(surface_ui.reference_fields(RefSpec, _PLANE_KINDS))
+KEY_LABELS.update(surface_ui.KEY_LABELS)
+LABEL_OVERRIDES.update(surface_ui.LABEL_OVERRIDES)
+TYPE_VALUE_LABELS = {**TYPE_VALUE_LABELS, **surface_ui.TYPE_VALUE_LABELS}
+for _type, _rules in surface_ui.CONDITIONAL_FIELDS.items():
+    CONDITIONAL_FIELDS.setdefault(_type, []).extend(_rules)
+AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *surface_ui.AUTO_ACTIVATE)
+# Wave AE (threads, replace face, scope on sweep / loft / hole) likewise.
+REFERENCE_FIELDS.update(thread_ui.reference_fields(RefSpec, _PLANE_KINDS))
+KEY_LABELS.update(thread_ui.KEY_LABELS)
+LABEL_OVERRIDES.update(thread_ui.LABEL_OVERRIDES)
+TYPE_VALUE_LABELS = {**TYPE_VALUE_LABELS, **thread_ui.TYPE_VALUE_LABELS}
+for _key, _labels in thread_ui.VALUE_LABELS.items():
+    VALUE_LABELS.setdefault(_key, {}).update(_labels)
+VALUE_LABELS["hole_type"].update({"tapped": "攻牙孔", "pipe_tapped": "錐管螺紋孔"})
+thread_ui.install_conditional_fields(CONDITIONAL_FIELDS)
+AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *thread_ui.AUTO_ACTIVATE)
+# Wave AC (weldments) likewise.
+REFERENCE_FIELDS.update(weldment_ui.reference_fields(RefSpec, _PLANE_KINDS))
+KEY_LABELS.update(weldment_ui.KEY_LABELS)
+LABEL_OVERRIDES.update(weldment_ui.LABEL_OVERRIDES)
+TYPE_VALUE_LABELS = {**TYPE_VALUE_LABELS, **weldment_ui.TYPE_VALUE_LABELS}
+AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *weldment_ui.AUTO_ACTIVATE)
 
 
 def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-untyped-def]
@@ -455,6 +479,8 @@ def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-unty
             return Pick("edge", kernel_refs.resolve_edge_reference(shape, ref.get("selector")))
         if ref.get("kind") == "body":
             return body_ui.body_pick_for_reference(ref, shape)
+        if ref.get("kind") == "surface":
+            return surface_ui.surface_pick_for_reference(ref, shape)
     except Exception:  # noqa: BLE001
         return None
     return None
@@ -753,6 +779,16 @@ class PropertyPanel(KindSwitchMixin, QWidget):
     def feature_id(self) -> str | None:
         return self._feature_id
 
+    @property
+    def feature_type_name(self) -> str | None:
+        """Type of the feature the open form edits or creates (None while idle)."""
+        return self._type_name
+
+    def field_value(self, key: str) -> Any:
+        """The current value of field ``key`` (None when the optional field is not set)."""
+        value = self._fields[key].read()
+        return None if value is _UNSET else value
+
     def set_selection_model(self, selection: SelectionModel) -> None:
         """Let reference fields take their values from the 3D / tree selection."""
         self._selection = selection
@@ -837,7 +873,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         if type_name == "hole":
             self._apply_hole_size(only_empty=True)
         if type_name != "draft":  # the neutral plane and the faces to draft are picked one after the other
-            self._fill_from_selection(first_only=type_name in ("sweep", "loft"))  # profile first, then the path
+            self._fill_from_selection(first_only=type_name in ("sweep", "loft", *surface_ui.FIRST_ONLY))  # profile first, then the path
         if type_name in AUTO_ACTIVATE_TYPES:
             boxes = [f.widget for f in self._fields.values() if isinstance(f.widget, ReferenceBox)]
             first = next((b for b in boxes if b.value() is None or b.spec.multi), boxes[0] if boxes else None)
@@ -944,7 +980,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             label = LABEL_OVERRIDES.get((type_name, key)) or KEY_LABELS.get(key, key)
             label += " *" if key in required else ""
             self._add_row(key, label, field.widget, field, prop.get("description", ""))
-        if type_name == "revolve" and "axis" in self._fields and "sketch" in self._fields:
+        if type_name in ("revolve", "revolved_surface") and "axis" in self._fields and "sketch" in self._fields:
             self._add_axis_line_chooser()
         self._update_visibility()
         if type_name in KIND_SWITCH_TYPES:
@@ -1030,6 +1066,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             return self._summary_field(key, f"建立在：{text}")
         if type_name == "imported_body" and key in ("data", "source", "format"):
             return self._summary_field(key, body_ui.imported_summary(key, value if value is not _UNSET else None))
+        if type_name == "structural_member" and key in ("profile_type", "size", "groups"):
+            return self._member_field(key, value)
         spec = REFERENCE_FIELDS.get((type_name, key))
         if spec is not None:
             return self._reference_box_field(key, spec, value)
@@ -1037,6 +1075,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             return self._points_field(key, value)
         if key == "skip" and type_name in ("linear_pattern", "circular_pattern", "curve_pattern"):
             return self._skip_field(type_name, key, value)
+        if key == "pieces" and type_name == "trim_surface":
+            return self._points3_field(key, value)
         if key == "radii" and type_name == "fillet":
             return self._number_list_field(key, value, "例如 1, 2.5, 3（邊鏈上每個頂點一個）")
         if key == "translate":
@@ -1074,6 +1114,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
 
         if isinstance(ref, dict) and ref.get("kind") == "body":
             return body_ui.describe_body(ref, self.controller.display_shape)
+        if isinstance(ref, dict) and ref.get("kind") == "surface":
+            return surface_ui.describe_surface(ref, self.controller.display_shape)
         return describe_reference(ref, name_of)
 
     def _reference_box_field(self, key: str, spec: RefSpec, value: Any) -> _Field:
@@ -1099,6 +1141,74 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         return _Field(
             key, box, lambda: _UNSET if box.value() is None else box.value(), box.set_value
         )
+
+    def _member_field(self, key: str, value: Any) -> _Field:
+        """Fields of 結構構件: the profile type, its sizes (follow the type) and the sketches of the groups."""
+        if key == "profile_type":
+            combo = QComboBox()
+            for type_id, label in weldment_ui.profile_choices():
+                combo.addItem(f"{label}（{type_id}）", type_id)
+            if value is not _UNSET and combo.findData(value) < 0 and isinstance(value, str):
+                combo.addItem(value, value)
+
+            def write_type(v: Any) -> None:
+                index = combo.findData(v)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+
+            write_type("square_tube" if value is _UNSET else value)
+            return _Field(key, combo, combo.currentData, write_type, default="square_tube")
+        if key == "size":
+            type_combo = self._fields["profile_type"].widget
+            combo = QComboBox()
+            combo.setEditable(True)
+
+            def refill(keep: str | None = None) -> None:
+                current = keep if keep is not None else combo.currentText()
+                combo.blockSignals(True)
+                combo.clear()
+                type_id = type_combo.currentData() if isinstance(type_combo, QComboBox) else "square_tube"
+                combo.addItems(weldment_ui.size_choices(str(type_id)))
+                index = combo.findText(current)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+                elif current:
+                    combo.setEditText(current)
+                combo.blockSignals(False)
+
+            refill("40x40x3" if value is _UNSET else str(value))
+            if isinstance(type_combo, QComboBox):
+                type_combo.currentIndexChanged.connect(lambda *_: (refill(""), self._schedule_preview()))
+            combo.currentTextChanged.connect(lambda *_: self._schedule_preview())
+
+            def write_size(v: Any) -> None:
+                refill(str(v))
+
+            return _Field(key, combo, lambda: combo.currentText().strip() or _UNSET, write_size, default="40x40x3")
+        spec = RefSpec(
+            ("sketch",), multi=True, id_kind="sketch", hint="點選一或多個草圖（一般草圖或 3D 草圖）：每條線段放一根構件"
+        )
+        box = ReferenceBox(spec, self._describe)
+        box.activated.connect(self._activate_box)
+        pool: dict[str, list[dict]] = {}
+
+        def write_groups(v: Any) -> None:
+            groups = [g for g in (v or []) if isinstance(g, dict) and isinstance(g.get("sketch"), str)]
+            pool.clear()
+            for g in groups:
+                pool.setdefault(g["sketch"], []).append(dict(g))
+            box.set_value([{"kind": "sketch", "feature": g["sketch"]} for g in groups])
+
+        def read_groups() -> Any:
+            ids = [r["feature"] for r in box.refs() if isinstance(r.get("feature"), str)]
+            if not ids:
+                return _UNSET
+            spare = {k: list(v) for k, v in pool.items()}  # groups keep their options (entities, corner...) by sketch
+            return [spare[i].pop(0) if spare.get(i) else {"sketch": i} for i in ids]
+
+        if value is not _UNSET:
+            write_groups(value)
+        return _Field(key, box, read_groups, write_groups)
 
     def _pins_field(self, key: str, value: Any) -> _Field:
         """Pin names of a connection point: ``1, 2, 3`` (blank keeps the default single pin)."""
@@ -1167,6 +1277,37 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             write(value)
         return _Field(key, edit, read, write)
 
+    def _points3_field(self, key: str, value: Any) -> _Field:
+        """Points typed as ``x, y, z; x, y, z`` (an unreadable item is passed on as text for the schema check)."""
+        edit = QLineEdit()
+        edit.setPlaceholderText("x, y, z; x, y, z …（曲面上的點，mm）")
+
+        def write(v: Any) -> None:
+            if isinstance(v, list):
+                edit.setText("; ".join(", ".join(_format_number(c) for c in p) for p in v if isinstance(p, list)))
+            else:
+                edit.setText("")
+
+        def read() -> Any:
+            text = edit.text().replace("，", ",").replace("；", ";").strip()
+            if not text:
+                return _UNSET
+            points: list[Any] = []
+            for chunk in text.split(";"):
+                chunk = chunk.strip()
+                if not chunk:
+                    continue
+                try:
+                    parts = [float(p) for p in chunk.replace(",", " ").split()]
+                except ValueError:
+                    return [chunk]
+                points.append(parts)
+            return points if points else _UNSET
+
+        if value is not _UNSET:
+            write(value)
+        return _Field(key, edit, read, write)
+
     def _points_field(self, key: str, value: Any) -> _Field:
         editor = PointsEdit()
         if value is not _UNSET:
@@ -1203,6 +1344,11 @@ class PropertyPanel(KindSwitchMixin, QWidget):
                 ref = reference_from_pick(pick, shape)
                 if "body" in box.spec.accepts and pick.kind == "face":
                     ref = body_ui.body_ref_from_face_pick(pick, shape)  # a face stands for its body
+                if "surface" in box.spec.accepts and pick.kind in ("face", "surface"):
+                    # a face of a surface body stands for that body; a solid's face stays a face where faces fit
+                    ref = ref if pick.kind == "surface" else surface_ui.surface_ref_from_face_pick(
+                        pick, shape, ref, "face" in box.spec.accepts
+                    )
                 if "feature" in box.spec.accepts and pick.kind == "face":
                     # a face stands for the feature that made it (patterns repeat features)
                     owner = feature_for_face(part, pick.index, shape, self.controller.edit_context)
@@ -1279,11 +1425,15 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         if key == "fillet_type":
             self._sync_kind_combo()
         self._schedule_preview()
-        if self._type_name == "hole" and key in ("size", "hole_type"):
+        if self._type_name == "hole" and key in ("size", "hole_type", "thread_size", "thread_series", "pipe_size"):
             self._apply_hole_size(only_empty=key == "hole_type")
 
     def _apply_hole_size(self, *, only_empty: bool = False) -> None:
         """Fill the diameters from the chosen screw size (the user can still overwrite them)."""
+        hole_type = self._fields["hole_type"].read()
+        if hole_type in ("tapped", "pipe_tapped"):
+            self._apply_tap_drill(str(hole_type))
+            return
         size = HOLE_SIZES.get(self._fields["size"].read())
         if size is None:
             return
@@ -1297,6 +1447,20 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             if field is None or (only_empty and field.read() is not _UNSET):
                 continue
             field.write(value)
+
+    def _apply_tap_drill(self, hole_type: str) -> None:
+        """A tapped hole drills the tap drill diameter of its thread (M6 -> Ø5); a size is picked when none is yet."""
+        sizes = {"tapped": ("thread_size", "M6"), "pipe_tapped": ("pipe_size", "Rc1/4")}
+        key, default = sizes[hole_type]
+        field = self._fields.get(key)
+        if field is not None and field.read() is _UNSET:
+            field.write(default)
+        values = {name: f.read() for name, f in self._fields.items() if name in ("thread_size", "thread_series", "pipe_size")}
+        values["hole_type"] = hole_type
+        drill = thread_ui.tap_drill_for({k: v for k, v in values.items() if v is not _UNSET})
+        diameter = self._fields.get("diameter")
+        if drill is not None and diameter is not None:
+            diameter.write(drill)
 
     # -- hole placement ------------------------------------------------------------------------------
 

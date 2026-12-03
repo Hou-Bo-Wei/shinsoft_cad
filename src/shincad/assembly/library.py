@@ -59,6 +59,8 @@ class SubNode:
     suppressed: bool = False
     #: Part configuration (組態) the component uses (empty = the saved one).
     config: str = ""
+    #: Its id inside the subassembly file (the pieces of a nested id such as ``comp3/comp1``).
+    id: str = ""
 
 
 def _key(path: "str | os.PathLike", config: str = "") -> str:
@@ -239,7 +241,7 @@ class PartLibrary:
                 sub = self._entries.get(str(Path(component.part_path)))
                 kind = "assembly" if component.part_path.lower().endswith(ASSEMBLY_SUFFIX) else "part"
                 nodes.append(
-                    SubNode(component.name, component.part_path, kind, sub.children if sub else (), component.suppressed, component.config)
+                    SubNode(component.name, component.part_path, kind, sub.children if sub else (), component.suppressed, component.config, component.id)
                 )
                 if sub is not None:
                     deps.extend(sub.deps)

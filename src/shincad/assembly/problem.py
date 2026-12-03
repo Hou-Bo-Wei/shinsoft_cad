@@ -116,12 +116,16 @@ def component_shapes(
         if shape is None:
             errors[component.id] = error or "沒有實體"
     plans = nested.plans_of(assembly)
+    frame_ids: set[str] = set()
     for plan in plans.values():
         if not plan.top.flexible:
             continue
         for frame in plan.frames:  # a flexible subassembly is drawn through its parts
             shapes[frame] = None
+            frame_ids.add(frame)
     for record in nested.virtual_components(assembly, plans):
+        if record.id in frame_ids:
+            continue
         shape, error = shape_of(record)
         shapes[record.id] = shape
         if shape is None and record.id not in plans:
@@ -148,7 +152,7 @@ def build_problem(assembly: Assembly, shape_of: ShapeOf = library_shape) -> Prob
     active = [c for c in assembly.components if not c.suppressed]
     virtual = nested.virtual_components(assembly, plans)
     index = {c.id: i for i, c in enumerate([*active, *virtual])}
-    bodies = [Body(c.id, P.from_list(c.transform), c.fixed) for c in active]
+    bodies = [Body(c.id, P.from_list(c.transform), c.fixed or bool(c.derived)) for c in active]
     bodies += [Body(c.id, P.from_list(c.transform), False) for c in virtual]
     aliases = nested.alias_matrices(assembly, plans)
     frames = {f for plan in plans.values() if plan.top.flexible for f in plan.frames}
@@ -615,7 +619,13 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
 
 
 def _write_back(document: Any, assembly: Assembly, problem: Problem) -> None:
-    if nested.write_poses(assembly, problem.poses()):
+    from shincad.assembly import patterns
+
+    changed = nested.write_poses(assembly, problem.poses())
+    changed = nested.anchor_frames(assembly) or changed
+    if assembly.patterns:  # 零組件複製排列: the instances follow their seeds
+        changed = patterns.update_instances(assembly) or changed
+    if changed:
         document.assembly_data = assembly.to_dict()
 
 

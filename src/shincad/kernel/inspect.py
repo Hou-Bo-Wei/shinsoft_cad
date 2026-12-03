@@ -68,4 +68,13 @@ def shape_summary(shape: cadquery.Shape) -> dict:
             {"center": [float(s.Center().x), float(s.Center().y), float(s.Center().z)], "volume": float(v)}
             for s, v in zip(solids, solid_volumes)
         ]
+    # surface bodies (曲面): what a surface reference ({"kind": "surface", "center", "area"}) needs
+    from shincad.kernel.surfaces import list_surface_bodies
+
+    surfaces = list_surface_bodies(shape)
+    if surfaces:
+        summary["surfaces"] = [
+            {"center": [float(c) for c in info.center], "area": float(info.area), "closed": info.closed}
+            for info in surfaces
+        ]
     return summary

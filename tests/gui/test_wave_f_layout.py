@@ -68,7 +68,9 @@ def test_startup_layout_has_every_solidworks_region(window):
     assert window.task_pane.tab_names() == ["AI 助手"]
     assert window.task_pane.width() == window.task_pane.collapsed_width() < 40
     # CommandManager: tabs below the button row, text under the big icons
-    assert window.command_manager.tab_names() == ["特徵", "草圖", "鈑金", "評估", "直接編輯"]
+    names = window.command_manager.tab_names()
+    assert [t for t in names if t in ("特徵", "草圖", "鈑金", "評估", "直接編輯")] == ["特徵", "草圖", "鈑金", "評估", "直接編輯"]
+    assert "曲面" in names  # Wave AD
     assert window.command_manager.current_tab() == "特徵" and window.command_manager.text_visible
     # status bar: prompt on the left, 正在編輯 and the unit system on the right
     assert window.statusBar().currentMessage() == "就緒"
@@ -586,7 +588,7 @@ def test_right_click_menus_offer_edit_sketch_edit_feature_and_plane_commands(win
     assert texts(Pick("sketch", key=sketch_id)) == ["編輯草圖", "顯示尺寸"]
     shape = window.controller.part.shape
     face = next(f for f in list_faces(shape) if f.surface_type == "plane")
-    assert texts(Pick("face", index=face.index)) == ["編輯特徵", "編輯草圖", "顯示尺寸", "草圖", "正視於"]
+    assert texts(Pick("face", index=face.index)) == ["編輯特徵", "編輯草圖", "顯示尺寸", "草圖", "正視於", "外觀…", "清除外觀"]  # 外觀: Wave AE
     assert texts(Pick("datum_plane", key="front")) == ["草圖", "正視於"]
     assert texts(None) == [] and texts(Pick("origin")) == []
     menu = context.build_menu(Pick("face", index=face.index))

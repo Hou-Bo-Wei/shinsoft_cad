@@ -133,6 +133,10 @@ def _load_assembly(path: str) -> ModelSource:
         return source
     source.assembly = assembly
     shapes, errors = component_shapes(assembly)
+    if assembly.features:  # 組合件特徵 (除料／孔) show in the drawing views, the BOM and the mass
+        from shincad.assembly.asm_features import effective_shapes
+
+        shapes = effective_shapes(assembly, shapes)
     source.cache["local_shapes"] = shapes
     solids: list[cadquery.Shape] = []
     for component in assembly.components:

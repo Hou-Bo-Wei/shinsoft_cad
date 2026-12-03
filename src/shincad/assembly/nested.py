@@ -34,6 +34,7 @@ __all__ = [
     "Plan",
     "SEP",
     "alias_matrices",
+    "anchor_frames",
     "component_record",
     "flexible_ids",
     "is_nested",
@@ -356,6 +357,40 @@ def write_poses(assembly: Assembly, poses: dict[str, np.ndarray]) -> bool:
             if old is None or float(np.max(np.abs(P.from_list(old) - rel))) > 1e-9:
                 top.sub_poses[key] = P.to_list(rel)
                 changed = True
+    return changed
+
+
+def anchor_frames(assembly: Assembly) -> bool:
+    """Pin the frame of every flexible subassembly to its grounded (first fixed) part, exactly.
+
+    The frame has no geometry, it only exists to hold ``sub_poses``; the solver ties it to the grounded part with a
+    lock, which is only as exact as the solve. Here the frame is set to ``pose(grounded part) @ inverse(where the
+    part sits in the subassembly file)`` -- rotation included -- and the parts' poses relative to it are rewritten, so
+    the world poses stay the same and repeated moves cannot make the frame wander. True when something was changed.
+    """
+    changed = False
+    for plan in plans_of(assembly).values():
+        top = assembly.component(plan.top.id)
+        if not top.flexible or not plan.locks:
+            continue
+        frame_old = P.from_list(top.transform)
+        ground = next(((body, local) for frame_id, body, local in plan.locks if frame_id == top.id), None)
+        if ground is None:
+            continue
+        body_id, local = ground
+        key = _local_key(plan, body_id)
+        if key not in top.sub_poses:
+            continue
+        world = {node.id: frame_old @ P.from_list(top.sub_poses[_local_key(plan, node.id)])
+                 for node in plan.bodies if _local_key(plan, node.id) in top.sub_poses}
+        frame_new = world[body_id] @ P.inverse(local)
+        if float(np.max(np.abs(frame_new - frame_old))) < 1e-10:
+            continue
+        top.transform = P.to_list(frame_new)
+        inverse = P.inverse(frame_new)
+        for node_id, pose in world.items():
+            top.sub_poses[_local_key(plan, node_id)] = P.to_list(inverse @ pose)
+        changed = True
     return changed
 
 

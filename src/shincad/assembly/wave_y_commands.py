@@ -268,6 +268,10 @@ def _cmd_stdpart_insert(document: "Document", params: dict) -> dict:
     insert: dict[str, Any] = {"path": str(path), "name": params.get("name") or _next_name(assembly, spec.designation)}
     hole = params.get("hole")
     stop = params.get("stop")
+    if hole and not stop and params.get("auto_stop"):  # 拖放到孔上: the end of the hole facing the viewer is the stop face
+        from shincad.assembly import fasteners
+
+        stop = fasteners.entrance_stop(assembly, hole, params.get("toward"), bool(params.get("flip")))
     mating: tuple[int, dict, dict | None] | None = None
     note = ""
     if hole:
@@ -478,12 +482,14 @@ def _specs() -> list[CommandSpec]:
             {
                 "type": "object",
                 "properties": {
-                    "standard": {"type": "string", "description": "標準，例如 ISO 4762、ISO 4017、ISO 4032、ISO 7089、ISO 15、ISO 2338"},
+                    "standard": {"type": "string", "description": "標準，例如 ISO 4762、ISO 4017、ISO 4026、ISO 4032、ISO 4035、ISO 7089、DIN 127、ISO 15、ISO 2338"},
                     "size": {"type": "string", "description": "尺寸，例如 M6；軸承為型號，例如 6005"},
                     "length": {"type": "number", "description": "長度 mm（螺釘、螺栓、銷必填）"},
                     "hole": {**_REF_FACE, "description": "孔或軸的圓柱面 {component, index}（智慧扣件）"},
                     "stop": {**_REF_FACE, "description": "止擋面（平面）{component, index}；標準件的承面會重合到它"},
                     "flip": {"type": "boolean", "description": "反向（從另一端裝入）"},
+                    "auto_stop": {"type": "boolean", "description": "給 hole 但沒給 stop 時，自動用孔面向觀看者那一端的平面當止擋面（拖放用）"},
+                    "toward": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "auto_stop 用：朝向觀看者的方向"},
                     "name": {"type": "string"},
                     "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                     "rotation": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},

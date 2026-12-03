@@ -15,8 +15,12 @@ from shincad.assembly.routing_model import Routing
 
 __all__ = [
     "Assembly",
+    "AsmFeature",
+    "ASM_FEATURE_TYPES",
     "Component",
+    "ComponentPattern",
     "Curve",
+    "PATTERN_KINDS",
     "EXPLODE_AXES",
     "ExplodeStep",
     "ExplodeView",
@@ -98,6 +102,8 @@ class Component:
     flexible: bool = False
     #: Flexible subassemblies: where the parts inside are, relative to this component (key = id path below it).
     sub_poses: dict[str, list[list[float]]] = field(default_factory=dict)
+    #: Id of the 零組件複製排列 / 鏡射 that places this instance (its pose follows the seed, the solver leaves it alone).
+    derived: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -116,6 +122,8 @@ class Component:
             data["flexible"] = True
         if self.sub_poses:
             data["sub_poses"] = copy.deepcopy(self.sub_poses)
+        if self.derived:
+            data["derived"] = self.derived
         return data
 
     @classmethod
@@ -141,6 +149,7 @@ class Component:
             config=str(d.get("config", "") or ""),
             flexible=bool(d.get("flexible", False)),
             sub_poses=_sub_poses_of(d.get("sub_poses")),
+            derived=str(d.get("derived", "") or ""),
         )
 
 
@@ -494,6 +503,95 @@ class Curve:
     def polyline(self) -> list[list[float]]:
         return self.points + [self.points[0]] if self.closed else list(self.points)
 
+#: 組合件特徵: 除料 (cut) and 孔 (simple hole) that exist only in the assembly, not in the parts.
+ASM_FEATURE_TYPES = ("cut", "hole")
+#: 零組件複製排列: linear, circular, 特徵驅動 (follows the holes of a part), 鏡射 (mirror).
+PATTERN_KINDS = ("linear", "circular", "feature", "mirror")
+
+
+@dataclass
+class AsmFeature:
+    """An assembly cut or hole: one tool solid that is subtracted from the ``components`` it passes through.
+
+    ``params`` (see ``asm_features``): ``plane`` (a datum plane name + offset, or a planar face of a component),
+    ``center`` (a point on the profile, in that component's coordinates or the world's), ``profile``,
+    ``depth`` (None = through all), ``reverse``, ``both``.
+    """
+
+    id: str
+    type: str
+    name: str
+    components: list[str]
+    params: dict[str, Any]
+    suppressed: bool = False
+    #: 傳播到零件: the cut was also written into the part files of these components (it is then not applied again here).
+    propagated: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "id": self.id, "type": self.type, "name": self.name, "components": list(self.components),
+            "params": copy.deepcopy(self.params), "suppressed": self.suppressed,
+        }
+        if self.propagated:
+            data["propagated"] = list(self.propagated)
+        return data
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "AsmFeature":
+        if not isinstance(d, dict):
+            raise ValueError("組合件特徵記錄必須是物件")
+        for key in ("id", "name"):
+            if not isinstance(d.get(key), str) or not d[key]:
+                raise ValueError(f"組合件特徵記錄缺少有效的 {key!r}")
+        if d.get("type") not in ASM_FEATURE_TYPES:
+            raise ValueError(f"組合件特徵的類型 {d.get('type')!r} 不正確（可用：{'、'.join(ASM_FEATURE_TYPES)}）")
+        components = d.get("components", [])
+        if not isinstance(components, list) or not all(isinstance(c, str) for c in components):
+            raise ValueError("組合件特徵的 components 必須是字串清單")
+        params = d.get("params", {})
+        if not isinstance(params, dict):
+            raise ValueError("組合件特徵的 params 必須是物件")
+        propagated = d.get("propagated", [])
+        return cls(
+            d["id"], d["type"], d["name"], list(components), copy.deepcopy(params), bool(d.get("suppressed", False)),
+            [str(c) for c in propagated] if isinstance(propagated, list) else [],
+        )
+
+
+@dataclass
+class ComponentPattern:
+    """A 零組件複製排列 or 鏡射 of one seed component; the instances are components whose pose follows the seed."""
+
+    id: str
+    kind: str
+    name: str
+    seed: str
+    instances: list[str]
+    params: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id, "kind": self.kind, "name": self.name, "seed": self.seed,
+            "instances": list(self.instances), "params": copy.deepcopy(self.params),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "ComponentPattern":
+        if not isinstance(d, dict):
+            raise ValueError("零組件排列記錄必須是物件")
+        for key in ("id", "name", "seed"):
+            if not isinstance(d.get(key), str) or not d[key]:
+                raise ValueError(f"零組件排列記錄缺少有效的 {key!r}")
+        if d.get("kind") not in PATTERN_KINDS:
+            raise ValueError(f"零組件排列的種類 {d.get('kind')!r} 不正確（可用：{'、'.join(PATTERN_KINDS)}）")
+        instances = d.get("instances", [])
+        if not isinstance(instances, list) or not all(isinstance(c, str) for c in instances):
+            raise ValueError("零組件排列的 instances 必須是字串清單")
+        params = d.get("params", {})
+        if not isinstance(params, dict):
+            raise ValueError("零組件排列的 params 必須是物件")
+        return cls(d["id"], d["kind"], d["name"], d["seed"], list(instances), copy.deepcopy(params))
+
 
 @dataclass
 class Assembly:
@@ -506,6 +604,22 @@ class Assembly:
     explode: ExplodeView = field(default_factory=ExplodeView)
     #: The assembly's own 3D curves (stored only when there are some).
     curves: list[Curve] = field(default_factory=list)
+    #: 組合件特徵 (除料、孔); stored only when there are some.
+    features: list[AsmFeature] = field(default_factory=list)
+    #: 零組件複製排列 and 鏡射; stored only when there are some.
+    patterns: list[ComponentPattern] = field(default_factory=list)
+
+    def feature(self, feature_id: str) -> AsmFeature:
+        for f in self.features:
+            if f.id == feature_id:
+                return f
+        raise KeyError(f"找不到組合件特徵 '{feature_id}'")
+
+    def pattern(self, pattern_id: str) -> ComponentPattern:
+        for p in self.patterns:
+            if p.id == pattern_id:
+                return p
+        raise KeyError(f"找不到零組件排列 '{pattern_id}'")
 
     def curve(self, curve_id: str) -> Curve:
         for c in self.curves:
@@ -543,6 +657,10 @@ class Assembly:
             data["explode"] = self.explode.to_dict()
         if self.curves:
             data["curves"] = [c.to_dict() for c in self.curves]
+        if self.features:
+            data["features"] = [f.to_dict() for f in self.features]
+        if self.patterns:
+            data["patterns"] = [p.to_dict() for p in self.patterns]
         return data
 
     @classmethod
@@ -565,11 +683,19 @@ class Assembly:
         if not isinstance(raw_curves, list):
             raise ValueError("組合件的 curves 必須是清單")
         out.curves = [Curve.from_dict(c) for c in raw_curves]
+        for key, parser, target in (
+            ("features", AsmFeature.from_dict, out.features),
+            ("patterns", ComponentPattern.from_dict, out.patterns),
+        ):
+            raw = d.get(key, [])
+            if not isinstance(raw, list):
+                raise ValueError(f"組合件的 {key} 必須是清單")
+            target.extend(parser(item) for item in raw)
         ids = [
             x.id
             for x in (
                 *out.components, *out.mates, *out.motors, *out.routing.routes, *out.routing.wires,
-                *out.explode.steps, *out.curves,
+                *out.explode.steps, *out.curves, *out.features, *out.patterns,
             )
         ]
         if len(ids) != len(set(ids)):

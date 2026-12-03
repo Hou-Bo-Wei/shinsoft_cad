@@ -18,6 +18,7 @@ from shincad.core.features import BuildContext, FeatureError, FeatureType, regis
 from shincad.core.reference_features import PLANE_REF_TEXT, resolve_plane_ref
 from shincad.kernel import references as refs
 from shincad.kernel import solid_ops
+from shincad.kernel import thread_data, threads as kthreads
 from shincad.kernel.booleans import cut
 from shincad.kernel.errors import KernelError
 from shincad.kernel.references import StaleReferenceError
@@ -309,7 +310,7 @@ HOLE_SIZES: dict[str, HoleSize] = {
     "M10": HoleSize(11.0, 18.0, 10.8, 22.0),
     "M12": HoleSize(13.5, 20.0, 13.0, 26.0),
 }
-HOLE_TYPES = ("simple", "counterbore", "countersink")
+HOLE_TYPES = ("simple", "counterbore", "countersink", "tapped", "pipe_tapped")
 HOLE_ENDS = ("blind", "through_all")
 _HOLE_CIRCLE_SAMPLES = 24
 
@@ -337,7 +338,10 @@ _HOLE_SCHEMA: dict = {
             "type": "string",
             "enum": list(HOLE_TYPES),
             "default": "simple",
-            "description": "孔的種類：simple 是直孔；counterbore 是柱孔（需 cbore_diameter 與 cbore_depth）；countersink 是錐孔（需 csk_diameter 與 csk_angle）",
+            "description": (
+                "孔的種類：simple 是直孔；counterbore 是柱孔（需 cbore_diameter 與 cbore_depth）；countersink 是錐孔（需 csk_diameter 與 csk_angle）；"
+                "tapped 是攻牙孔（ISO 公制螺紋，需 thread_size，孔徑自動用底孔直徑）；pipe_tapped 是錐管螺紋孔（ISO 7 Rc，需 pipe_size，錐度 1:16）"
+            ),
         },
         "size": {
             "type": "string",
@@ -356,6 +360,42 @@ _HOLE_SCHEMA: dict = {
         "cbore_depth": {**_NUMBER, "description": "hole_type=counterbore 的柱孔深度（mm）"},
         "csk_diameter": {**_NUMBER, "description": "hole_type=countersink 的錐孔開口直徑（mm）"},
         "csk_angle": {**_NUMBER, "default": 90, "description": "hole_type=countersink 的錐孔夾角（度，預設 90）"},
+        "thread_size": {
+            "type": "string",
+            "enum": list(thread_data.METRIC_SIZES),
+            "description": "hole_type=tapped 的公制螺紋規格 M2～M24；孔徑會用該規格的攻牙底孔直徑（可用 diameter 覆寫）",
+        },
+        "thread_series": {
+            "type": "string",
+            "enum": ["coarse", "fine"],
+            "default": "coarse",
+            "description": "hole_type=tapped 的螺紋系列：coarse 粗牙（預設）、fine 細牙",
+        },
+        "thread_depth": {
+            **_NUMBER,
+            "description": "hole_type=tapped／pipe_tapped 的螺紋深度（mm，不超過孔深）；省略時為孔深的 80%；end=through_all 時貫穿整個孔",
+        },
+        "pipe_size": {
+            "type": "string",
+            "enum": list(thread_data.PIPE_SIZES),
+            "description": "hole_type=pipe_tapped 的 ISO 7 錐管螺紋規格（Rc1/8～Rc2）；孔徑為大端底孔直徑，往孔底縮小 1:16",
+        },
+        "cosmetic": {
+            "type": "boolean",
+            "default": True,
+            "description": "攻牙孔是否顯示裝飾螺紋（3D 內的虛線圓與線、工程圖內依 ISO 6410 的細線表示）",
+        },
+        "scope": {
+            "type": "string",
+            "enum": ["all", "selected"],
+            "default": "all",
+            "description": "特徵範圍：all＝所有本體（預設）；selected＝只切 scope_bodies 指定的本體（多本體零件）",
+        },
+        "scope_bodies": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "scope=selected 時要鑽孔的本體，每筆 {\"kind\": \"body\", \"center\": [x, y, z], \"volume\": 體積}",
+        },
     },
     "required": ["face", "points"],
     "additionalProperties": False,
@@ -370,13 +410,36 @@ def _hole_dimension(ctx: BuildContext, key: str, standard: float | None) -> floa
     return standard
 
 
+def hole_thread_spec(params: dict) -> thread_data.ThreadSpec | None:
+    """The thread of a tapped / pipe-tapped hole's parameters; ``None`` for the other hole types.
+
+    Raises ``thread_data.ThreadError`` (zh-TW message) when the size is missing or unknown.
+    """
+    hole_type = params.get("hole_type", "simple")
+    if hole_type == "tapped":
+        if "thread_size" not in params:
+            raise thread_data.ThreadError("攻牙孔必須指定 thread_size（M2～M24）")
+        return thread_data.metric_spec(str(params["thread_size"]), str(params.get("thread_series", "coarse")))
+    if hole_type == "pipe_tapped":
+        if "pipe_size" not in params:
+            raise thread_data.ThreadError("錐管螺紋孔必須指定 pipe_size（Rc1/8～Rc2）")
+        return thread_data.pipe_spec(str(params["pipe_size"]))
+    return None
+
+
 def _build_hole(ctx: BuildContext) -> cadquery.Shape:
     ctx = _build_context(ctx, _HOLE_SCHEMA)
     params = ctx.feature.params
     hole_type = ctx.choice("hole_type", HOLE_TYPES, "simple")
     end = ctx.choice("end", HOLE_ENDS, "blind")
+    try:
+        thread = hole_thread_spec(params)
+    except thread_data.ThreadError as exc:
+        raise _fail(ctx, str(exc)) from None
+    if thread is not None and thread.tapered and end != "blind":
+        raise _fail(ctx, "錐管螺紋孔需要指定深度（end=blind）")
     size = HOLE_SIZES.get(params["size"]) if "size" in params else None
-    diameter = _hole_dimension(ctx, "diameter", size.clearance if size else None)
+    diameter = _hole_dimension(ctx, "diameter", thread.tap_drill if thread else (size.clearance if size else None))
     cbore_d = cbore_h = csk_d = None
     csk_angle = 90.0
     if hole_type == "counterbore":
@@ -414,12 +477,19 @@ def _build_hole(ctx: BuildContext) -> cadquery.Shape:
             raise _fail(ctx, "end 為 blind 時必須提供 depth")
         if cbore_h is not None and depth <= cbore_h:
             raise _fail(ctx, f"孔深 {depth:g} 必須大於柱孔深度 {cbore_h:g}")
+        if thread is not None and "thread_depth" in params and ctx.positive("thread_depth") > depth + 1e-9:
+            raise _fail(ctx, f"螺紋深度 {ctx.positive('thread_depth'):g} 不可超過孔深 {depth:g}")
     else:
         box = shape.BoundingBox()
         depth = math.sqrt(box.xlen**2 + box.ylen**2 + box.zlen**2) + 1.0
 
     widest = max(v for v in (diameter, cbore_d, csk_d) if v is not None) / 2.0
     result = shape
+    scoped: list[int] | None = None
+    if params.get("scope") == "selected":
+        from shincad.core.body_features import resolve_body_refs
+
+        scoped = resolve_body_refs(ctx, "scope_bodies")
     for position, point in enumerate(params["points"]):
         label = f"第 {position + 1} 個孔（{', '.join(f'{float(c):g}' for c in point)}）"
         if curved:
@@ -449,19 +519,27 @@ def _build_hole(ctx: BuildContext) -> cadquery.Shape:
                 )
                 if not solid_ops.point_in_face(face, sample):
                     raise _fail(ctx, f"{label}超出所選面的邊界（或與其他孔、邊重疊）；請移動位置或縮小孔徑")
-        tool = solid_ops.hole_tool(
-            origin,
-            inward,
-            diameter=diameter,
-            depth=depth,
-            cbore_diameter=cbore_d,
-            cbore_depth=cbore_h,
-            csk_diameter=csk_d,
-            csk_angle=csk_angle,
-        )
+        if thread is not None and thread.tapered:
+            tool = kthreads.tapered_hole_tool(origin, inward, diameter=diameter, depth=depth, taper=thread_data.PIPE_TAPER)
+        else:
+            tool = solid_ops.hole_tool(
+                origin,
+                inward,
+                diameter=diameter,
+                depth=depth,
+                cbore_diameter=cbore_d,
+                cbore_depth=cbore_h,
+                csk_diameter=csk_d,
+                csk_angle=csk_angle,
+            )
         before = measure_volume(result).value
         try:
-            result = cut(result, tool, keep_small_solids=True)
+            if scoped is not None:
+                from shincad.kernel.bodies import scoped_cut
+
+                result = scoped_cut(result, tool, scoped)
+            else:
+                result = cut(result, tool, keep_small_solids=True)
         except KernelError as exc:
             raise _fail(ctx, f"{label}切除失敗：{exc}") from None
         if measure_volume(result).value >= before - 1e-9:
@@ -582,6 +660,9 @@ _TYPES = (
             "異型孔：在實體的一個面上依 points 的位置鑽孔（朝實體內）；平面用 [u, v]，圓柱面等曲面用 [x, y, z] 世界座標，孔軸垂直於面。"
             "hole_type 可為 simple（直孔）、counterbore（柱孔）、countersink（錐孔）；"
             "end=blind 用 depth，end=through_all 完全貫穿；size 填 M3～M12 可補上常用孔徑。"
+            "hole_type=tapped 是攻牙孔（thread_size M2～M24、thread_series coarse／fine、thread_depth 螺紋深度；孔徑自動為底孔直徑，"
+            "cosmetic 顯示裝飾螺紋，工程圖孔標註會寫成 M6x1.0 ▽12）；hole_type=pipe_tapped 是 ISO 7 錐管螺紋孔（pipe_size Rc1/8～Rc2，需 depth）。"
+            "多本體零件可用 scope=selected＋scope_bodies 只在所選本體鑽孔。"
         ),
     ),
     FeatureType(

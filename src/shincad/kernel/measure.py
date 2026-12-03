@@ -12,7 +12,9 @@ from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 
+from shincad.kernel.bodies import make_body_shape
 from shincad.kernel.errors import KernelError
+from shincad.kernel.surfaces import has_surface_bodies
 from shincad.kernel.volume import volume as exact_volume
 
 
@@ -104,6 +106,15 @@ def mass_properties(shape: cadquery.Shape, density: float | None = None) -> Mass
     """
     if shape is None:
         raise KernelError("沒有實體可計算質量屬性")
+    area = float(shape.Area())  # surface bodies (曲面) count for the area only: no volume, mass or inertia
+    if has_surface_bodies(shape):
+        solids = shape.Solids()
+        if not solids:
+            c = shape.Center()
+            return MassProperties(
+                volume=0.0, area=area, center=(c.x, c.y, c.z), density=density, mass=0.0 if density is not None else None
+            )
+        shape = make_body_shape(solids)
     props = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape.wrapped, props)
     com = props.CentreOfMass()
@@ -128,7 +139,7 @@ def mass_properties(shape: cadquery.Shape, density: float | None = None) -> Mass
         vectors[:, 2] = -vectors[:, 2]
     return MassProperties(
         volume=volume,
-        area=float(shape.Area()),
+        area=area,
         center=center,
         density=density,
         mass=mass,

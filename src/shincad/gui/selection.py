@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import QObject, Signal
 
 from shincad.kernel import bodies
+from shincad.kernel import surfaces
 from shincad.kernel import references as refs
 
 TOPOLOGY_KINDS = ("face", "edge", "vertex")
@@ -30,6 +31,7 @@ KINDS = (
     "sketch",  # key = feature id
     "feature",  # key = feature id (a solid feature picked in the tree)
     "body",  # index = body of the displayed shape (picked in the 實體 folder of the tree)
+    "surface",  # index = surface body of the displayed shape (picked in the 曲面實體 folder of the tree)
 )
 
 
@@ -122,6 +124,8 @@ def reference_from_pick(pick: Pick, shape) -> dict | None:  # type: ignore[no-un
         return {"kind": pick.kind, "feature": pick.key}
     if pick.kind == "body":
         return bodies.body_reference(shape, pick.index) if shape is not None else None
+    if pick.kind == "surface":
+        return surfaces.surface_reference(shape, pick.index) if shape is not None else None
     if shape is None or not pick.is_topology:
         return None
     if pick.kind == "face":

@@ -1282,9 +1282,9 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
 
 def register_commands(registry: CommandRegistry) -> None:
     """Register the drawing commands (idempotent)."""
-    from shincad.drawing import annotation_commands, view_commands
+    from shincad.drawing import annotation_commands, cutlist_table, view_commands
 
-    for command in [*_specs(), *view_commands.specs(), *annotation_commands.specs()]:
+    for command in [*_specs(), *view_commands.specs(), *annotation_commands.specs(), *cutlist_table.specs()]:
         try:
             registry.register(command)
         except DuplicateCommandError:

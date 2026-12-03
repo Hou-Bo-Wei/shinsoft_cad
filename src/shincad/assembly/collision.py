@@ -99,6 +99,9 @@ class CollisionChecker:
     shapes: dict[str, cadquery.Shape | None]
     moving: str
     tolerance: float = DEFAULT_TOLERANCE
+    #: The parts that move together (a whole flexible subassembly); empty = just ``moving``. They never collide with
+    #: each other, each of them is tested against everything else.
+    group: frozenset[str] = frozenset()
     #: Components the moving one was already interfering with when the drag began.
     ignore: set[str] = field(default_factory=set)
     _boxes: dict[str, _Box] = field(default_factory=dict)
@@ -116,15 +119,26 @@ class CollisionChecker:
         self, poses: dict[str, np.ndarray], *, want_shapes: bool = False, with_ignored: bool = False
     ) -> list[CollisionHit]:
         """The components the moving one overlaps at ``poses`` (cheapest tests first)."""
-        shape = self.shapes.get(self.moving)
-        pose = poses.get(self.moving)
+        members = self.group or frozenset((self.moving,))
+        found: dict[str, CollisionHit] = {}
+        for member in members:
+            for hit in self._check_one(member, members, poses, want_shapes, with_ignored):
+                if hit.other not in found or hit.volume > found[hit.other].volume:
+                    found[hit.other] = hit
+        return list(found.values())
+
+    def _check_one(
+        self, member: str, members: frozenset[str], poses: dict[str, np.ndarray], want_shapes: bool, with_ignored: bool
+    ) -> list[CollisionHit]:
+        shape = self.shapes.get(member)
+        pose = poses.get(member)
         if shape is None or pose is None:
             return []
-        mine = self._boxes[self.moving].world(pose)
+        mine = self._boxes[member].world(pose)
         moved: cadquery.Shape | None = None
         hits: list[CollisionHit] = []
         for cid, other in self.shapes.items():
-            if cid == self.moving or other is None or cid not in poses or (cid in self.ignore and not with_ignored):
+            if cid in members or other is None or cid not in poses or (cid in self.ignore and not with_ignored):
                 continue
             theirs = self._boxes[cid].world(poses[cid])
             if not _overlap(mine, theirs):

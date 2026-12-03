@@ -43,6 +43,9 @@ class ViewGeometry:
     bend_lines: list[tuple[Vec2, Vec2]] = field(default_factory=list)
     #: A crop view with a polygon / spline profile shows only what lies inside this polygon (view coordinates).
     crop_polygon: list[Vec2] | None = None
+    #: Cosmetic threads (ISO 6410): thin visible curves, and the ones hidden inside the part (dashed).
+    threads: list[Curve] = field(default_factory=list)
+    threads_hidden: list[Curve] = field(default_factory=list)
 
     def curves(self, *, hidden: bool = False, tangent: bool = False) -> list[Curve]:
         out = list(self.visible)
@@ -311,9 +314,11 @@ def _compute_base(drawing: dict[str, Any], view: dict[str, Any], source: ModelSo
                 planes.extend(floor)
             geometry = ViewGeometry(frame, origin, hatch_chains=_face_chains(cut, planes, frame, origin))
             _fill(geometry, hlr_project(cut, frame, origin, _deflection(source)))
+            _add_threads(geometry, source)
         else:
             geometry = ViewGeometry(frame, origin)
             _fill(geometry, hlr_project(source.shape, frame, origin, _deflection(source)))
+            _add_threads(geometry, source)
     except KernelError as exc:
         return ViewGeometry(frame, origin, error=str(exc))
     except Exception as exc:  # noqa: BLE001  (never let one view take the whole drawing down)
@@ -358,6 +363,18 @@ def _flat_geometry(source: ModelSource, frame: Frame, origin: Vec3) -> ViewGeome
     return geometry
 
 
+def _add_threads(geometry: ViewGeometry, source: ModelSource) -> None:
+    """The cosmetic threads of a part drawing (assemblies have none)."""
+    if source.part is None:
+        return
+    from shincad.drawing.threads import thread_curves
+
+    try:
+        geometry.threads, geometry.threads_hidden = thread_curves(source.part, geometry.frame, geometry.origin3d)
+    except Exception:  # noqa: BLE001  (a thread note must never take the view down)
+        geometry.threads, geometry.threads_hidden = [], []
+
+
 def _fill(geometry: ViewGeometry, result) -> None:  # type: ignore[no-untyped-def]
     visible = result.visible
     geometry.visible = visible
@@ -380,6 +397,8 @@ def _detail_geometry(drawing: dict[str, Any], view: dict[str, Any], source: Mode
         hidden=clipped(parent.hidden, centre, radius),  # type: ignore[arg-type]
         tangent_visible=clipped(parent.tangent_visible, centre, radius),  # type: ignore[arg-type]
         tangent_hidden=clipped(parent.tangent_hidden, centre, radius),  # type: ignore[arg-type]
+        threads=clipped(parent.threads, centre, radius),  # type: ignore[arg-type]
+        threads_hidden=clipped(parent.threads_hidden, centre, radius),  # type: ignore[arg-type]
         hatch_chains=parent.hatch_chains,
         clip=(centre, radius),  # type: ignore[arg-type]
         offset=centre,  # type: ignore[arg-type]

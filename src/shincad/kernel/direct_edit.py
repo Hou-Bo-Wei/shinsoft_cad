@@ -6,6 +6,9 @@
   (OCC ``BRepOffset_MakeOffset`` with a per-face offset). Positive = away from the material (the body grows there).
 - :func:`move_faces` translates / rotates faces: parallel planar faces without rotation are an offset along the normal;
   anything else (a hole wall, a boss, a pocket) is removed and its volume re-added at the moved place.
+- :func:`fill_faces` (刪除並填補) removes faces and closes the opening with a surface fitted to its boundary
+  (OCC ``BRepFill_Filling``) instead of extending the neighbours; :func:`replace_faces` (取代面) swaps faces for a
+  plane or another face: material is added or cut away between the old face and the new surface.
 
 All of them work on the one body that owns the faces and leave the other bodies of the part alone.
 Failures raise :class:`KernelError` with a zh-TW message.
@@ -18,17 +21,23 @@ from collections.abc import Sequence
 
 import cadquery
 from OCP.BOPAlgo import BOPAlgo_RemoveFeatures
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
+from OCP.BRepFill import BRepFill_Filling
 from OCP.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
-from OCP.GeomAbs import GeomAbs_Intersection
+from OCP.GeomAbs import GeomAbs_C0, GeomAbs_Intersection
+from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
 from OCP.ShapeFix import ShapeFix_Solid
+from OCP.TopAbs import TopAbs_EDGE
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS
 
-from shincad.kernel.booleans import cut, fuse
+from shincad.kernel.booleans import common, cut, fuse
 from shincad.kernel.bodies import body_index_of_face, replace_body, solids_of
 from shincad.kernel.errors import KernelError
 from shincad.kernel.topology import list_faces
 from shincad.kernel.volume import measure_volume
 
-__all__ = ["delete_faces", "move_faces", "offset_faces"]
+__all__ = ["delete_faces", "fill_faces", "move_faces", "offset_faces", "replace_faces"]
 
 Vec3 = tuple[float, float, float]
 
@@ -99,6 +108,116 @@ def delete_faces(shape: cadquery.Shape, face_indices: Sequence[int]) -> cadquery
     after = measure_volume(result).value
     if abs(after - before) < 1e-9 * max(before, 1.0):
         raise KernelError("無法刪除所選的面並修補：刪除後實體沒有改變（這些面是實體的主要面，周圍的面無法延伸補上）")
+    return replace_body(shape, index, [result])
+
+
+# ---------------------------------------------------------------------------
+# delete and fill
+# ---------------------------------------------------------------------------
+
+
+def fill_faces(shape: cadquery.Shape, face_indices: Sequence[int]) -> cadquery.Shape:
+    """刪除並填補: remove the faces and close each opening with a surface fitted to its boundary edges."""
+    index, solid, faces = _owner(shape, face_indices)
+    before = measure_volume(solid).value
+    doomed = [f.wrapped for f in faces]
+    remaining = [f for f in solid.Faces() if not any(f.wrapped.IsSame(d) for d in doomed)]
+    if not remaining:
+        raise KernelError("不能刪除實體的所有面")
+    sewing = BRepBuilderAPI_Sewing(1e-5)
+    for face in remaining:
+        sewing.Add(face.wrapped)
+    sewing.Perform()
+    bounds = ShapeAnalysis_FreeBounds(sewing.SewedShape(), 1e-5, False, False)
+    wires = cadquery.Compound(bounds.GetClosedWires()).Wires()
+    if not wires:
+        raise KernelError("刪除面後找不到封閉的開口，無法填補")
+    patches: list[cadquery.Face] = []
+    for wire in wires:
+        filling = BRepFill_Filling(3, 15, 2, False, 1e-4, 1e-4, 0.01, 0.1, 8, 9)
+        explorer = TopExp_Explorer(wire.wrapped, TopAbs_EDGE)
+        while explorer.More():
+            filling.Add(TopoDS.Edge_s(explorer.Current()), GeomAbs_C0, True)
+            explorer.Next()
+        try:
+            filling.Build()
+        except Exception as exc:  # noqa: BLE001
+            raise KernelError(f"幾何核心填補開口時發生錯誤：{exc}") from None
+        if not filling.IsDone():
+            raise KernelError("無法填補所選面留下的開口（邊界太複雜）")
+        patches.append(cadquery.Face(filling.Face()))
+    final = BRepBuilderAPI_Sewing(1e-4)
+    for face in [*remaining, *patches]:
+        final.Add(face.wrapped)
+    final.Perform()
+    shells = cadquery.Shape.cast(final.SewedShape()).Shells()
+    if not shells:
+        raise KernelError("填補後的面無法縫合成封閉的實體")
+    fixer = ShapeFix_Solid()
+    try:
+        result = _as_solid(cadquery.Solid(fixer.SolidFromShell(shells[0].wrapped)), "刪除並填補")
+    except KernelError:
+        raise
+    except Exception:  # noqa: BLE001
+        raise KernelError("填補後的面無法縫合成封閉的實體") from None
+    if abs(measure_volume(result).value - before) < 1e-9 * max(before, 1.0):
+        raise KernelError("刪除並填補後實體沒有改變")
+    return replace_body(shape, index, [result])
+
+
+# ---------------------------------------------------------------------------
+# replace
+# ---------------------------------------------------------------------------
+
+
+def _outward_normal(face: cadquery.Face) -> Vec3:
+    n = face.normalAt(face.Center())
+    return (n.x, n.y, n.z)
+
+
+def _extruded(face: cadquery.Face, direction: Vec3, length: float) -> cadquery.Shape:
+    return cadquery.Solid.extrudeLinear(face, cadquery.Vector(*(c * length for c in direction)))
+
+
+def replace_faces(shape: cadquery.Shape, face_indices: Sequence[int], tool: cadquery.Face) -> cadquery.Shape:
+    """取代面: move ``face_indices`` onto the surface of ``tool`` (a plane or another face).
+
+    The material between a face and the tool surface, seen along the face's normal inside the face's outline,
+    is added (tool outside the body) or cut away (tool inside it). The outline keeps its sides: they extend or
+    shorten straight along the normal.
+    """
+    index, solid, faces = _owner(shape, face_indices)
+    before = measure_volume(solid).value
+    box = solid.BoundingBox()
+    tool_box = tool.BoundingBox()
+    size = max(box.xlen, box.ylen, box.zlen, tool_box.xlen, tool_box.ylen, tool_box.zlen) * 3.0 + 10.0
+    added: list[cadquery.Shape] = []
+    removed: list[cadquery.Shape] = []
+    for face in faces:
+        normal = _outward_normal(face)
+        back = (-normal[0], -normal[1], -normal[2])
+        for footprint_dir, tool_dir, bucket in ((normal, back, added), (back, normal, removed)):
+            try:
+                region = common(_extruded(face, footprint_dir, size), _extruded(tool, tool_dir, size))
+            except KernelError:
+                continue  # the tool lies on the other side: nothing to add (or to cut) here
+            if measure_volume(region).value > _MIN_VOLUME:
+                bucket.append(region)
+    if not added and not removed:
+        raise KernelError("取代後實體沒有改變：目標面已經在刀具面上，或刀具面沒有涵蓋目標面的範圍")
+    result: cadquery.Shape = solid
+    try:
+        for piece in added:
+            result = fuse(result, piece, keep_small_solids=True)
+        for piece in removed:
+            result = cut(result, piece, keep_small_solids=True)
+    except KernelError as exc:
+        raise KernelError(f"取代面的布林運算失敗：{exc}") from None
+    result = _as_solid(result, "取代面")
+    if len(result.Solids()) > 1:
+        raise KernelError("取代後的實體分成了多個部分（刀具面可能把目標面削穿了），已中止")
+    if abs(measure_volume(result).value - before) < 1e-9 * max(before, 1.0):
+        raise KernelError("取代後實體沒有改變")
     return replace_body(shape, index, [result])
 
 

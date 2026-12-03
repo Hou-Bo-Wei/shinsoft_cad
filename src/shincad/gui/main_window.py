@@ -40,7 +40,12 @@ from shincad.gui.graphics_context import GraphicsContext
 from shincad.gui.icons import icon
 from shincad.gui.sheetmetal import SheetMetalTools
 from shincad.gui.body_tools import DIRECT_TAB, BodyTools
+from shincad.gui.surface_tools import SURFACE_TAB, SurfaceTools
 from shincad.gui.material_ui import MaterialTools
+from shincad.gui.appearance_ui import APPEARANCE_TAB, AppearanceTools
+from shincad.gui.face_handle import FaceHandle
+from shincad.gui.thread_ui import ThreadTools
+from shincad.gui.weldment_ui import WELDMENT_TAB, WeldmentTools
 from shincad.gui.config_tools import ConfigurationTools
 from shincad.gui.left_pane import LeftPane
 from shincad.gui.model_picker import ModelPicker
@@ -49,6 +54,7 @@ from shincad.gui.property_panel import PropertyPanel
 from shincad.gui.selection import SelectionModel
 from shincad.gui.selection_sync import SelectionTreeSync
 from shincad.gui.sketch.editor import SketchEditor
+from shincad.gui.sketch3d.editor3d import Sketch3DEditor
 from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 from shincad.gui.view_actions import VIEW_SHORTCUTS, VISIBILITY_ITEMS, ViewActions  # noqa: F401  (re-exported)
@@ -99,7 +105,11 @@ class MainWindow(QMainWindow):
         self.evaluate = EvaluateTools(self)
         self.sheetmetal = SheetMetalTools(self)
         self.bodies = BodyTools(self)
+        self.surface_tools = SurfaceTools(self)  # Wave AD
         self.material_tools = MaterialTools(self)
+        self.threads = ThreadTools(self)  # Wave AE
+        self.weldment = WeldmentTools(self)  # Wave AC
+        self.appearance = AppearanceTools(self)
         self._build_menus()
         step("建立選單與選取工具…")
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
@@ -109,10 +119,16 @@ class MainWindow(QMainWindow):
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         step("建立草圖編輯器…")
         self.sketch_editor = SketchEditor(self)
+        self.sketch3d_editor = Sketch3DEditor(self)  # Wave AC
+        for menu_action in self.menuBar().actions():
+            if menu_action.text() == "插入" and menu_action.menu() is not None:
+                menu_action.menu().insertAction(self.extrude_boss_action, self.sketch3d_editor.insert_action)
         self.graphics_context = GraphicsContext(self)
+        self.face_handle = FaceHandle(self)  # Wave AE: drag arrow for 移動面 / 偏移面
         self.dimension_overlay = self.graphics_context.overlay
         self.left_pane.add_property_page(self.property_panel)
         self.left_pane.add_property_page(self.sketch_editor.panel)
+        self.left_pane.add_property_page(self.sketch3d_editor.panel)
         self.view_actions.add_relations_action(self.sketch_editor.relations_action, self.sketch_editor.toggle_relations)
         step("建立指令列…")
         self._build_status_bar()
@@ -166,7 +182,7 @@ class MainWindow(QMainWindow):
 
     def _ai_blocker(self) -> str | None:
         """Why the assistant cannot start now: it edits the document, so no sketch or form may be open."""
-        if self.sketch_editor.active:
+        if self.sketch_editor.active or self.sketch3d_editor.active:
             return "請先結束草圖，再請 AI 助手建模。"
         if self.property_panel.mode != "idle":
             return "請先完成或取消目前的特徵表單，再請 AI 助手建模。"
@@ -254,6 +270,7 @@ class MainWindow(QMainWindow):
         )
         file_menu.addSeparator()
         self.export_action = self._add_enabled(file_menu, "匯出…", self.file_ui.export, "export", "匯出 STL、STEP 或 OBJ")
+        self.appearance.add_to_file_menu(file_menu)
         self.drawing_action = self._add_enabled(
             file_menu, "從零件建立工程圖…", self.make_drawing, "drawing", "以這個零件建立工程圖（標準三視圖、尺寸、PDF／DXF 輸出）"
         )
@@ -370,6 +387,9 @@ class MainWindow(QMainWindow):
             reference_menu, "基準軸", self.insert_reference_axis, "ref_axis", "由邊、兩點、圓柱面或兩平面建立基準軸"
         )
         self.bodies.add_to_menu(insert_menu)
+        self.surface_tools.add_to_menu(insert_menu)
+        self.threads.add_to_menu(insert_menu)
+        self.weldment.add_to_menu(insert_menu)
         self.sheetmetal.add_to_menu(insert_menu)
         self.config_tools.add_to_menu(insert_menu)
 
@@ -438,10 +458,16 @@ class MainWindow(QMainWindow):
                 ),
             ],
         )
-        manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items])
+        manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items, None, self.sketch3d_editor.insert_action])
         manager.add_tab("鈑金", self.sheetmetal.command_items())
         manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action])
-        manager.add_tab(DIRECT_TAB, self.bodies.direct_items())
+        manager.add_tab(SURFACE_TAB, self.surface_tools.command_items())
+        manager.add_tab(DIRECT_TAB, [
+            *self.bodies.direct_items(), None, self.threads.replace_face_action, None,
+            CommandStack(self.threads.cosmetic_action, self.threads.thread_action),  # kept off 特徵: that row has no room left
+        ])
+        manager.add_tab(APPEARANCE_TAB, self.appearance.command_items())
+        manager.add_tab(WELDMENT_TAB, self.weldment.command_items())
         manager.set_current_tab("特徵")
 
     def _load_view_animation_setting(self) -> None:
@@ -511,11 +537,13 @@ class MainWindow(QMainWindow):
         self.controller.error.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.feature_tree.selection_changed.connect(self._refresh_state)
         self.feature_tree.edit_requested.connect(self.edit_feature)
+        self.feature_tree.cutlist_requested.connect(self.weldment.show_cut_list)
+        self.feature_tree.cutlist_export_requested.connect(self.weldment.export_csv)
         self.feature_tree.material_requested.connect(self.material_tools.edit_material)
         self.property_panel.feature_created.connect(self.feature_tree.select_feature)
         self.property_panel.set_sketch_editing_enabled(True)
-        self.property_panel.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
-        self.feature_tree.edit_sketch_requested.connect(self.sketch_editor.begin_edit)
+        self.property_panel.edit_sketch_requested.connect(self._edit_sketch)
+        self.feature_tree.edit_sketch_requested.connect(self._edit_sketch)
         self.feature_tree.selection_changed.connect(self._sync_selected_sketch)
         self.sketch_editor.mode_changed.connect(self._refresh_state)
         self.sketch_editor.mode_changed.connect(self._on_sketch_mode_changed)
@@ -525,6 +553,9 @@ class MainWindow(QMainWindow):
         self.property_panel.placement_changed.connect(self._set_point_placement)
         self.property_panel.preview_changed.connect(self.viewport.set_preview)
         self.sketch_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
+        self.sketch3d_editor.mode_changed.connect(self._refresh_state)
+        self.sketch3d_editor.mode_changed.connect(self._on_sketch3d_mode_changed)
+        self.sketch3d_editor.mode_changed.connect(lambda active: self.picker.set_enabled(not active))
         self.controller.view_changed.connect(self.view_actions.sync_visibility)
         self.view_actions.sync_visibility()
 
@@ -536,6 +567,22 @@ class MainWindow(QMainWindow):
             self.sketch_editor.confirm()
         else:
             self.sketch_editor.insert_sketch()
+
+    def _edit_sketch(self, feature_id: str) -> None:
+        """編輯草圖: the 2D or the 3D sketch editor, by the type of the feature."""
+        part = self.controller.part
+        feature = next((f for f in part.features if f.id == feature_id), None) if part is not None else None
+        if feature is not None and feature.type == "sketch3d":
+            self.sketch3d_editor.begin_edit(feature_id)
+        else:
+            self.sketch_editor.begin_edit(feature_id)
+
+    def _on_sketch3d_mode_changed(self, active: bool) -> None:
+        """A 3D sketch is open: the PropertyManager shows its panel and everything else is frozen."""
+        self.command_manager.setEnabled(not active)
+        self.menuBar().setEnabled(not active)
+        self._update_property_manager()
+        self._update_titles()
 
     def _smart_dimension(self) -> None:
         self.sketch_editor.start_smart_dimension()
@@ -556,6 +603,10 @@ class MainWindow(QMainWindow):
             self.flyout.detach()
             pane.take_back_tree()
             pane.show_property_manager(self.sketch_editor.panel)
+        elif self.sketch3d_editor.active:
+            self.flyout.detach()
+            pane.take_back_tree()
+            pane.show_property_manager(self.sketch3d_editor.panel)
         elif self.property_panel.mode != "idle":
             tree = pane.release_tree()
             self.flyout.attach(tree)
@@ -569,12 +620,16 @@ class MainWindow(QMainWindow):
 
     def _update_confirmation_corner(self) -> None:
         """✓ / ✗ at the viewport's top-right while a sketch or a feature form is open."""
-        self.confirmation_corner.set_open(self.sketch_editor.active or self.property_panel.mode != "idle")
+        self.confirmation_corner.set_open(
+            self.sketch_editor.active or self.sketch3d_editor.active or self.property_panel.mode != "idle"
+        )
 
     def _update_titles(self) -> None:
         part = self.controller.part
         if self.sketch_editor.active:
             name = self.sketch_editor.editing_name()
+        elif self.sketch3d_editor.active:
+            name = self.sketch3d_editor.editing_name()
         else:
             name = part.name if part is not None else ""
         self.editing_label.setText(f"正在編輯：{name}" if name else "")
@@ -583,12 +638,16 @@ class MainWindow(QMainWindow):
     def _corner_confirmed(self) -> None:
         if self.sketch_editor.active:
             self.sketch_editor.confirm()
+        elif self.sketch3d_editor.active:
+            self.sketch3d_editor.confirm()
         else:
             self.property_panel.apply()
 
     def _corner_cancelled(self) -> None:
         if self.sketch_editor.active:
             self.sketch_editor.cancel()
+        elif self.sketch3d_editor.active:
+            self.sketch3d_editor.cancel()
         else:
             self.property_panel.cancel()
 
@@ -597,6 +656,8 @@ class MainWindow(QMainWindow):
     def _fit_all(self) -> None:
         if self.sketch_editor.active:
             self.sketch_editor.fit_view()
+        elif self.sketch3d_editor.active:
+            self.sketch3d_editor.fit_view()
         else:
             self.viewport.fit_all()
 
@@ -632,7 +693,7 @@ class MainWindow(QMainWindow):
 
     def _sync_selected_sketch(self) -> None:
         selected = self.feature_tree.selected_feature()
-        sketch_id = selected.id if selected is not None and selected.type == "sketch" else None
+        sketch_id = selected.id if selected is not None and selected.type in ("sketch", "sketch3d") else None
         self.viewport_sync.set_selected_sketch(sketch_id)
 
     def _refresh_state(self) -> None:
@@ -640,9 +701,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(controller.window_title())
         self.sheetmetal.refresh_state()
         self.bodies.refresh_state()
+        self.surface_tools.refresh_state()
+        self.threads.refresh_state()
+        self.weldment.refresh_state()
+        self.appearance.refresh_state()
         self.config_tools.refresh_state()
         evaluate = self.evaluate
-        if self.sketch_editor.active or controller.locked:
+        if self.sketch_editor.active or self.sketch3d_editor.active or controller.locked:
             # The document is frozen while a sketch is open or the AI assistant is editing it.
             for action in (
                 self.new_action, self.open_action, self.save_action, self.save_as_action,
@@ -651,17 +716,17 @@ class MainWindow(QMainWindow):
                 self.sweep_boss_action, self.sweep_cut_action, self.loft_boss_action, self.loft_cut_action,
                 self.ref_plane_action, self.ref_axis_action, self.cpoint_action, self.rpoint_action,
                 *self._sketch_dependent_actions(), *self._solid_actions(),
-                evaluate.measure_action, evaluate.mass_properties_action,
+                evaluate.measure_action, evaluate.mass_properties_action, self.sketch3d_editor.insert_action,
             ):
                 action.setEnabled(False)
-            self.sketch_action.setEnabled(self.sketch_editor.active)  # it reads 結束草圖 now
+            self.sketch_action.setEnabled(self.sketch_editor.active)  # it reads 結束草圖 now (a 3D sketch ends in the corner)
             self.feature_tree.setEnabled(False)
             self.param_table.setEnabled(False)
             return
         for action in (
             self.new_action, self.open_action, self.save_action, self.save_as_action,
             self.sketch_action, self.ref_plane_action, self.ref_axis_action, self.cpoint_action, self.rpoint_action,
-            self.rebuild_action, evaluate.measure_action,
+            self.rebuild_action, evaluate.measure_action, self.sketch3d_editor.insert_action,
         ):
             action.setEnabled(True)
         self.feature_tree.setEnabled(True)
@@ -711,7 +776,12 @@ class MainWindow(QMainWindow):
     # -- actions ---------------------------------------------------------------------------
 
     def edit_feature(self, feature_id: str) -> None:
-        """Show the feature in the PropertyManager."""
+        """Show the feature in the PropertyManager (a 3D sketch opens its editor)."""
+        part = self.controller.part
+        feature = next((f for f in part.features if f.id == feature_id), None) if part is not None else None
+        if feature is not None and feature.type == "sketch3d":
+            self.sketch3d_editor.begin_edit(feature_id)
+            return
         self.property_panel.edit_feature(feature_id)
 
     def insert_extrude(self, mode: str) -> bool:
@@ -845,7 +915,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
-        if not self.sketch_editor.request_close():
+        if not self.sketch_editor.request_close() or not self.sketch3d_editor.request_close():
             event.ignore()
             return
         if not self.file_ui.confirm_discard():
