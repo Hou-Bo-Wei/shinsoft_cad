@@ -147,7 +147,7 @@ def test_list_feature_types_in_fresh_interpreter():
     assert [n for n in names if n in WAVE_U_TYPES] == WAVE_U_TYPES
     assert str([n for n in names if n not in WAVE_U_TYPES]) == (
         "['box', 'cylinder', 'ref_plane', 'ref_axis', 'fillet', 'chamfer', 'hole', 'shell', 'draft', "
-        "'linear_pattern', 'circular_pattern', 'mirror', 'cpoint', 'rpoint', 'sketch', 'extrude', 'revolve', 'sweep', 'loft', 'curve_pattern', 'sketch_pattern']"
+        "'linear_pattern', 'circular_pattern', 'mirror', 'cpoint', 'rpoint', 'dome', 'sketch', 'extrude', 'revolve', 'sweep', 'loft', 'curve_pattern', 'sketch_pattern', 'rib']"
     )
 
 
@@ -182,8 +182,8 @@ def test_app_path_registers_sketch_features_and_loads_a_document(sketch_asset):
     registered = ast.literal_eval(_line(out, "REGISTERED"))
     # the sheet-metal providers load with the first feature lookup, so they may not be there yet
     assert str([n for n in registered if n not in WAVE_U_TYPES]) == (
-        "['box', 'chamfer', 'circular_pattern', 'cpoint', 'curve_pattern', 'cylinder', 'draft', 'extrude', 'fillet', 'hole', "
-        "'linear_pattern', 'loft', 'mirror', 'ref_axis', 'ref_plane', 'revolve', 'rpoint', 'shell', 'sketch', 'sketch_pattern', 'sweep']"
+        "['box', 'chamfer', 'circular_pattern', 'cpoint', 'curve_pattern', 'cylinder', 'dome', 'draft', 'extrude', 'fillet', 'hole', "
+        "'linear_pattern', 'loft', 'mirror', 'ref_axis', 'ref_plane', 'revolve', 'rib', 'rpoint', 'shell', 'sketch', 'sketch_pattern', 'sweep']"
     )
     assert _line(out, "STATES") == "['ok', 'ok']"
     assert _line(out, "VOLUME") == "500.0"
@@ -202,8 +202,8 @@ def test_ensure_loaded_is_idempotent():
     assert [n for n in names if n in WAVE_U_TYPES] == WAVE_U_TYPES
     assert [n for n in names if n not in WAVE_U_TYPES] == [
         "box", "cylinder", "ref_plane", "ref_axis", "fillet", "chamfer", "hole", "shell", "draft",
-        "linear_pattern", "circular_pattern", "mirror", "cpoint", "rpoint", "sketch", "extrude", "revolve", "sweep", "loft",
-        "curve_pattern", "sketch_pattern",
+        "linear_pattern", "circular_pattern", "mirror", "cpoint", "rpoint", "dome", "sketch", "extrude", "revolve", "sweep", "loft",
+        "curve_pattern", "sketch_pattern", "rib",
     ]
     assert sys.modules["shincad.sketch"] is module
 

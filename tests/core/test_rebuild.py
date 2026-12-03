@@ -532,7 +532,7 @@ def test_registry_has_only_builtin_types_after_all_tests():
         "box", "cylinder", "sketch", "extrude", "revolve", "ref_plane", "ref_axis",
         "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",
-        "curve_pattern", "sketch_pattern",
+        "curve_pattern", "sketch_pattern", "dome", "rib",
     }
 
 

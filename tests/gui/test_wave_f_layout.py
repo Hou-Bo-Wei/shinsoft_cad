@@ -68,7 +68,7 @@ def test_startup_layout_has_every_solidworks_region(window):
     assert window.task_pane.tab_names() == ["AI 助手"]
     assert window.task_pane.width() == window.task_pane.collapsed_width() < 40
     # CommandManager: tabs below the button row, text under the big icons
-    assert window.command_manager.tab_names() == ["特徵", "草圖", "評估"]
+    assert window.command_manager.tab_names() == ["特徵", "草圖", "鈑金", "評估"]
     assert window.command_manager.current_tab() == "特徵" and window.command_manager.text_visible
     # status bar: prompt on the left, 正在編輯 and the unit system on the right
     assert window.statusBar().currentMessage() == "就緒"
