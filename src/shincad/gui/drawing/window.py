@@ -45,6 +45,7 @@ from shincad.gui.drawing.panels import DrawingTree, PropertiesPanel, ToolPanel
 from shincad.gui.drawing.scene import DrawingView, SheetScene
 from shincad.gui import thumbnails
 from shincad.gui.productivity import ProductivityHost
+from shincad.gui.tutorial_ui import TutorialUi
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 
 _logger = logging.getLogger("shincad.gui")
@@ -150,6 +151,8 @@ class DrawingWindow(QMainWindow):
             file_menu=self.file_menu, tools_menu=self.tools_menu, gesture_widget=self.view.viewport(), task_pane=self.task_pane,
             save_first=self.save, open_path=self.open_recent_path, open_ai_settings=self.open_ai_settings,
         )
+        self.tutorial_ui = TutorialUi(self, "drawing")  # Wave BF: 說明 → 新手教學…
+        self.tutorial_ui.install_help_menu(self.menuBar())
 
     def open_recent_path(self, path: str) -> bool:
         """檔案 → 最近開啟: always a window of its own (this one keeps its drawing)."""

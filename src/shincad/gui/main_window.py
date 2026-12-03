@@ -68,6 +68,7 @@ from shincad.gui.sketch.plane_pick import PlanePicker
 from shincad.gui.sketch3d.editor3d import Sketch3DEditor
 from shincad.gui.chat_panel import ChatPanel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
+from shincad.gui.tutorial_ui import TutorialUi
 from shincad.gui.view_actions import VIEW_SHORTCUTS, VISIBILITY_ITEMS, ViewActions  # noqa: F401  (re-exported)
 from shincad.gui.view_hud import ViewHud
 from shincad.gui.viewport import ViewportWidget
@@ -459,6 +460,8 @@ class MainWindow(QMainWindow):
         )
 
         help_menu = self.menuBar().addMenu("說明")
+        self.tutorial_ui = TutorialUi(self, "part")  # Wave BF: 新手教學
+        help_menu.addAction(self.tutorial_ui.browser_action)
         self._add_enabled(help_menu, "關於", self._about, "info", "顯示版本資訊")
 
     def _add_enabled(

@@ -635,3 +635,14 @@
 - **入口**：零件 `EvaluateTools.measure_action`（`measure_tool` 屬性），組合件 `gui/assembly/measure_ui.py` 的 `AssemblyMeasure`（「工具 → 評估」與「評估」分頁最前面）。`ModelPicker`／`AssemblyPicker` 各加一個唯讀屬性 `hover_target`。
 - **沒做**：自訂距離（每個項目各自選最短／中心／最長）；建立感測器；AI 助手沒有量測指令（本來就沒有），所以沒有要對齊的數字；工程圖視窗沒有量測指令；組合件的零組件整件（輕量化只有粗網格的零組件）不能量。
 - **測試**：`tests/kernel/test_wave_bd_measure.py`（15）、`tests/gui/test_wave_bd_measure_ui.py`（真實 Qt、副螢幕）；因本 Wave 改了 `tests/kernel/test_measure.py`（面多周長、三項給總和）、`tests/gui/test_wave_f_layout.py`／`test_wave_ag_ui.py`（量測改成面板）。探測 `build/probe_wave_bd.py`，截圖 `build/waveBD_*.png`。
+
+### Wave BF 實作備忘（新手教學框架 + 第一課「第一個零件」）
+說明 → 新手教學… 開課程瀏覽器；選課後右側出現教學窗格（上一步／下一步／示範這一步／結束），橘色閃爍框指出要按的位置，做到了自動前進，進度存檔。教學內容是純資料，之後的課程只要照 `docs/教學/撰寫教學.md` 在 `src/shincad/tutorials/lessons/` 加一個模組。
+- **課程格式**（Qt 無關，`src/shincad/tutorials/`）：`model.py` 的 `Lesson`／`Step`（`id`、`title`、`text`、`clicks`、`tip`、`targets`、`check`、`demo`、`image`、`shot`）。`check(name, **params)` 是完成條件（`checks.py`、`checks_assembly.py` 的具名檢查，看結果不看順序，所以使用者怎麼點都行）；`command(...)`（跟 AI 助手同一組 Session 指令）與 `ui(op, **params)`（`ui_ops.py`，選取、草圖、表單、面板等）組成示範；`targets` 是 `action:<id>`、`tab:`、`field:<type>.<key>`、`ui:`、`tree:`、`menu:`。課程由 `catalog.py` 自動探索（`lessons/` 底下的模組），編號區間依類別（入門 1–9、零件 10–29、組合件 30–39、工程圖 40–49、進階 50–99）。
+- **驗證**：`validate.py` 檢查格式與風格；`LessonRunner.run_all(strict=True)` 用 `HeadlessHost`（不開視窗）把整課示範跑一遍，要求每個檢查示範前為假、示範後為真。`tests/tutorials` 對目錄中每一課參數化。
+- **GUI**（`gui/tutorial_*.py`）：`GuiHost` 在真實視窗執行同樣的操作；`PulseRing` 是遮罩過的原生子視窗，所以能蓋在 VTK 上；窗格是右側 `QDockWidget`（不蓋圖形區）。每個視窗（零件、組合件、工程圖）都有 `tutorial_ui`；別種視窗的課程會開自己的視窗。
+- **文字版**：`tools/make_tutorial_docs.py`（`--screenshots` 在副螢幕跑示範每步一張圖、`--lesson`、`--targets` 列出可用 action id）、`docs/教學/`。（腳本已移到有版控的 `tools/`；`build/probe_wave_bf.py` 仍不收錄）；渲染邏輯在有追蹤的 `shincad.tutorials.docs`。
+- **第一課**：`lessons/l01_first_part.py`，19 步（中心矩形、尺寸、伸長填料、頂面草圖、圓、伸長除料、圓角、材質、質量屬性、存檔）。
+- **改動既有檔案**（只加）：`gui/main_window.py`（說明選單）、`gui/assembly/window.py`、`gui/drawing/window.py`（說明選單與 `tutorial_ui`）、`tests/test_architecture.py`（`tutorials` 加入禁用 Qt／vtk 的層）。
+- **測試**：`tests/tutorials/`（30）、`tests/gui/test_tutorial_ui.py`（20，真實 Qt、副螢幕，含整課 GUI 示範與手動完成）、`tests/test_architecture.py`、既有 `test_main_window`／`test_assembly_window`／`test_drawing_window`／`test_wave_ah_ui` 通過。
+- **沒做／沒驗證**：打包後（frozen）的課程探索（`pkgutil`；spec 已 `collect_submodules("shincad")`，未實測）；`Step.image` 自備圖片不會被打包；每個 CommandManager 分頁的「說明」連結沒做；質量屬性對話框在截圖裡可能落在視窗外；高 DPI 未測。
