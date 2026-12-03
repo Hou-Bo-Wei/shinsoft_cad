@@ -160,7 +160,7 @@ _common = dict(
     entitlements_file=None,
 )
 
-exe = EXE(pyz, a.scripts, [], name="ShinCAD", console=True, **_common)
+exe = EXE(pyz, a.scripts, [], name="ShinCAD", console=True, icon=str(Path(SPECPATH) / "shincad.ico"), **_common)
 
 coll = COLLECT(
     exe,
