@@ -646,6 +646,9 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         super().__init__()
         self.on_left_click: Callable[[float, float], None] | None = None
         self.on_right_click: Callable[[float, float], None] | None = None
+        #: Right-button drags (滑鼠手勢): ``f(dx, dy, final)`` with the drag so far in pixels (y grows downwards); ``final`` is
+        #: True on release. While a drag is going on no right click is reported.
+        self.on_right_drag: Callable[[float, float, bool], None] | None = None
         #: ``f(x, y)`` (y from the top) on the second press of a double click with the left button.
         self.on_double_click: Callable[[float, float], None] | None = None
         #: ``f(x, y)`` (y from the top) while the mouse moves with no camera drag.
@@ -765,6 +768,11 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         if self._drag_mode is None:
             if self._left_drag_move():
                 return
+            if self.on_right_drag is not None and "right" in self._press_pos and self._interactor is not None:
+                press = self._press_pos["right"]
+                x, y = self._interactor.GetEventPosition()
+                self.on_right_drag(x - press[0], press[1] - y, False)  # VTK's y grows upwards
+                return
             if self.on_hover is not None and self._interactor is not None and not self._press_pos:
                 self.on_hover(self._interactor.GetEventPosition()[0], _event_y_top(self._interactor))
             return
@@ -834,4 +842,11 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         self._press_pos["right"] = tuple(self._interactor.GetEventPosition())  # type: ignore[union-attr]
 
     def _on_right_release(self, obj: vtk.vtkObject, event: str) -> None:
+        press = self._press_pos.get("right")
+        if self.on_right_drag is not None and press is not None and self._interactor is not None:
+            x, y = self._interactor.GetEventPosition()
+            if math.dist((x, y), press) > self.DRAG_THRESHOLD_PX:
+                self._press_pos.pop("right", None)
+                self.on_right_drag(x - press[0], press[1] - y, True)
+                return
         self._dispatch_release("on_right_click", "right")

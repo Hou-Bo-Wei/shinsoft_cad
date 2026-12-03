@@ -61,6 +61,7 @@ _PLANE_LABELS = {"top": "上視基準面", "front": "前視基準面", "right": 
 
 SOURCE_TYPES = (
     "origin", "datum_plane", "ref_plane", "datum_axis", "ref_axis", "edge", "vertex", "edge_center", "sketch_entity",
+    "equation", "section",
 )
 
 
@@ -275,7 +276,9 @@ def describe_source(source: dict, env: ExternalEnv | None = None) -> str:
         except ExternalReferenceError:
             name = None
         return f"草圖「{name or source.get('feature')}」的圖元 {source.get('entity')}"
-    return {"edge": "模型邊線", "vertex": "模型頂點", "edge_center": "圓形邊線的圓心"}.get(str(kind), "外部參考")
+    return {
+        "edge": "模型邊線", "vertex": "模型頂點", "edge_center": "圓形邊線的圓心", "equation": "方程式曲線", "section": "交叉曲線",
+    }.get(str(kind), "外部參考")
 
 
 def resolve_source(source: dict, plane: SketchPlane, env: ExternalEnv) -> Geometry:
@@ -312,6 +315,15 @@ def resolve_source(source: dict, plane: SketchPlane, env: ExternalEnv) -> Geomet
             return ("point", plane.to_2d((c.x, c.y, c.z)))
         if kind == "sketch_entity":
             return _entity_geometry(plane, env.sketch(source.get("feature"))[1], source.get("entity"))
+        if kind == "equation":
+            from shincad.sketch import equation
+
+            points, closed = equation.curve_points(source)
+            return ("spline", tuple(points), closed)
+        if kind == "section":
+            from shincad.sketch.intersect import resolve_section
+
+            return resolve_section(source, plane, env)
     except ExternalReferenceError:
         raise
     except (KernelError, SketchError, TypeError, ValueError, KeyError, IndexError) as exc:

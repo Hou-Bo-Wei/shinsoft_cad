@@ -8,10 +8,12 @@ the display up to date and, on 確認, stores the result with one document comma
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QFileDialog,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -19,9 +21,12 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
+from shincad.core import doc_props
+from shincad.core.units import format_length
 from shincad.core.params import ParameterError
 from shincad.core.builtin_commands import default_feature_name
 from shincad.core.features import get_feature_type
+from shincad.gui import units_ui
 from shincad.gui.actions import make_action
 from shincad.gui.command_manager import CommandGroup
 from shincad.gui.sketch import dimensioning
@@ -86,19 +91,32 @@ TOOL_INFO = {
     "rotate_entities": ("旋轉圖元", "繞指定中心旋轉選取的圖元"),
     "scale_entities": ("縮放圖元", "以指定基準點縮放選取的圖元"),
     "convert_entities": ("轉換圖元", "把模型的邊線（或 3D 選取的面、其他草圖）投影成這張草圖的固定圖元"),
+    "slot_center": ("中心點直槽口", "點選槽口的中心點與一端的圓心（另一端對稱），再移動滑鼠決定寬度"),
+    "slot_arc3": ("3 點圓弧槽口", "點選中心弧的起點、終點與經過的一點，再移動滑鼠決定寬度"),
+    "slot_arc_center": ("中心點圓弧槽口", "點選圓心、中心弧的起點與終點方向，再移動滑鼠決定寬度"),
+    "split_entity": ("分割圖元", "在直線、圓弧或雲形線上點一下，把它從那裡切成兩段（共用新點）"),
+    "equation_curve": ("方程式曲線", "輸入 y = f(x) 或參數式 x(t)、y(t) 與範圍，產生曲線（可用全域參數；選取後可更新式子）"),
+    "intersection_curve": ("交叉曲線", "把草圖平面與模型相交的線轉成草圖圖元，會隨模型更新"),
+    "sketch_picture": ("草圖圖片", "把 PNG／JPG 圖片放在草圖平面上當描圖底圖；可調位置、大小、旋轉與透明度，圖片存在檔案裡"),
+    "make_block": ("製作區塊", "把選取的圖元做成區塊；之後可用「插入區塊」放更多實例"),
+    "insert_block": ("插入區塊", "點選位置放置區塊的實例，可設定旋轉與縮放；編輯區塊後所有實例一起更新"),
+    "edit_block": ("編輯區塊", "打開區塊的內容修改，完成後所有實例一起更新"),
+    "explode_block": ("分解區塊", "把區塊實例分解成一般圖元"),
     "dimension": ("智慧型尺寸", "點選圖元後移動滑鼠預覽，再點一下放置並輸入數值；在草圖外選了草圖或平面也可直接開始標註"),
 }
 #: Layout of the command manager's 草圖 tab after the 草圖 button: tool names (a tuple = one drop-down
 #: group), None = separator. SolidWorks' order; 選取 is reached with Esc or the right-click menu.
 TOOL_LAYOUT = (
     ("dimension",),
-    ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"), ("slot",),
+    ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
+    ("slot", "slot_center", "slot_arc3", "slot_arc_center"),
     ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("ellipse", "ellipse_partial"), ("polygon",),
-    ("spline",), ("fillet_sketch", "chamfer_sketch"),
+    ("spline", "equation_curve"), ("fillet_sketch", "chamfer_sketch"),
     ("point",), ("text",), None,
-    ("trim", "extend"), ("convert_entities",), ("offset",), ("mirror_sketch",),
+    ("trim", "extend", "split_entity"), ("convert_entities", "intersection_curve"), ("offset",), ("mirror_sketch",),
     ("pattern_linear_sketch", "pattern_circular_sketch"),
-    ("move_entities", "copy_entities", "rotate_entities", "scale_entities"), None,
+    ("move_entities", "copy_entities", "rotate_entities", "scale_entities"),
+    ("sketch_picture",), ("make_block", "insert_block", "edit_block", "explode_block"), None,
 )
 #: Key of the smart dimension (打 D in a sketch).
 DIMENSION_SHORTCUT = "D"
@@ -411,7 +429,10 @@ class SketchEditor(QObject):
         self._panel_key = None
         self.ws = SketchWorkspace(sketch)
         self.ws.external_items = self._external_items_provider(feature_id)
+        self.ws.model_shape = self._model_shape_provider(feature_id)
+        self.ws.ask_image = self.ask_image
         self.ws.show_relations = self.relations_action.isChecked()
+        self._apply_document_properties()
         self.ws.grid_visible = self.grid_action.isChecked()
         self.ws.grid_snap = self.grid_snap_action.isChecked()
         plane = sketch.plane
@@ -595,6 +616,8 @@ class SketchEditor(QObject):
         if self.tool is None:
             return
         self.tool.invoke(key)
+        for option_key, value in self.tool.options.items():  # a tool may have changed its own settings
+            self.panel.set_option_value(option_key, value)
         self._after_tool_event()
 
     def set_tool_option(self, key: str, value: object) -> None:
@@ -743,7 +766,12 @@ class SketchEditor(QObject):
             self.dof_label.setStyleSheet("" if ws.solve_ok else "color: #c0392b;")
             self.panel.set_status(ws.status_text(), problem=not ws.solve_ok)
             if self.last_pos is not None:
-                self.coord_label.setText(f"X {self.last_pos[0]:.2f}  Y {self.last_pos[1]:.2f} mm")
+                units = ws.units
+                if units.is_default:
+                    self.coord_label.setText(f"X {self.last_pos[0]:.2f}  Y {self.last_pos[1]:.2f} mm")
+                else:
+                    x, y = (format_length(v, units, trim=False) for v in self.last_pos)
+                    self.coord_label.setText(f"X {x}  Y {y} {units.length}")
             entities = [i for i in ws.selection if i in ws.sketch.entities]
             # Computing the applicable constraints probes the engine; redo it only when
             # the selection or the set of entities/constraints changed.
@@ -968,6 +996,34 @@ class SketchEditor(QObject):
 
         return ConvertContext(items=items, selected_keys=selected, face_keys=face_edges)
 
+    def _model_shape_provider(self, feature_id: str | None):  # type: ignore[no-untyped-def]
+        """The solid built before this sketch (what an 交叉曲線 cuts), looked up when asked."""
+
+        def shape():  # type: ignore[no-untyped-def]
+            part = self.controller.part
+            if part is None:
+                return None
+            try:
+                env, _listing = external_env_for_part(part, feature_id)
+            except Exception:  # noqa: BLE001  (the model must not stop the sketch from working)
+                return None
+            return env.shape
+
+        return shape
+
+    def ask_image(self) -> tuple[bytes, str] | None:
+        """Let the user pick a PNG or JPEG file for 草圖圖片; (bytes, file name) or None."""
+        path, _filter = QFileDialog.getOpenFileName(
+            self.window, "選擇圖片", "", "圖片 (*.png *.jpg *.jpeg);;所有檔案 (*)"
+        )
+        if not path:
+            return None
+        try:
+            return Path(path).read_bytes(), Path(path).stem
+        except OSError as exc:
+            self._message(f"無法讀取圖片：{exc}")
+            return None
+
     def _external_items_provider(self, feature_id: str | None):  # type: ignore[no-untyped-def]
         """What the dimension tool may pick besides the sketch itself: the model as it is before
         this sketch (edges, vertices, origin, planes, axes) and the earlier sketches; built once."""
@@ -1049,6 +1105,23 @@ class SketchEditor(QObject):
 
     # -- dialogs -----------------------------------------------------------------------------------
 
+    def _units(self):  # type: ignore[no-untyped-def]
+        """The units of the document being edited (文件屬性)."""
+        return units_ui.units_of_controller(self.controller)
+
+    def _apply_document_properties(self) -> None:
+        """A sketch starts with the document's units and, when the document asks for it, the grid on."""
+        assert self.ws is not None
+        units = self._units()
+        self.ws.units = units
+        self.panel.set_units(units)
+        grid = doc_props.get_properties(self.controller.document).grid
+        if grid.visible and not self.grid_action.isChecked():
+            self.grid_action.setChecked(True)
+        if grid.snap and not self.grid_snap_action.isChecked():
+            self.grid_snap_action.setChecked(True)
+        self.ws.grid_spacing = grid.spacing
+
     def _evaluate_number(self, text: str) -> float:
         """Number or global-parameter expression; raises ``ValueError`` with a user-facing message."""
         text = text.strip()
@@ -1081,7 +1154,7 @@ class SketchEditor(QObject):
 
     def _ask_value_inline(self, spec: dimensioning.DimensionSpec, existing: bool):  # type: ignore[no-untyped-def]
         """The small 「修改」 box at the dimension; value, ``(value, type)`` or None."""
-        box = InlineValueBox(spec, existing, self._evaluate_number, self.window)
+        box = InlineValueBox(spec, existing, self._evaluate_number, self.window, units=self._units())
         answer = box.exec_at(self._dimension_anchor(spec))
         box.deleteLater()
         return answer
@@ -1265,6 +1338,15 @@ class SketchEditor(QObject):
         if ws is None or part_id is None:
             return False
         self.panel.flush_text()
+        if ws.block_editing:  # 確認 closes the block first; the sketch itself is confirmed next time
+            try:
+                ws.finish_block_edit()
+            except SketchError as exc:
+                self._message(str(exc))
+                return False
+            self._message("已更新區塊與所有實例")
+            self.refresh()
+            return True
         ws.prune_externals()
         data = ws.sketch.to_dict()
         if self.feature_id is None:
@@ -1306,6 +1388,13 @@ class SketchEditor(QObject):
         """取消: discard the session (asks first when something changed)."""
         if self.ws is None:
             return False
+        if self.ws.block_editing:  # leave the block, keep the sketch
+            if ask and self.ws.modified and not self.confirm_discard():
+                return False
+            self.ws.cancel_block_edit()
+            self._message("已放棄區塊的變更")
+            self.refresh()
+            return True
         if ask and self.ws.modified and not self.confirm_discard():
             return False
         self._end()

@@ -16,6 +16,8 @@ from PySide6.QtWidgets import QFileDialog, QMainWindow
 
 from shincad.core.sheetmetal_features import part_settings
 from shincad.gui.actions import make_action
+from shincad.gui.command_manager import CommandMenu
+from shincad.gui.sheetmetal_ui import FORMING_ACTIONS
 
 __all__ = ["SheetMetalTools"]
 
@@ -59,6 +61,26 @@ class SheetMetalTools(QObject):
         self.closed_corner_action: QAction = make_action(
             window, "閉合角落", "closed_corner", "延伸一個凸緣的端面去閉合與相鄰凸緣之間的角落", self.insert_closed_corner
         )
+        self.profile_flange_action: QAction = make_action(
+            window, "自訂輪廓凸緣", "flange_profile",
+            "邊線凸緣，外形由選取的封閉輪廓草圖決定（梯形、缺口、凸耳…）", self.insert_profile_flange,
+        )
+        #: tool name -> action of the 成形工具 library (百葉窗, 凸點, 壓筋, 抽牙孔, 卡榫)
+        self.forming_actions: dict[str, QAction] = {}
+        for tool, text, icon_name, tip, initial in FORMING_ACTIONS:
+            self.forming_actions[tool] = make_action(
+                window, text, icon_name, tip, lambda _checked=False, t=tool, i=initial: self.insert_forming(t, i)
+            )
+        self.convert_action: QAction = make_action(
+            window, "轉換為鈑金", "convert_sheet",
+            "把等厚度的薄殼零件（例如抽殼後的盒子）轉成可展平的鈑金：選固定面、彎折邊與撕裂邊", self.insert_convert,
+        )
+        self.unfold_action: QAction = make_action(
+            window, "展開", "unfold", "把選取的彎折在 3D 中展平，方便跨過彎折切除（之後用「摺疊」摺回）", self.insert_unfold
+        )
+        self.fold_action: QAction = make_action(
+            window, "摺疊", "fold", "把「展開」特徵展平的彎折摺回去，展開時做的切除會對應回彎折", self.insert_fold
+        )
         self.sketched_bend_action: QAction = make_action(
             window, "繪製的彎折", "sketched_bend", "沿畫在鈑金平面上的一條草圖線折彎", self.insert_sketched_bend
         )
@@ -85,7 +107,12 @@ class SheetMetalTools(QObject):
         """Buttons of the 鈑金 tab."""
         return [
             self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
-            self.sketched_bend_action, self.closed_corner_action, None,
+            self.sketched_bend_action, self.closed_corner_action, self.profile_flange_action, None,
+            CommandMenu(
+                "成形工具", "forming_tool", *self.forming_actions.values(),
+                tooltip="成形工具\n在鈑金平面壓出百葉窗、凸點、壓筋、抽牙孔或卡榫",
+            ),
+            self.convert_action, self.unfold_action, self.fold_action, None,
             self.flatten_action, self.export_action, None, self.sheet_metal_action,
         ]
 
@@ -94,8 +121,13 @@ class SheetMetalTools(QObject):
         submenu = menu.addMenu("鈑金")
         for action in (
             self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
-            self.sketched_bend_action, self.closed_corner_action,
+            self.sketched_bend_action, self.closed_corner_action, self.profile_flange_action,
         ):
+            submenu.addAction(action)
+        forming = submenu.addMenu("成形工具")
+        for action in self.forming_actions.values():
+            forming.addAction(action)
+        for action in (self.convert_action, self.unfold_action, self.fold_action):
             submenu.addAction(action)
         submenu.addSeparator()
         for action in (self.flatten_action, self.export_action, self.sheet_metal_action):
@@ -104,7 +136,8 @@ class SheetMetalTools(QObject):
     def actions(self) -> tuple[QAction, ...]:
         return (
             self.base_flange_action, self.edge_flange_action, self.miter_flange_action, self.hem_action,
-            self.sketched_bend_action, self.closed_corner_action,
+            self.sketched_bend_action, self.closed_corner_action, self.profile_flange_action,
+            *self.forming_actions.values(), self.convert_action, self.unfold_action, self.fold_action,
             self.sheet_metal_action, self.flatten_action, self.export_action,
         )
 
@@ -127,6 +160,13 @@ class SheetMetalTools(QObject):
         self.hem_action.setEnabled(free and solid)
         self.closed_corner_action.setEnabled(free and solid)
         self.sketched_bend_action.setEnabled(free and solid and sketch_selected)
+        self.profile_flange_action.setEnabled(free and solid and sketch_selected)
+        for action in self.forming_actions.values():
+            action.setEnabled(free and solid)
+        has_shape = part is not None and part.shape is not None and bool(part.shape.Solids())
+        self.convert_action.setEnabled(free and has_shape)
+        self.unfold_action.setEnabled(free and solid)
+        self.fold_action.setEnabled(free and solid and self._last_feature("unfold") is not None)
         self.flatten_action.setEnabled(free and solid)
         self.export_action.setEnabled(free and solid)
         self._sync_flat_action()
@@ -190,6 +230,44 @@ class SheetMetalTools(QObject):
 
     def insert_closed_corner(self) -> bool:
         return self._panel().new_feature("closed_corner", {})
+
+    def _last_feature(self, type_name: str):  # type: ignore[no-untyped-def]
+        part = self.window.controller.part  # type: ignore[attr-defined]
+        found = None
+        if part is not None:
+            for feature in part.features:
+                if feature.type == type_name and not feature.suppressed:
+                    found = feature
+        return found
+
+    def insert_forming(self, tool: str, initial: dict) -> bool:
+        """成形工具 of one library entry; a planar face selected in 3D is picked up by the form."""
+        return self._panel().new_feature("forming_tool", {"tool": tool, **initial})
+
+    def insert_convert(self) -> bool:
+        """轉換為鈑金; a part without 鈑金 parameters gets that form first (板厚 must match the walls)."""
+        if self._sheet_feature() is None:
+            self._pending = ("convert_to_sheet_metal", {})
+            return self._panel().new_feature("sheet_metal", {})
+        return self._panel().new_feature("convert_to_sheet_metal", {})
+
+    def insert_unfold(self) -> bool:
+        return self._panel().new_feature("unfold", {})
+
+    def insert_fold(self) -> bool:
+        unfold = self._last_feature("unfold")
+        if unfold is None:
+            self._say("請先建立「展開」特徵")
+            return False
+        return self._panel().new_feature("fold", {"unfold": unfold.id})
+
+    def insert_profile_flange(self) -> bool:
+        """自訂輪廓凸緣; the selected sketch in the tree is the profile."""
+        sketch = self._selected_sketch()
+        if sketch is None:
+            self._say("請先在特徵樹選取凸緣輪廓草圖（封閉輪廓，畫在凸緣所在的平面）")
+            return False
+        return self._panel().new_feature("edge_flange_profile", {"sketch": sketch.id, "angle": DEFAULT_FLANGE_ANGLE})
 
     def insert_sketched_bend(self) -> bool:
         sketch = self._selected_sketch()

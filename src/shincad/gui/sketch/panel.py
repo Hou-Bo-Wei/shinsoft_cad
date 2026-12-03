@@ -29,7 +29,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shincad.core.units import ANGLE_UNITS, MMGS, DocUnits, parse_quantity
 from shincad.gui.icons import icon
+from shincad.gui.units_ui import display_text
 from shincad.gui.sketch.tools import Option, Tool
 from shincad.gui.sketch.relations import relation_label_for
 from shincad.gui.sketch.workspace import relation_label
@@ -37,6 +39,8 @@ from shincad.sketch.model import Sketch
 
 #: Columns of the spline table: (row key, header). Weight and angle are the tangent handle (切線控制點) of the point.
 SPLINE_COLUMNS = (("x", "X"), ("y", "Y"), ("weight", "力度"), ("angle", "角度"))
+#: Which columns of the spline table are lengths / angles (the weight has no unit).
+SPLINE_KINDS = {"x": "length", "y": "length", "angle": "angle"}
 
 HINT_NO_SELECTION = "選取圖元後，可在下方加入限制條件。按住 Ctrl 可連續選取多個（含模型邊線、頂點、其他草圖）。"
 
@@ -68,6 +72,11 @@ FORM_TITLES = {
 
 def _number_text(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".") if abs(value) >= 1e-9 else "0"
+
+
+def _kind_of_unit(unit: str) -> str | None:
+    """The quantity kind of a form field's unit text (``mm`` / ``度``)."""
+    return {"mm": "length", "度": "angle"}.get(unit)
 
 
 class SketchPanel(QWidget):
@@ -137,6 +146,9 @@ class SketchPanel(QWidget):
         self._form_key: object = None
         self.fields: dict[str, QLineEdit] = {}
         self._evaluate: Callable[[str], float] = float
+        self.units: DocUnits = MMGS
+        #: unit text of each field of the open form (the stored unit, ``mm`` / ``度``)
+        self._field_units: dict[str, str] = {}
 
         # the spline form: a table of its points (with the tangent weight and angle where it has a handle)
         self.spline_box = QGroupBox("雲形線參數")
@@ -331,6 +343,33 @@ class SketchPanel(QWidget):
         """Function turning field text (numbers or parameter expressions) into a number."""
         self._evaluate = evaluate
 
+    def set_units(self, units: DocUnits) -> None:
+        """The document's units: lengths and angles in the fields are shown and typed in them (the signals carry mm / degrees)."""
+        self.units = units
+
+    def _factor(self, kind: str | None) -> float:
+        if kind == "length":
+            return self.units.length_factor
+        return ANGLE_UNITS[self.units.angle] if kind == "angle" else 1.0
+
+    def _shown(self, value: float, kind: str | None) -> str:
+        factor = self._factor(kind)
+        return _number_text(value) if factor == 1.0 else display_text(value / factor)
+
+    def _unit_name(self, unit: str) -> str:
+        kind = _kind_of_unit(unit)
+        if kind == "length":
+            return self.units.length
+        if kind == "angle":
+            return "度" if self.units.angle == "deg" else "rad"
+        return unit
+
+    def _number(self, text: str, kind: str | None) -> float:
+        """Stored value (mm / degrees) of field text: in the document's unit, or with a unit of its own (``1in``)."""
+        if kind is None:
+            return self._evaluate(text)
+        return parse_quantity(text, kind, self.units, self._evaluate)
+
     # -- tool settings -------------------------------------------------------------------------
 
     def set_tool(self, tool: Tool | None) -> None:
@@ -397,6 +436,10 @@ class SketchPanel(QWidget):
             check.setChecked(bool(value))
             check.toggled.connect(lambda v, k=key: self.option_changed.emit(k, bool(v)))
             return check
+        if option.kind == "str":
+            edit = QLineEdit(str(value))
+            edit.editingFinished.connect(lambda k=key, e=edit: self.option_changed.emit(k, e.text()))
+            return edit
         combo = QComboBox()
         for choice, label in option.choices:
             combo.addItem(label, choice)
@@ -420,6 +463,8 @@ class SketchPanel(QWidget):
                 widget.setChecked(bool(value))
             elif isinstance(widget, QComboBox):
                 widget.setCurrentIndex(max(widget.findData(value), 0))
+            elif isinstance(widget, QLineEdit):
+                widget.setText(str(value))
         finally:
             widget.blockSignals(False)
 
@@ -444,16 +489,17 @@ class SketchPanel(QWidget):
             self._form_mode, self._form_key = mode, key
             self.form_box.setTitle("參數（輸入後按 Enter 完成這一段）" if mode == "drawing_line" else "參數")
             for name, label, unit in FORM_FIELDS[mode]:
-                edit = QLineEdit(_number_text(values.get(name, 0.0)))
+                self._field_units[name] = unit
+                edit = QLineEdit(self._shown(values.get(name, 0.0), _kind_of_unit(unit)))
                 edit.setToolTip("輸入數值後按 Enter 套用（可用全域參數的運算式）")
                 edit.returnPressed.connect(lambda n=name: self._on_entered(n))
                 self.fields[name] = edit
-                self.form_layout.addRow(f"{label}（{unit}）", edit)
+                self.form_layout.addRow(f"{label}（{self._unit_name(unit)}）", edit)
             self.form_box.setVisible(True)
             return
         for name, edit in self.fields.items():
             if name in values and not edit.hasFocus():
-                edit.setText(_number_text(values[name]))
+                edit.setText(self._shown(values[name], _kind_of_unit(self._field_units.get(name, ""))))
 
     # -- spline table ------------------------------------------------------------------------
 
@@ -488,7 +534,7 @@ class SketchPanel(QWidget):
                     if item is None:
                         item = QTableWidgetItem()
                         self.spline_table.setItem(r, c, item)
-                    item.setText("" if value is None else _number_text(float(value)))
+                    item.setText("" if value is None else self._shown(float(value), SPLINE_KINDS.get(key)))
             self.spline_box.setVisible(True)
         finally:
             self._filling_spline = False
@@ -498,7 +544,7 @@ class SketchPanel(QWidget):
             return
         key = SPLINE_COLUMNS[item.column()][0]
         try:
-            value = self._evaluate(item.text())
+            value = self._number(item.text(), SPLINE_KINDS.get(key))
         except ValueError as exc:
             self.set_status(str(exc), problem=True)
             return
@@ -518,7 +564,7 @@ class SketchPanel(QWidget):
 
     def field_values(self) -> dict[str, float]:
         """Current numbers of the fields; raises ``ValueError`` for text that does not evaluate."""
-        return {name: self._evaluate(edit.text()) for name, edit in self.fields.items()}
+        return {name: self._number(edit.text(), _kind_of_unit(self._field_units.get(name, ""))) for name, edit in self.fields.items()}
 
     def _on_entered(self, name: str) -> None:
         if self._form_mode is None:

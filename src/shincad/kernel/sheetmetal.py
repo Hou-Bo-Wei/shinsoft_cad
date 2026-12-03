@@ -30,6 +30,7 @@ __all__ = [
     "LENGTH_FROM",
     "SKETCH_BEND_POSITIONS",
     "FlatBend",
+    "FlatMark",
     "FlatPattern",
     "bend_allowance",
     "bent_profile",
@@ -643,6 +644,16 @@ class FlatBend:
         return f"{'上' if self.direction == 'up' else '下'} {self.angle:.4g}° R{self.inner_radius:.4g}"
 
 
+@dataclass(frozen=True)
+class FlatMark:
+    """A forming tool in the flat pattern: not flattened, only its footprint outline and centre are shown."""
+
+    tool: str
+    center: tuple[float, float]
+    outline: list[tuple[float, float]]
+    label: str = ""
+
+
 @dataclass
 class FlatPattern:
     """Result of :func:`flat_pattern`."""
@@ -653,6 +664,10 @@ class FlatPattern:
     k_factor: float
     solid: cq.Shape  # the pattern as thin solids (flat pieces and bend strips kept apart), for display
     pieces: list[cq.Face] = field(default_factory=list)  # un-merged flat faces and strips
+    #: face index (in the unfolded shape) -> 4x4 matrix carrying that planar face into the flat plane
+    face_matrices: dict[int, np.ndarray] = field(default_factory=dict)
+    #: forming tools (Wave AJ) shown as outline + centre mark; see ``FlatMark``
+    marks: list["FlatMark"] = field(default_factory=list)
 
     @property
     def bounding_box(self) -> tuple[float, float]:
@@ -807,7 +822,7 @@ def flat_pattern(shape: cq.Shape, thickness: float, k_factor: float) -> FlatPatt
     for piece in pieces:
         solids.append(_extrude(piece, np.array([0.0, 0.0, -thickness])))
     compound = cq.Compound.makeCompound(solids)
-    return FlatPattern(outline, bends, thickness, k_factor, compound, pieces)
+    return FlatPattern(outline, bends, thickness, k_factor, compound, pieces, face_matrices=dict(matrices))
 
 
 def _unfold_bend(  # noqa: PLR0913

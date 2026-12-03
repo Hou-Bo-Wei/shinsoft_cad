@@ -1149,7 +1149,7 @@ def _nest_loops(curves: dict[str, _Curve], loops: list[Loop]) -> list[Profile]:
 
 def find_profiles(sketch: Sketch, tol: float = 1e-6) -> ProfileSet:
     """Extract closed loops and profiles from a sketch's non-construction entities."""
-    return _find_profiles_impl(sketch, tol)
+    return _find_profiles_impl(sketch.expanded() if isinstance(sketch, Sketch) else sketch, tol)
 
 
 def _loop_snap(
@@ -1408,6 +1408,8 @@ def profile_to_face(profile: Profile, sketch: Sketch, tol: float = 1e-6) -> cq.F
 
 def sketch_to_faces(sketch: Sketch, tol: float = 1e-6) -> list[cq.Face]:
     """Extract every closed profile of the sketch as faces on its plane."""
+    if isinstance(sketch, Sketch):
+        sketch = sketch.expanded()  # block instances become real geometry
     ps = find_profiles(sketch, tol)
     if ps.open_entities:
         raise SketchProfileError(
@@ -1443,6 +1445,8 @@ def sketch_to_wire(sketch: Sketch, tol: float = 1e-6) -> cq.Wire:
     ``SketchProfileError`` when there is nothing to chain, the pieces fall into
     more than one chain, or three or more pieces meet at one end (a branch).
     """
+    if isinstance(sketch, Sketch):
+        sketch = sketch.expanded()
     tol = _check_tol(sketch, tol)
     ids = [
         entity.id

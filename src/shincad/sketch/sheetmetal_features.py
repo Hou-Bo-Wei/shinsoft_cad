@@ -171,12 +171,21 @@ _MITER_FLANGE_SCHEMA: dict = {
             "type": "string",
             "enum": list(sme.CORNER_RELIEF_TYPES),
             "default": "none",
-            "description": "斜接角落的釋放槽（彎折交會處）：none＝無；circular＝圓形；square＝方形，大小由 corner_relief_size 指定",
+            "description": (
+                "斜接角落的釋放槽（彎折交會處）：none＝無；circular＝圓形；square＝方形；obround＝長圓形（寬 corner_relief_size、"
+                "長兩倍，沿角落平分線伸進鈑金）；tear＝撕裂（極窄的切縫，長 corner_relief_size，沿角落平分線）；"
+                "大小由 corner_relief_size（或 corner_relief_ratio）指定"
+            ),
         },
         "corner_relief_size": {
             **_NUMBER,
             "default": 0,
-            "description": "角落釋放槽的直徑或邊長（mm，0＝不做）；" + _NUMBER_TEXT,
+            "description": "角落釋放槽的直徑、邊長、寬度或縫長（mm，0＝改用 corner_relief_ratio 算）；" + _NUMBER_TEXT,
+        },
+        "corner_relief_ratio": {
+            **_NUMBER,
+            "default": 0,
+            "description": "角落釋放槽大小對板厚的比例：corner_relief_size 為 0 時，大小 = 比例 × 板厚（例如 1.5；0＝不做）；" + _NUMBER_TEXT,
         },
     },
     "required": ["edges"],
@@ -339,7 +348,7 @@ def _build_miter_flange(ctx: BuildContext) -> object:
             relief_type=relief,
             relief_width=settings.thickness * settings.relief_ratio,
             corner_relief=ctx.choice("corner_relief", sme.CORNER_RELIEF_TYPES, "none"),
-            corner_size=ctx.num("corner_relief_size"),
+            corner_size=ctx.num("corner_relief_size") or ctx.num("corner_relief_ratio") * settings.thickness,
         )
     except KernelError as exc:
         raise FeatureError(f"特徵 {name!r}：{exc}") from None

@@ -150,7 +150,7 @@ class DimensionOverlay(QObject):
     # -- changing a value ---------------------------------------------------------------------------------
 
     def _ask_value_inline(self, item: DimItem, global_pos: QPoint) -> float | None:
-        box = InlineValueBox(unit_spec(item), True, self.window.sketch_editor._evaluate_number, self.window, unit=item.unit)
+        box = InlineValueBox(unit_spec(item), True, self.window.sketch_editor._evaluate_number, self.window, unit=item.unit, units=self.window.sketch_editor._units())
         answer = box.exec_at(global_pos)
         box.deleteLater()
         return None if answer is None else float(answer if not isinstance(answer, tuple) else answer[0])

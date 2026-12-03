@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from shincad.core.units import DocUnits, format_angle, format_length
 from shincad.gui.sketch.geometry2d import (
     Vec2,
     arc_polyline,
@@ -441,11 +442,20 @@ def _format_number(value: float) -> str:
     return f"{value:.2f}".rstrip("0").rstrip(".") if abs(value) >= 1e-9 else "0"
 
 
-def dimension_text(sketch: Sketch, constraint: Constraint) -> str:
+def _shown_number(value: float, dim_type: str, units: DocUnits | None) -> str:
+    """The number of a dimension label in the document's unit (the default MMGS keeps the plain two-decimal text)."""
+    if units is None or units.is_default:
+        return _format_number(value)
+    if dim_type == "angle":
+        return format_angle(value, units)
+    return format_length(value, units)
+
+
+def dimension_text(sketch: Sketch, constraint: Constraint, units: DocUnits | None = None) -> str:
     """Label drawn next to the geometry (ASCII/Latin-1 only: the VTK font has no CJK)."""
-    number = _format_number(shown_value(sketch, constraint))
+    number = _shown_number(shown_value(sketch, constraint), constraint.type, units)
     if constraint.type == "angle":
-        text = f"{number}°"
+        text = f"{number}°" if units is None or units.angle == "deg" else f"{number}rad"
     elif constraint.type == "radius":
         text = f"R{number}"
     elif constraint.type == "diameter":
@@ -455,9 +465,10 @@ def dimension_text(sketch: Sketch, constraint: Constraint) -> str:
     return f"({text})" if constraint.reference else text
 
 
-def spec_text(spec: DimensionSpec) -> str:
-    number = _format_number(spec.value)
-    return {"angle": f"{number}°", "radius": f"R{number}", "diameter": f"Ø{number}"}.get(spec.type, number)
+def spec_text(spec: DimensionSpec, units: DocUnits | None = None) -> str:
+    number = _shown_number(spec.value, spec.type, units)
+    angle = f"{number}°" if units is None or units.angle == "deg" else f"{number}rad"
+    return {"angle": angle, "radius": f"R{number}", "diameter": f"Ø{number}"}.get(spec.type, number)
 
 
 def _linear_ends(

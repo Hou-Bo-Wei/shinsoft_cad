@@ -37,7 +37,16 @@ from vtkmodules.vtkRenderingCore import (
     vtkWindowToImageFilter,
 )
 
+# Wave AG (剖面視角, 評估 colour displays)
+from vtkmodules.vtkCommonCore import vtkLookupTable, vtkUnsignedCharArray
+from vtkmodules.vtkCommonDataModel import vtkPlane
+from vtkmodules.vtkFiltersCore import vtkCleanPolyData, vtkCutter, vtkStripper
+from vtkmodules.vtkFiltersGeneral import vtkContourTriangulator
+from vtkmodules.vtkRenderingAnnotation import vtkScalarBarActor
+
 __all__ = [
+    "vtkCleanPolyData", "vtkContourTriangulator", "vtkCutter", "vtkLookupTable", "vtkPlane", "vtkScalarBarActor",
+    "vtkStripper", "vtkUnsignedCharArray",
     "VTK_DOUBLE", "VTK_UNSIGNED_CHAR", "vtkActor", "vtkActor2D", "vtkAxesActor", "vtkBillboardTextActor3D",
     "vtkCamera", "vtkCellArray", "vtkFeatureEdges", "vtkFloatArray", "vtkImageData", "vtkInteractorStyleUser",
     "vtkMatrix4x4", "vtkObject", "vtkOrientationMarkerWidget", "vtkPNGWriter", "vtkPoints", "vtkPolyData",

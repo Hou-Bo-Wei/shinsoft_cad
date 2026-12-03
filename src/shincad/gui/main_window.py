@@ -32,13 +32,16 @@ from shincad.gui.actions import make_action
 from shincad.gui.command_manager import CommandGroup, CommandManager, CommandMenu, CommandStack
 from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.document_controller import DocumentController
+from shincad.gui.analysis_tools import AnalysisTools
 from shincad.gui.evaluate import EvaluateTools
 from shincad.gui.feature_tree import FeatureTree
 from shincad.gui.file_ui import FileUi
 from shincad.gui.flyout_tree import FlyoutTree
 from shincad.gui.graphics_context import GraphicsContext
 from shincad.gui.icons import icon
+from shincad.gui.mold_ui import MOLD_TAB, MoldTools
 from shincad.gui.sheetmetal import SheetMetalTools
+from shincad.gui.shape_tools import ShapeTools
 from shincad.gui.body_tools import DIRECT_TAB, BodyTools
 from shincad.gui.surface_tools import SURFACE_TAB, SurfaceTools
 from shincad.gui.material_ui import MaterialTools
@@ -50,6 +53,8 @@ from shincad.gui.config_tools import ConfigurationTools
 from shincad.gui.left_pane import LeftPane
 from shincad.gui.model_picker import ModelPicker
 from shincad.gui.param_table import ParamTable
+from shincad.gui import thumbnails
+from shincad.gui.productivity import ProductivityHost
 from shincad.gui.property_panel import PropertyPanel
 from shincad.gui.selection import SelectionModel
 from shincad.gui.selection_sync import SelectionTreeSync
@@ -103,7 +108,10 @@ class MainWindow(QMainWindow):
         self._build_central()
         self.view_actions = ViewActions(self)
         self.evaluate = EvaluateTools(self)
+        self.analysis = AnalysisTools(self)  # Wave AG: 剖面視角, 拔模/底切/曲率/斑馬紋/厚度分析, 幾何檢查
         self.sheetmetal = SheetMetalTools(self)
+        self.mold = MoldTools(self)  # Wave AJ
+        self.shape_tools = ShapeTools(self)  # Wave AI
         self.bodies = BodyTools(self)
         self.surface_tools = SurfaceTools(self)  # Wave AD
         self.material_tools = MaterialTools(self)
@@ -115,6 +123,7 @@ class MainWindow(QMainWindow):
         self.viewport_sync = ViewportSync(self.controller, self.viewport)
         self.picker = ModelPicker(self.viewport, self.selection, self.viewport_sync)
         self.viewport_sync.after_update.append(self.picker.refresh)
+        self.analysis.attach(self.viewport_sync)
         self.picker.refresh()
         self.selection_sync = SelectionTreeSync(self.selection, self.feature_tree, self.controller)
         step("建立草圖編輯器…")
@@ -140,6 +149,12 @@ class MainWindow(QMainWindow):
         self._refresh_state()
         self._update_property_manager()
         self._restore_layout()
+        self.productivity = ProductivityHost(  # Wave AH: options, shortcuts, S bar, gestures, recent files, autosave
+            self, self.controller, "part", thumbnail=lambda: thumbnails.scene_png(self.viewport.scene),
+            file_menu=self.file_menu, tools_menu=self.tools_menu, viewport=self.viewport, task_pane=self.task_pane,
+            save_first=self.file_ui.save, open_path=self.open_recent_path, open_ai_settings=self.open_ai_settings,
+            sketch_active=lambda: self.sketch_editor.active,
+        )
 
     # -- layout --------------------------------------------------------------------------------
 
@@ -208,6 +223,8 @@ class MainWindow(QMainWindow):
         hud.add_menu("view_orientation", "視角方位", va.orientation_menu)
         hud.add_menu("display_style", "顯示樣式", va.style_menu)
         hud.add_menu("hide_show", "隱藏/顯示項目", va.visibility_menu)
+        hud.add_separator()
+        hud.add_action(self.analysis.section_tools.action)  # 剖面視角
         hud.present()
 
     def _build_status_bar(self) -> None:
@@ -262,6 +279,7 @@ class MainWindow(QMainWindow):
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("檔案")
+        self.file_menu = file_menu
         self.new_action = self._add_enabled(file_menu, "新建", self.new_document, "new", "建立新的零件或組合件", ["Ctrl+N"])
         self.open_action = self._add_enabled(file_menu, "開啟…", self.file_ui.open_any, "open", "開啟既有的零件或組合件", ["Ctrl+O"])
         self.save_action = self._add_enabled(file_menu, "儲存", self.file_ui.save, "save", "儲存目前的文件", ["Ctrl+S"])
@@ -391,6 +409,8 @@ class MainWindow(QMainWindow):
         self.threads.add_to_menu(insert_menu)
         self.weldment.add_to_menu(insert_menu)
         self.sheetmetal.add_to_menu(insert_menu)
+        self.mold.add_to_menu(insert_menu)
+        self.shape_tools.add_to_menu(insert_menu)
         self.config_tools.add_to_menu(insert_menu)
 
         routing_menu = insert_menu.addMenu("電氣佈線")
@@ -402,9 +422,13 @@ class MainWindow(QMainWindow):
         )
 
         tools_menu = self.menuBar().addMenu("工具")
+        self.tools_menu = tools_menu
         evaluate_menu = tools_menu.addMenu("評估")
         evaluate_menu.addAction(self.evaluate.measure_action)
         evaluate_menu.addAction(self.evaluate.mass_properties_action)
+        evaluate_menu.addSeparator()
+        for item in self.analysis.menu_actions():
+            evaluate_menu.addAction(item) if item is not None else evaluate_menu.addSeparator()
         dimension_menu = tools_menu.addMenu("尺寸")
         self.dimension_menu_action = self._add_enabled(
             dimension_menu, "智慧型尺寸", self._smart_dimension, "dimension",
@@ -415,7 +439,7 @@ class MainWindow(QMainWindow):
             tools_menu, "AI 助手設定…", self.open_ai_settings, "ai", "設定 Claude 金鑰與模型"
         )
         self.options_action = make_action(
-            self, "選項", "options", "開啟選項（目前有 AI 助手設定）", self.open_ai_settings
+            self, "選項…", "options", "選項：系統選項（背景、顏色、動畫、自動儲存…）與文件屬性（單位、尺寸標準、網格）", self.open_options
         )
 
         help_menu = self.menuBar().addMenu("說明")
@@ -449,7 +473,7 @@ class MainWindow(QMainWindow):
                     self.sketch_pattern_action, self.mirror_action,
                 ),
                 CommandStack(self.draft_action, self.shell_action),
-                CommandGroup(self.rib_action, self.dome_action),
+                CommandGroup(self.rib_action, self.dome_action, *self.shape_tools.feature_items()),
                 *self.bodies.feature_items(),
                 None,
                 CommandMenu(
@@ -460,7 +484,7 @@ class MainWindow(QMainWindow):
         )
         manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items, None, self.sketch3d_editor.insert_action])
         manager.add_tab("鈑金", self.sheetmetal.command_items())
-        manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action])
+        manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action, None, *self.analysis.command_items()])
         manager.add_tab(SURFACE_TAB, self.surface_tools.command_items())
         manager.add_tab(DIRECT_TAB, [
             *self.bodies.direct_items(), None, self.threads.replace_face_action, None,
@@ -468,6 +492,7 @@ class MainWindow(QMainWindow):
         ])
         manager.add_tab(APPEARANCE_TAB, self.appearance.command_items())
         manager.add_tab(WELDMENT_TAB, self.weldment.command_items())
+        manager.add_tab(MOLD_TAB, self.mold.command_items())
         manager.set_current_tab("特徵")
 
     def _load_view_animation_setting(self) -> None:
@@ -700,11 +725,14 @@ class MainWindow(QMainWindow):
         controller = self.controller
         self.setWindowTitle(controller.window_title())
         self.sheetmetal.refresh_state()
+        self.mold.refresh_state()
+        self.shape_tools.refresh_state()
         self.bodies.refresh_state()
         self.surface_tools.refresh_state()
         self.threads.refresh_state()
         self.weldment.refresh_state()
         self.appearance.refresh_state()
+        self.analysis.refresh_state()
         self.config_tools.refresh_state()
         evaluate = self.evaluate
         if self.sketch_editor.active or self.sketch3d_editor.active or controller.locked:
@@ -921,9 +949,19 @@ class MainWindow(QMainWindow):
         if not self.file_ui.confirm_discard():
             event.ignore()
             return
+        self.productivity.on_close()
         self.save_layout()
         self.viewport.finalize()
         super().closeEvent(event)
+
+    def open_options(self) -> None:
+        self.productivity.open_options()
+
+    def open_recent_path(self, path: str) -> bool:
+        """檔案 → 最近開啟: a part replaces this document (after the unsaved-changes question), the other kinds open in their windows."""
+        if not path.lower().endswith((".shasm", ".shdrw")) and not self.file_ui.confirm_discard():
+            return False
+        return self.file_ui.open_path(path)
 
     def open_ai_settings(self) -> None:
         # Imported on first use: showing the main window does not need the LLM package.

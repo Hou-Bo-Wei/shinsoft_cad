@@ -171,7 +171,7 @@ def test_feature_tab_follows_the_solidworks_order_with_drop_downs(window):
     expected = [
         "伸長填料/基材", "旋轉填料/基材", "掃出填料/基材", "疊層拉伸填料/基材", "伸長除料", "異型孔精靈",
         "旋轉除料", "掃出除料", "疊層拉伸除料", "圓角", "倒角", "直線複製排列", "環狀複製排列", "曲線導出複製排列", "草圖導出複製排列", "鏡射", "拔模", "薄殼",
-        "肋", "圓頂", "組合", "分割", "移動/複製本體", "刪除/保留本體", "基準面", "基準軸",
+        "肋", "圓頂", "包覆", "分割線", "比例縮放", "彎曲", "組合", "分割", "移動/複製本體", "刪除/保留本體", "基準面", "基準軸",
     ]
     assert texts == expected
 
@@ -197,7 +197,11 @@ def test_sketch_tab_has_the_solidworks_buttons_and_drop_downs(window, mouse):
         ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
         ("circle", "circle_3pt"),
         ("arc", "arc_3pt", "arc_tangent"),
-        ("trim", "extend"),
+        ("trim", "extend", "split_entity"),
+        ("slot", "slot_center", "slot_arc3", "slot_arc_center"),
+        ("spline", "equation_curve"),
+        ("convert_entities", "intersection_curve"),
+        ("make_block", "insert_block", "edit_block", "explode_block"),
         ("fillet_sketch", "chamfer_sketch"),
         ("pattern_linear_sketch", "pattern_circular_sketch"),
         ("move_entities", "copy_entities", "rotate_entities", "scale_entities"),
@@ -211,7 +215,7 @@ def test_sketch_tab_has_the_solidworks_buttons_and_drop_downs(window, mouse):
     for name, action in editor.tool_actions.items():
         if name != "select":  # 選取 is Esc or the right-click menu, as in SolidWorks
             assert action in in_tab, name
-    for single in ("dimension", "slot", "polygon", "point", "offset", "mirror_sketch", "convert_entities"):
+    for single in ("dimension", "polygon", "point", "offset", "mirror_sketch", "sketch_picture"):
         assert manager.group_of(editor.tool_actions[single]) is None
     # SolidWorks' order: 草圖, 智慧型尺寸, 直線, 矩形, 直槽口, 圓, 弧, 多邊形, 草圖圓角, 點 | 修剪圖元, 轉換圖元, ...
     texts = [a.text() for a in in_tab]

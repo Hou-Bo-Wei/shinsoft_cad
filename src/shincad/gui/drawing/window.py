@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from shincad.core.commands import CommandResult
+from shincad.core.options import start_path
 from shincad.drawing.fileio import FILE_EXTENSION, FileFormatError
 from shincad.drawing.model import item_by_id, view_scale
 from shincad.drawing.render import view_inverse
@@ -39,6 +40,8 @@ from shincad.gui.drawing import ai_context, tools as tools_module, tools_w
 from shincad.gui.drawing.controller import DrawingController
 from shincad.gui.drawing.panels import DrawingTree, PropertiesPanel, ToolPanel
 from shincad.gui.drawing.scene import DrawingView, SheetScene
+from shincad.gui import thumbnails
+from shincad.gui.productivity import ProductivityHost
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 
 _logger = logging.getLogger("shincad.gui")
@@ -60,12 +63,12 @@ def _is_sheet_metal(part: Any) -> bool:
 
 
 def _pick_open_path(parent: QWidget) -> str:
-    path, _ = QFileDialog.getOpenFileName(parent, "開啟", "", file_ui.OPEN_FILTER + f";;工程圖 (*{FILE_EXTENSION})")
+    path, _ = QFileDialog.getOpenFileName(parent, "開啟", start_path("open"), file_ui.OPEN_FILTER + f";;工程圖 (*{FILE_EXTENSION})")
     return path
 
 
 def _pick_save_path(parent: QWidget, suggested: str) -> str:
-    path, _ = QFileDialog.getSaveFileName(parent, "另存工程圖", suggested, DRAWING_FILTER)
+    path, _ = QFileDialog.getSaveFileName(parent, "另存工程圖", start_path("save", suggested), DRAWING_FILTER)
     return path
 
 
@@ -137,6 +140,17 @@ class DrawingWindow(QMainWindow):
         self._build_command_manager()
         self._connect()
         self.refresh()
+        self.productivity = ProductivityHost(  # Wave AH: options, shortcuts, S bar, gestures, recent files, autosave
+            self, self.controller, "drawing", thumbnail=lambda: thumbnails.graphics_scene_png(self.scene),
+            file_menu=self.file_menu, tools_menu=self.tools_menu, gesture_widget=self.view.viewport(), task_pane=self.task_pane,
+            save_first=self.save, open_path=self.open_recent_path, open_ai_settings=self.open_ai_settings,
+        )
+
+    def open_recent_path(self, path: str) -> bool:
+        """檔案 → 最近開啟: always a window of its own (this one keeps its drawing)."""
+        from shincad.gui import windows
+
+        return windows.open_any_path(self._settings, path, self) is not None
 
     # -- layout --------------------------------------------------------------------------------------------
 
@@ -227,6 +241,7 @@ class DrawingWindow(QMainWindow):
     def _build_menus(self) -> None:
         menus = self.menuBar()
         file_menu = menus.addMenu("檔案")
+        self.file_menu = file_menu
         for item in (self.new_action, self.open_action, self.save_action, self.save_as_action):
             file_menu.addAction(item)
         file_menu.addSeparator()
@@ -266,6 +281,7 @@ class DrawingWindow(QMainWindow):
         sheet_menu = menus.addMenu("圖頁")
         sheet_menu.addAction(self.add_sheet_action)
         sheet_menu.addAction(self.delete_sheet_action)
+        self.tools_menu = menus.addMenu("工具")  # 選項 and 自訂 are added by the productivity host
 
     def _build_command_manager(self) -> None:
         manager = self.command_manager
@@ -681,6 +697,7 @@ class DrawingWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.chat_panel.shutdown()  # an AI request must end before the document is closed or saved
         if self.confirm_discard():
+            self.productivity.on_close()
             event.accept()
         else:
             event.ignore()

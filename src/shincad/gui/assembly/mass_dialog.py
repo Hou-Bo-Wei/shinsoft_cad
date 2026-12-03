@@ -7,6 +7,8 @@ from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QPlain
 
 from shincad.assembly.massprops import AssemblyMass, assembly_mass_properties, mass_report
 from shincad.assembly.model import Assembly
+from shincad.core.units import MMGS, DocUnits, format_mass
+from shincad.gui.units_ui import mass_report_in_units
 
 __all__ = ["MassPropertiesDialog"]
 
@@ -40,6 +42,8 @@ class MassPropertiesDialog(QDialog):
         self.copy_button.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
         self.result: AssemblyMass | None = None
         self._source = None  # type: ignore[assignment]
+        #: Shown in the document's units; the window sets this before ``show_for`` (default MMGS).
+        self.units: DocUnits = MMGS
 
     def show_for(self, assembly_source, name: str) -> None:  # type: ignore[no-untyped-def]
         """Compute and show; ``assembly_source()`` returns the current :class:`Assembly` (used by 重新計算)."""
@@ -52,8 +56,13 @@ class MassPropertiesDialog(QDialog):
     def recalculate(self) -> None:
         assembly: Assembly = self._source()
         self.result = assembly_mass_properties(assembly)
-        self.text.setPlainText(mass_report(self.result, self._name))
+        if self.units.is_default or not self.result.parts:
+            self.text.setPlainText(mass_report(self.result, self._name))
+        else:
+            rows = [(p.name, p.mass, p.material or f"<未指定>（以 {p.density:g} kg/m³ 計）") for p in self.result.parts]
+            self.text.setPlainText(mass_report_in_units(self.result, self.units, title=f"組合件：{self._name}" if self._name else "組合件質量屬性", parts=rows))
         if self.result.parts:
-            self.summary.setText(f"質量 {self.result.mass / 1000.0:.4f} kg　（{len(self.result.parts)} 個零件）")
+            shown = f"{self.result.mass / 1000.0:.4f} kg" if self.units.is_default else format_mass(self.result.mass, self.units, decimals=4, unit=True)
+            self.summary.setText(f"質量 {shown}　（{len(self.result.parts)} 個零件）")
         else:
             self.summary.setText("沒有可計算的零件")

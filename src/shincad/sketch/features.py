@@ -285,7 +285,11 @@ _EXTERNALS_TEXT = (
     "origin（原點）；datum_plane {name: top|front|right}（標準基準面，從側面看成一條線）；ref_plane {feature: 基準面特徵 id}；"
     "datum_axis {name: x|y|z}；ref_axis {feature: 基準軸特徵 id}；edge {ref: 邊的選取器規格}（直線、圓或圓弧邊，圓只限與草圖平行）；"
     "vertex {edge: 邊的選取器規格, near: [x,y,z]}（該邊上最靠近 near 的端點）；edge_center {ref: 圓形邊的選取器規格}（圓心）；"
-    "sketch_entity {feature: 草圖特徵 id, entity: 該草圖的圖元 id}。"
+    "sketch_entity {feature: 草圖特徵 id, entity: 該草圖的圖元 id}；"
+    "equation（方程式曲線，一定要 convert=true，圖元是 spline）：explicit {kind:\"explicit\", expr:\"y(x) 運算式\", start, end} 或 "
+    "parametric {kind:\"parametric\", x:\"x(t) 運算式\", y:\"y(t) 運算式\", start, end}，另有 samples（取樣點數 8～400，省略時系統代填；"
+    "變數是 x 或 t，三角函數用「度」，可用 pi、e、sin、cos、sqrt、abs 等；圖元的 spline 點座標寫目前取樣結果，重建會重算）；"
+    "section（交叉曲線，一定要 convert=true）{near: [x,y,z], face?: 面選取器}：草圖平面與模型（或指定的面）的交線中最靠近 near 的那一段。"
     "每筆可另加 convert=true：「轉換圖元」——該圖元是一般（非建構）幾何，輪廓可以用它，但位置仍連動、重建時跟著來源更新"
     "（來源只能是 edge 或 sketch_entity 的直線、圓、圓弧）；省略或 false 才是建構用的外部參考。"
     "選取器規格與 face_ref 內的 selector 相同格式。外部圖元本身要照一般圖元寫進 entities（座標寫目前投影位置即可，重建會重算），"
@@ -297,7 +301,7 @@ _EXTERNALS_TEXT = (
 _SKETCH_DATA_SCHEMA = {
     "type": "object",
     "description": (
-        "草圖資料（6 個鍵都必填，另有選填的 externals，不可有其他鍵）。範例（上視面 100×60 矩形）："
+        "草圖資料（6 個鍵都必填，另有選填的 externals、pictures、blocks、instances，不可有其他鍵）。範例（上視面 100×60 矩形）："
         '{"version": 1, "name": "草圖", "plane": {"name": "top"}, "entities": ['
         '{"kind": "point", "id": "p1", "x": 0, "y": 0}, {"kind": "point", "id": "p2", "x": 100, "y": 0}, '
         '{"kind": "point", "id": "p3", "x": 100, "y": 60}, {"kind": "point", "id": "p4", "x": 0, "y": 60}, '
@@ -341,6 +345,30 @@ _SKETCH_DATA_SCHEMA = {
         },
         "constraints": _constraints_schema(),
         "counters": {"type": "object", "description": "id 計數器：新草圖給 {}，讀回的值原樣寫回"},
+        "pictures": {
+            "type": "array",
+            "description": (
+                "選填：草圖圖片（描圖用，半透明背景，不參與輪廓）。每筆 {id, name, format: png|jpg, data: base64 影像, x, y（圖片中心，mm）, "
+                "width, height（mm）, angle（度）, opacity（0～1）, visible}；圖片只能由使用者在 GUI 插入，AI 讀回後原樣寫回即可"
+            ),
+            "items": {"type": "object"},
+        },
+        "blocks": {
+            "type": "array",
+            "description": (
+                "選填：草圖區塊的定義 {id, name, entities}；entities 是區塊座標（相對於區塊原點）的點、線、圓、圓弧、雲形線、橢圓圖元，"
+                "格式同草圖的 entities。改區塊定義，所有實例一起更新"
+            ),
+            "items": {"type": "object"},
+        },
+        "instances": {
+            "type": "array",
+            "description": (
+                "選填：區塊實例 {id, block, anchor, angle, scale}：anchor 是草圖 entities 裡的一個 point id（實例的定位點，可用尺寸與限制條件定位），"
+                "angle 度、scale 倍率；實例的幾何由區塊定義算出，會成為輪廓（伸長可直接用）"
+            ),
+            "items": {"type": "object"},
+        },
         "externals": {
             "type": "array",
             "description": _EXTERNALS_TEXT,

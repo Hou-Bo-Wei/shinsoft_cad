@@ -260,7 +260,7 @@ def hole_rig(window, tmp_path, qapp):
 
 
 def test_design_library_page_lists_the_standards(window, qapp):
-    assert window.task_pane.tab_names() == ["AI 助手", "設計庫"]
+    assert window.task_pane.tab_names() == ["AI 助手", "設計庫", "最近文件"]
     panel = window.library_panel
     panel.choose("ISO 4762", "M6", 20)
     pump(qapp)

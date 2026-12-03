@@ -47,6 +47,8 @@ class DocumentController(QObject):
     state_changed = Signal()
     #: A user-facing error message (zh-TW) from a command run with report=True.
     error = Signal(str)
+    #: The document was written to a file (the path): recent files, thumbnail and autosave cleanup follow.
+    saved = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -139,6 +141,7 @@ class DocumentController(QObject):
         self.path = target
         self._saved_state = self.document.to_dict(with_view=True)
         self.state_changed.emit()
+        self.saved.emit(str(target))
         return target
 
     def export(self, path: str | os.PathLike, **options) -> ExportResult:

@@ -52,6 +52,7 @@ def test_command_flags_default_off_and_feature_add_offers_variants() -> None:
     assert file_commands <= {
         "wire_fromto_import_file", "wire_fromto_export", "wire_list_export", "harness_flatten_export",
         "drawing_export_dxf", "part_import_file", "flat_pattern_export_dxf", "bom_export", "cutlist_export_csv",
+        "pack_and_go",
     }
 
 

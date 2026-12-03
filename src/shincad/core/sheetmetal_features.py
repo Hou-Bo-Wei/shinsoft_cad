@@ -293,10 +293,20 @@ def flat_pattern_for_part(part):  # type: ignore[no-untyped-def]
         raise SheetMetalError("這個零件沒有鈑金特徵，不能展開（請先建立基材凸緣）")
     if part.shape is None or not part.shape.Solids():
         raise SheetMetalError("零件還沒有實體，不能展開")
+    # forming tools (成形工具) are not flattened: unfold the sheet without them and mark where they are
+    from shincad.core import sheetmetal_forming_features as forming
+
+    has_forming = bool(forming.forming_features(part))
+    shape = forming.clean_shape(part) if has_forming else part.shape
+    if shape is None or not shape.Solids():
+        raise SheetMetalError("零件還沒有實體，不能展開")
     try:
-        return sm.flat_pattern(part.shape, settings.thickness, settings.k_factor)
+        flat = sm.flat_pattern(shape, settings.thickness, settings.k_factor)
     except KernelError as exc:
         raise SheetMetalError(f"無法展開：{exc}") from None
+    if has_forming:
+        forming.attach_marks(flat, part, shape)
+    return flat
 
 
 # ---------------------------------------------------------------------------

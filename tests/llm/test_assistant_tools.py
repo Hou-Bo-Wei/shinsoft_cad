@@ -122,6 +122,11 @@ def test_selectors_are_only_offered_by_the_reference_consuming_tools() -> None:
         "feature_add__weld_trim", "feature_add__gusset",
         # wave AE: threads and 取代面 take face / edge references
         "feature_add__cosmetic_thread", "feature_add__thread", "feature_add__replace_face", "part_appearance_set",
+        # wave AJ: forming tools, convert / unfold take faces and edges; the custom flange takes an edge; mold tools take edges
+        "feature_add__forming_tool", "feature_add__convert_to_sheet_metal", "feature_add__unfold",
+        "feature_add__edge_flange_profile", "feature_add__shut_off", "feature_add__parting_line", "feature_add__parting_surface",
+        # wave AI: wrap stands on a cylindrical face; split line may be limited to chosen faces
+        "feature_add__wrap", "feature_add__split_line",
     }
     for tool in toolset.tools:
         name = tool["function"]["name"]

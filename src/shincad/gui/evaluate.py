@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QDialog, QDialogButtonBox, QMainWindow, QMessageBo
 
 from shincad.core.materials import Material, MaterialError
 from shincad.gui.actions import make_action
+from shincad.gui.units_ui import mass_report_in_units, units_of_controller
 from shincad.kernel import measure
 from shincad.kernel.errors import KernelError
 
@@ -60,7 +61,11 @@ class EvaluateTools(QObject):
         super().__init__(window)
         self.window = window
         #: Replaceable for tests: ``(title, text)``.
-        self.show_result: Callable[[str, str], None] = lambda title, text: _show_dialog(window, title, text)
+        self.show_result: Callable[[str, str], None] = self._default_show
+        #: Arc condition of the distance between two items (Wave AG): ``min`` / ``center`` / ``max``.
+        self.measure_condition = "min"
+        self.measure_dialog = None
+        self._last_shapes: list = []
         self.measure_action: QAction = make_action(
             window, "量測", "measure",
             "選取一或兩個面、邊或頂點後量測長度、面積、半徑、最短距離與角度", self.measure,
@@ -68,6 +73,31 @@ class EvaluateTools(QObject):
         self.mass_properties_action: QAction = make_action(
             window, "質量屬性", "mass_props", "計算實體的體積、表面積與質心", self.mass_properties
         )
+
+    def _default_show(self, title: str, text: str) -> None:
+        if title != "量測":
+            _show_dialog(self.window, title, text)
+            return
+        from shincad.gui.analysis_measure import MeasureDialog
+        from shincad.gui.analysis_panels import place_near
+
+        pair = len(self._last_shapes) == 2
+        if self.measure_dialog is None:
+            self.measure_dialog = MeasureDialog(self.window, text, self.measure_condition, self._remeasure, pair)
+            place_near(self.measure_dialog, self.window.viewport)  # type: ignore[attr-defined]
+        else:
+            self.measure_dialog.show_text(text, self.measure_condition, pair)
+        self.measure_dialog.show()
+
+    def _remeasure(self, condition: str) -> str | None:
+        """The arc condition was changed in the dialog: measure the same items again."""
+        self.measure_condition = condition
+        try:
+            self.last_text = measure.measure(self._last_shapes, condition=condition).text()
+        except KernelError as exc:
+            self.window.statusBar().showMessage(str(exc), 6000)  # type: ignore[attr-defined]
+            return None
+        return self.last_text
 
     def _picked_shapes(self) -> list:
         controller = self.window.controller  # type: ignore[attr-defined]
@@ -87,8 +117,9 @@ class EvaluateTools(QObject):
         """量測 the selected items; the result goes to the dialog and the status bar."""
         status = self.window.statusBar()  # type: ignore[attr-defined]
         shapes = self._picked_shapes()
+        self._last_shapes = shapes
         try:
-            result = measure.measure(shapes)
+            result = measure.measure(shapes, condition=self.measure_condition)
         except KernelError as exc:
             status.showMessage(str(exc), 6000)
             return False
@@ -115,7 +146,14 @@ class EvaluateTools(QObject):
         except KernelError as exc:
             status.showMessage(str(exc), 6000)
             return False
-        self.last_text = measure.mass_report(props, material.name if material else None, part.name)
+        units = units_of_controller(self.window.controller)  # type: ignore[attr-defined]
+        if units.is_default:
+            self.last_text = measure.mass_report(props, material.name if material else None, part.name)
+        else:
+            density = props.density if props.density is not None else 0.0
+            note = (f"材質：{material.name}（密度 {density:g} kg/m³）" if material
+                    else f"材質：<未指定>（以預設密度 {density:g} kg/m³ 計算）")
+            self.last_text = mass_report_in_units(props, units, title=f"零件：{part.name}", material_line=note)
         self.last_props = props
         self.show_result("質量屬性", self.last_text)
         return True

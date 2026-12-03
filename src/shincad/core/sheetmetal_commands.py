@@ -74,6 +74,10 @@ def _info(document: "Document", params: dict) -> dict:
             }
             for bend in flat.bends
         ],
+        "forming_marks": [
+            {"tool": mark.tool, "label": mark.label, "center": [round(c, 4) for c in mark.center]}
+            for mark in getattr(flat, "marks", [])
+        ],
     }
 
 

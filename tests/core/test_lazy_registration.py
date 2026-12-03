@@ -50,7 +50,12 @@ WAVE_AD_TYPES = [
 #: Wave AC (3D sketch, weldments): lazily loaded; the weldment module registers its own types before the 3D sketch package.
 WAVE_AC_TYPES = ["weld_trim", "end_cap", "gusset", "sketch3d", "structural_member"]
 WAVE_AE_TYPES = ["cosmetic_thread", "thread", "replace_face"]
-LAZY_TYPES = WAVE_U_TYPES + WAVE_AB_TYPES + WAVE_AD_TYPES + WAVE_AC_TYPES + WAVE_AE_TYPES
+WAVE_AJ_TYPES = [
+    "forming_tool", "convert_to_sheet_metal", "unfold", "fold", "edge_flange_profile", "shrink", "parting_line", "shut_off",
+    "parting_surface", "tooling_split",
+]
+WAVE_AI_TYPES = ["wrap", "split_line", "scale", "flex"]
+LAZY_TYPES = WAVE_U_TYPES + WAVE_AB_TYPES + WAVE_AD_TYPES + WAVE_AC_TYPES + WAVE_AE_TYPES + WAVE_AJ_TYPES + WAVE_AI_TYPES
 SRC = Path(__file__).resolve().parents[2] / "src"
 
 
@@ -165,6 +170,8 @@ def test_list_feature_types_in_fresh_interpreter():
     assert [n for n in names if n in WAVE_AD_TYPES] == WAVE_AD_TYPES
     assert [n for n in names if n in WAVE_AC_TYPES] == WAVE_AC_TYPES
     assert [n for n in names if n in WAVE_AE_TYPES] == WAVE_AE_TYPES
+    assert [n for n in names if n in WAVE_AJ_TYPES] == WAVE_AJ_TYPES
+    assert [n for n in names if n in WAVE_AI_TYPES] == WAVE_AI_TYPES
     assert str([n for n in names if n not in LAZY_TYPES]) == (
         "['box', 'cylinder', 'ref_plane', 'ref_axis', 'fillet', 'chamfer', 'hole', 'shell', 'draft', "
         "'linear_pattern', 'circular_pattern', 'mirror', 'cpoint', 'rpoint', 'dome', 'sketch', 'extrude', 'revolve', 'sweep', 'loft', 'curve_pattern', 'sketch_pattern', 'rib']"

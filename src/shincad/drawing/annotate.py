@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
 from typing import Any
 
+from shincad.core.units import MMGS, DocUnits, format_angle, format_length
 from shincad.drawing import prims as P
 from shincad.drawing.prims import DimEntity, Prim, Vec2
 
@@ -19,9 +22,95 @@ BALLOON_R = 5.0
 DIM = "DIMENSIONS"
 
 
+@dataclass(frozen=True)
+class DimStyle:
+    """How the dimensions of a document look (文件屬性: units, dimension standard); the default is plain ISO in millimetres."""
+
+    units: DocUnits = field(default_factory=lambda: MMGS)
+    arrow: str = "filled"
+    text_height: float = TEXT_H
+    #: ``auto`` shows each tolerance as it was entered; ``hidden``, ``bilateral`` and ``limit`` force one way
+    tolerance: str = "auto"
+
+    @property
+    def arrow_length(self) -> float:
+        return ARROW * self.text_height / TEXT_H
+
+    @property
+    def plain(self) -> bool:
+        return self == DimStyle()
+
+
+_STYLE: ContextVar[DimStyle] = ContextVar("shincad_dim_style", default=DimStyle())
+
+
+def style_of(document: Any) -> DimStyle:
+    """The dimension style stored in ``document`` (its 文件屬性); the default for anything that has none."""
+    from shincad.core.doc_props import get_properties
+
+    if document is None or isinstance(document, dict):
+        return DimStyle()
+    props = get_properties(document)
+    return DimStyle(props.units, props.standard.arrow_style, float(props.standard.text_height), props.standard.tolerance_display)
+
+
+def use_style(document: Any) -> Token:
+    """Make the dimensions drawn from now on (in this context) follow ``document``'s properties; give the token to ``reset_style``."""
+    return _STYLE.set(style_of(document))
+
+
+def reset_style(token: Token) -> None:
+    _STYLE.reset(token)
+
+
+def style() -> DimStyle:
+    return _STYLE.get()
+
+
+def _head(tip: Vec2, direction: Vec2, owner: str, out: list[Prim], length: float | None = None) -> None:
+    """Append the arrow head of the document's arrow style (實心 / 開放 / 封閉 / 斜線 / 圓點) pointing along ``direction`` to ``tip``."""
+    st = style()
+    size = st.arrow_length if length is None else length
+    kind = st.arrow
+    if kind == "filled":
+        out.append(P.arrow_head(tip, direction, size, owner=owner))
+        return
+    n = math.hypot(*direction) or 1.0
+    ux, uy = direction[0] / n, direction[1] / n
+    bx, by = tip[0] - ux * size, tip[1] - uy * size
+    wing = 0.2 * size
+    left, right = (bx - uy * wing, by + ux * wing), (bx + uy * wing, by - ux * wing)
+    if kind == "open":
+        out.append(P.line(DIM, tip, left, owner=owner))
+        out.append(P.line(DIM, tip, right, owner=owner))
+    elif kind == "closed":
+        out.append(P.poly(DIM, [tip, left, right], closed=True, owner=owner))
+    elif kind == "slash":
+        half = 0.5 * size * 0.7071
+        c = (tip[0] - ux * half * 0.0, tip[1] - uy * half * 0.0)
+        out.append(P.line(DIM, (c[0] - (ux - uy) * half, c[1] - (uy + ux) * half), (c[0] + (ux - uy) * half, c[1] + (uy + ux) * half), width=0.5, owner=owner))
+    else:  # dot
+        out.append(P.solid(DIM, [(tip[0] + math.cos(a) * 0.3 * size, tip[1] + math.sin(a) * 0.3 * size) for a in (i * math.pi / 6 for i in range(12))], owner=owner))
+
+
 def _fmt(value: float) -> str:
     text = f"{value:.2f}".rstrip("0").rstrip(".")
     return "0" if text in ("", "-0") else text
+
+
+def _flen(value: float) -> str:
+    """A length in the document's unit (millimetres with two decimals by default)."""
+    st = style()
+    return _fmt(value) if st.units.is_default else format_length(value, st.units)
+
+
+def _fangle(value: float) -> str:
+    st = style()
+    return _fmt(value) if st.units.is_default else format_angle(value, st.units)
+
+
+def _angle_mark() -> str:
+    return "°" if style().units.angle == "deg" else "rad"
 
 
 def measure(dim: dict[str, Any]) -> float:
@@ -49,8 +138,8 @@ def measure(dim: dict[str, Any]) -> float:
 
 def _base_text(dim: dict[str, Any]) -> str:
     kind = dim["type"]
-    value = _fmt(measure(dim))
-    shown = {"diameter": f"Ø{value}", "radius": f"R{value}", "angle": f"{value}°"}.get(kind, value)
+    value = _fangle(measure(dim)) if kind == "angle" else _flen(measure(dim))
+    shown = {"diameter": f"Ø{value}", "radius": f"R{value}", "angle": f"{value}{_angle_mark()}"}.get(kind, value)
     override = dim.get("text")
     if isinstance(override, str) and override:
         return override.replace("<DIM>", shown)
@@ -63,7 +152,7 @@ def dim_base_text(dim: dict[str, Any]) -> str:
 
 
 def _signed(value: float) -> str:
-    text = _fmt(abs(value))
+    text = _flen(abs(value))
     return text if text == "0" else ("+" if value > 0 else "-") + text
 
 
@@ -88,8 +177,17 @@ def dim_text_parts(dim: dict[str, Any]) -> tuple[str, tuple[str, str] | None, bo
     kind = tol["kind"]
     upper = float(tol.get("upper", 0.0) or 0.0)
     lower = float(tol.get("lower", 0.0) or 0.0)
+    shown = style().tolerance
+    if shown == "hidden":
+        return base, None, False
+    if kind == "symmetric" and shown == "limit":
+        kind, upper, lower = "limit", abs(upper), -abs(upper)
+    elif kind == "bilateral" and shown == "limit":
+        kind = "limit"
+    elif kind == "limit" and shown == "bilateral":
+        kind = "bilateral"
     if kind == "symmetric":
-        return f"{base} ±{_fmt(abs(upper))}", None, False
+        return f"{base} ±{_flen(abs(upper))}", None, False
     if kind == "bilateral":
         return base, (_signed(upper), _signed(lower)), False
     if kind == "fit":
@@ -97,8 +195,9 @@ def dim_text_parts(dim: dict[str, Any]) -> tuple[str, tuple[str, str] | None, bo
         return (f"{base} {fit}" if fit else base), None, False
     value = measure(dim)
     prefix = {"diameter": "Ø", "radius": "R"}.get(dim["type"], "")
-    suffix = "°" if dim["type"] == "angle" else ""
-    return "", (f"{prefix}{_fmt(value + upper)}{suffix}", f"{prefix}{_fmt(value + lower)}{suffix}"), True
+    suffix = _angle_mark() if dim["type"] == "angle" else ""
+    show = _fangle if dim["type"] == "angle" else _flen
+    return "", (f"{prefix}{show(value + upper)}{suffix}", f"{prefix}{show(value + lower)}{suffix}"), True
 
 
 def dim_text(dim: dict[str, Any]) -> str:
@@ -154,7 +253,7 @@ def _stack_prims(out: list[Prim], stack: tuple[str, str], limit: bool, label: st
             P.text(DIM, at(0.0, 1.4), stack[0], height=2.2, rotation=rot, anchor="bc", owner=owner),
             P.text(DIM, at(0.0, -0.9), stack[1], height=2.2, rotation=rot, anchor="bc", owner=owner),
         ]
-    start = P.text_width(label, TEXT_H) / 2 + 0.8
+    start = P.text_width(label, style().text_height) / 2 + 0.8
     return [
         P.text(DIM, at(start, 1.8), stack[0], height=1.7, rotation=rot, anchor="bl", owner=owner),
         P.text(DIM, at(start, 0.0), stack[1], height=1.7, rotation=rot, anchor="bl", owner=owner),
@@ -193,24 +292,24 @@ def _linear(a: Vec2, b: Vec2, line_a: Vec2, line_b: Vec2, label: str, owner: str
         stop = (end[0] + n[0] * side * EXT_OVER, end[1] + n[1] * side * EXT_OVER)
         if math.hypot(stop[0] - gap_start[0], stop[1] - gap_start[1]) > 0.1:
             out.append(P.line(DIM, gap_start, stop, owner=owner))
-    width = P.text_width(label, TEXT_H)
+    width = P.text_width(label, style().text_height)
     angle = _upright(math.degrees(math.atan2(u[1], u[0])))
     mid = ((line_a[0] + line_b[0]) / 2, (line_a[1] + line_b[1]) / 2)
-    if length >= 2 * ARROW + 1.0:
+    if length >= 2 * style().arrow_length + 1.0:
         out.append(P.line(DIM, line_a, line_b, owner=owner))
-        out.append(P.arrow_head(line_a, (-u[0], -u[1]), ARROW, owner=owner))
-        out.append(P.arrow_head(line_b, u, ARROW, owner=owner))
+        _head(line_a, (-u[0], -u[1]), owner, out)
+        _head(line_b, u, owner, out)
     else:  # too short: arrows outside pointing in, with a stub of line
-        out.append(P.line(DIM, (line_a[0] - u[0] * ARROW, line_a[1] - u[1] * ARROW), (line_b[0] + u[0] * ARROW, line_b[1] + u[1] * ARROW), owner=owner))
-        out.append(P.arrow_head(line_a, u, ARROW, owner=owner))
-        out.append(P.arrow_head(line_b, (-u[0], -u[1]), ARROW, owner=owner))
-    lift = TEXT_H * 0.35
+        out.append(P.line(DIM, (line_a[0] - u[0] * style().arrow_length, line_a[1] - u[1] * style().arrow_length), (line_b[0] + u[0] * style().arrow_length, line_b[1] + u[1] * style().arrow_length), owner=owner))
+        _head(line_a, u, owner, out)
+        _head(line_b, (-u[0], -u[1]), owner, out)
+    lift = style().text_height * 0.35
     ang = math.radians(angle)
     up = (-math.sin(ang), math.cos(ang))
     anchor_pt = (mid[0] + up[0] * lift, mid[1] + up[1] * lift)
-    if width + 2 * ARROW > length and length >= 2 * ARROW + 1.0:
+    if width + 2 * style().arrow_length > length and length >= 2 * style().arrow_length + 1.0:
         pass  # text wider than the line: it simply overlaps the arrows
-    out.append(P.text(DIM, anchor_pt, label, height=TEXT_H, rotation=angle, anchor="bc", owner=owner))
+    out.append(P.text(DIM, anchor_pt, label, height=style().text_height, rotation=angle, anchor="bc", owner=owner))
 
 
 def _circular(centre: Vec2, radius: float, place: Vec2, label: str, diameter: bool, owner: str, out: list[Prim]) -> None:
@@ -223,24 +322,24 @@ def _circular(centre: Vec2, radius: float, place: Vec2, label: str, diameter: bo
         if diameter:
             far = (centre[0] - u[0] * radius, centre[1] - u[1] * radius)
             out.append(P.line(DIM, far, rim, owner=owner))
-            out.append(P.arrow_head(rim, u, ARROW, owner=owner))
-            out.append(P.arrow_head(far, (-u[0], -u[1]), ARROW, owner=owner))
+            _head(rim, u, owner, out)
+            _head(far, (-u[0], -u[1]), owner, out)
         else:
             out.append(P.line(DIM, centre, rim, owner=owner))
-            out.append(P.arrow_head(rim, u, ARROW, owner=owner))
+            _head(rim, u, owner, out)
         angle = _upright(math.degrees(math.atan2(u[1], u[0])))
         ang = math.radians(angle)
         up = (-math.sin(ang), math.cos(ang))
         mid = ((centre[0] + rim[0]) / 2, (centre[1] + rim[1]) / 2)
-        out.append(P.text(DIM, (mid[0] + up[0] * TEXT_H * 0.35, mid[1] + up[1] * TEXT_H * 0.35), label, height=TEXT_H, rotation=angle, anchor="bc", owner=owner))
+        out.append(P.text(DIM, (mid[0] + up[0] * style().text_height * 0.35, mid[1] + up[1] * style().text_height * 0.35), label, height=style().text_height, rotation=angle, anchor="bc", owner=owner))
         return
     out.append(P.line(DIM, rim, place, owner=owner))
-    out.append(P.arrow_head(rim, (-u[0], -u[1]), ARROW, owner=owner))
-    shoulder = P.text_width(label, TEXT_H) + 2.0
+    _head(rim, (-u[0], -u[1]), owner, out)
+    shoulder = P.text_width(label, style().text_height) + 2.0
     sign = 1.0 if u[0] >= 0 else -1.0
     end = (place[0] + sign * shoulder, place[1])
     out.append(P.line(DIM, place, end, owner=owner))
-    out.append(P.text(DIM, ((place[0] + end[0]) / 2, place[1] + TEXT_H * 0.35), label, height=TEXT_H, anchor="bc", owner=owner))
+    out.append(P.text(DIM, ((place[0] + end[0]) / 2, place[1] + style().text_height * 0.35), label, height=style().text_height, anchor="bc", owner=owner))
 
 
 def _callout(tip: Vec2, place: Vec2, lines: list[str], owner: str, out: list[Prim]) -> None:
@@ -248,14 +347,14 @@ def _callout(tip: Vec2, place: Vec2, lines: list[str], owner: str, out: list[Pri
     d = _sub(place, tip)
     u = _unit(d) if math.hypot(*d) > 1e-9 else _unit((1.0, 1.0))
     out.append(P.line(DIM, tip, place, owner=owner))
-    out.append(P.arrow_head(tip, (-u[0], -u[1]), ARROW, owner=owner))
-    width = max((P.text_width(line, TEXT_H) for line in lines), default=0.0) + 2.0
+    _head(tip, (-u[0], -u[1]), owner, out)
+    width = max((P.text_width(line, style().text_height) for line in lines), default=0.0) + 2.0
     sign = 1.0 if u[0] >= 0 else -1.0
     end = (place[0] + sign * width, place[1])
     out.append(P.line(DIM, place, end, owner=owner))
     mid_x = (place[0] + end[0]) / 2
     for k, line in enumerate(reversed(lines)):
-        out.append(P.text(DIM, (mid_x, place[1] + TEXT_H * 0.35 + k * TEXT_H * 1.4), line, height=TEXT_H, anchor="bc", owner=owner))
+        out.append(P.text(DIM, (mid_x, place[1] + style().text_height * 0.35 + k * style().text_height * 1.4), line, height=style().text_height, anchor="bc", owner=owner))
 
 
 def _angular(vertex: Vec2, a: Vec2, b: Vec2, place: Vec2, label: str, owner: str, out: list[Prim]) -> None:
@@ -274,10 +373,10 @@ def _angular(vertex: Vec2, a: Vec2, b: Vec2, place: Vec2, label: str, owner: str
     for ang, sign in ((start, 1.0), (end, -1.0)):
         tip = (vertex[0] + radius * math.cos(ang), vertex[1] + radius * math.sin(ang))
         tangent = (-math.sin(ang) * sign, math.cos(ang) * sign)
-        out.append(P.arrow_head(tip, (-tangent[0], -tangent[1]), ARROW, owner=owner))
+        _head(tip, (-tangent[0], -tangent[1]), owner, out)
     mid = (start + end) / 2
-    pos = (vertex[0] + (radius + TEXT_H * 0.6) * math.cos(mid), vertex[1] + (radius + TEXT_H * 0.6) * math.sin(mid))
-    out.append(P.text(DIM, pos, label, height=TEXT_H, rotation=_upright(math.degrees(mid) - 90.0), anchor="bc", owner=owner))
+    pos = (vertex[0] + (radius + style().text_height * 0.6) * math.cos(mid), vertex[1] + (radius + style().text_height * 0.6) * math.sin(mid))
+    out.append(P.text(DIM, pos, label, height=style().text_height, rotation=_upright(math.degrees(mid) - 90.0), anchor="bc", owner=owner))
 
 
 def dim_prims(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: float) -> list[Prim]:
@@ -345,7 +444,7 @@ def dim_entity(dim: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: flo
         u = _unit(d)
         tip = (target[0] + u[0] * radius, target[1] + u[1] * radius) if radius > 0 and math.hypot(*d) > radius else target
         lines = dim_text(dim).split(chr(10))
-        width = max((P.text_width(line, TEXT_H) for line in lines), default=0.0) + 2.0
+        width = max((P.text_width(line, style().text_height) for line in lines), default=0.0) + 2.0
         end = (place[0] + (1.0 if u[0] >= 0 else -1.0) * width, place[1])
         return DimEntity("callout", owner, pts=(tip, place, end), lines=tuple(lines), scale=scale)
     v, a, b = (to_paper(tuple(p)) for p in dim["pts"][:3])  # type: ignore[arg-type]
@@ -384,5 +483,5 @@ def balloon_prims(balloon: dict[str, Any], to_paper: Callable[[Vec2], Vec2]) -> 
     if math.hypot(*d) > BALLOON_R:
         out.append(P.line(DIM, edge, target, owner=owner))
         out.append(P.arrow_head(target, u, 2.2, 0.5, owner=owner))
-    out.append(P.text("TEXT", pos, str(balloon.get("item", "?")), height=TEXT_H, anchor="mc", owner=owner))
+    out.append(P.text("TEXT", pos, str(balloon.get("item", "?")), height=style().text_height, anchor="mc", owner=owner))
     return out

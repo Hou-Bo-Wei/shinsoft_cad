@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
 from shincad.core.exporting import ExportError, export_filter_string
 from shincad.core.fileio import FILE_EXTENSION, FileFormatError
+from shincad.core.options import start_path
 from shincad.gui.document_controller import DocumentController
 from shincad.kernel.imported import IMPORT_EXTENSIONS
 
@@ -51,7 +52,7 @@ def _ask_save(parent: QWidget, name: str) -> str:
 
 
 def _pick_open_path(parent: QWidget) -> str:
-    path, _ = QFileDialog.getOpenFileName(parent, "開啟專案", "", OPEN_FILTER)
+    path, _ = QFileDialog.getOpenFileName(parent, "開啟專案", start_path("open"), OPEN_FILTER)
     return path
 
 
@@ -66,7 +67,7 @@ def is_cad_file(path: str) -> bool:
 
 
 def _pick_save_path(parent: QWidget, suggested: str) -> str:
-    path, _ = QFileDialog.getSaveFileName(parent, "另存新檔", suggested, NATIVE_FILTER)
+    path, _ = QFileDialog.getSaveFileName(parent, "另存新檔", start_path("save", suggested), NATIVE_FILTER)
     return path
 
 

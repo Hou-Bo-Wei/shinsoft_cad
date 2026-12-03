@@ -91,7 +91,11 @@ def plate(window, qapp):
 
 def test_sheet_metal_tab_buttons_icons_and_labels(window):
     names = [a.text() for a in window.command_manager.actions_in("鈑金")]
-    assert names == ["基材凸緣", "邊線凸緣", "斜接凸緣", "摺邊", "繪製的彎折", "閉合角落", "展平", "匯出展平圖樣", "鈑金參數"]
+    assert names == [
+        "基材凸緣", "邊線凸緣", "斜接凸緣", "摺邊", "繪製的彎折", "閉合角落",
+        "自訂輪廓凸緣", "百葉窗", "凸點", "壓筋", "抽牙孔", "卡榫", "轉換為鈑金", "展開", "摺疊",  # wave AJ
+        "展平", "匯出展平圖樣", "鈑金參數",
+    ]
     for name in ("sheet_metal", "base_flange", "edge_flange", "miter_flange", "hem", "closed_corner", "sketched_bend", "flatten", "flat_dxf"):
         assert name in icons.available_icons() and not icons.icon(name).isNull()
     for action in window.sheetmetal.actions():

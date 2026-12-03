@@ -664,6 +664,10 @@ class Sketch:
         self._externals: dict[str, dict[str, Any]] = {}
         # ids of the externals that are converted model geometry (ordinary, non-construction entities)
         self._converted: set[str] = set()
+        # Wave AI: traced pictures, blocks and their instances (see ``sketch.extras``); id -> record
+        self._pictures: dict[str, dict[str, Any]] = {}
+        self._blocks: dict[str, dict[str, Any]] = {}
+        self._instances: dict[str, dict[str, Any]] = {}
 
     @property
     def plane(self) -> SketchPlane:
@@ -708,6 +712,27 @@ class Sketch:
     @property
     def texts(self) -> list[Text]:
         return [e for e in self._entities.values() if isinstance(e, Text)]
+
+    @property
+    def pictures(self) -> Mapping[str, dict[str, Any]]:
+        """Pictures placed on the sketch plane, id -> record (read only; change them with ``set_picture``)."""
+        return MappingProxyType(self._pictures)
+
+    @property
+    def blocks(self) -> Mapping[str, dict[str, Any]]:
+        """Block definitions, id -> record (read only)."""
+        return MappingProxyType(self._blocks)
+
+    @property
+    def instances(self) -> Mapping[str, dict[str, Any]]:
+        """Block instances, id -> record (read only; ``set_instance`` changes the angle and scale)."""
+        return MappingProxyType(self._instances)
+
+    def expanded(self) -> "Sketch":
+        """A copy with the block instances turned into real geometry (``self`` when there are none)."""
+        from . import extras
+
+        return extras.expand(self)
 
     def get(self, id: str) -> Entity:
         if not isinstance(id, str) or id not in self._entities:
@@ -1803,6 +1828,8 @@ class Sketch:
         for eid in removed_entities:
             self._externals.pop(eid, None)
             self._converted.discard(eid)
+        for iid in [i for i, r in self._instances.items() if r["anchor"] not in self._entities]:
+            del self._instances[iid]  # a block instance goes with its anchor point
         return removed_all
 
     def remove_constraint(self, id: str) -> None:
@@ -1955,6 +1982,8 @@ class Sketch:
         return removed
 
     def bounding_box(self) -> tuple[float, float, float, float] | None:
+        if self._instances:
+            return self.expanded().bounding_box()
         external = self.reference_members()
         if not any(eid not in external for eid in self._entities):
             return None
@@ -2074,6 +2103,13 @@ class Sketch:
                 if eid in self._converted:  # written only for converted entities, so older files read the same
                     item["convert"] = True
                 data["externals"].append(item)
+        # Wave AI extras: written only when used, so older files and readers are unaffected
+        if self._pictures:
+            data["pictures"] = copy.deepcopy(list(self._pictures.values()))
+        if self._blocks:
+            data["blocks"] = copy.deepcopy(list(self._blocks.values()))
+        if self._instances:
+            data["instances"] = copy.deepcopy(list(self._instances.values()))
         return data
 
     @classmethod
@@ -2084,7 +2120,7 @@ class Sketch:
         missing = expected - set(d)
         if missing:
             raise SketchError(f"草圖資料缺少鍵：{sorted(map(str, missing))}")
-        unknown = set(d) - expected - {"externals"}
+        unknown = set(d) - expected - {"externals", "pictures", "blocks", "instances"}
         if unknown:
             raise SketchError(f"草圖資料有未知鍵：{sorted(map(str, unknown))}")
         version = d["version"]
@@ -2178,6 +2214,12 @@ class Sketch:
             sketch._externals[record["id"]] = copy.deepcopy(record["source"])
             if record.get("convert"):
                 sketch._converted.add(record["id"])
+        if "pictures" in d or "blocks" in d or "instances" in d:
+            from . import extras
+
+            sketch._pictures = extras.check_pictures(d.get("pictures", []))
+            sketch._blocks = extras.check_blocks(d.get("blocks", []))
+            sketch._instances = extras.check_instances(d.get("instances", []), sketch)
         counters = d["counters"]
         if not isinstance(counters, dict):
             raise SketchError(f"counters 必須是物件，收到：{_short_repr(counters)}")

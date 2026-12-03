@@ -14,11 +14,13 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
+from shincad.core.units import MMGS, DocUnits
 from shincad.gui.sketch import dimensioning, relations
 from shincad.gui.sketch.relations import COMPOSITE_RELATIONS, relation_label  # noqa: F401  (re-exported)
 from collections.abc import Callable
 
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
+from shincad.gui.sketch.workspace_ai import AiOperations
 from shincad.sketch import curves as cv
 from shincad.sketch import external, ops
 from shincad.sketch import spline as spl
@@ -67,7 +69,7 @@ class Label:
     reference: bool = False
 
 
-class SketchWorkspace:
+class SketchWorkspace(AiOperations):
     """A sketch being edited, with selection, local undo and the last solver result."""
 
     def __init__(self, sketch: Sketch) -> None:
@@ -85,12 +87,17 @@ class SketchWorkspace:
         self.grid_visible = False
         self.grid_snap = False
         self.grid_spacing = 10.0
+        #: The document's units for the dimension labels (set by the editor).
+        self.units: DocUnits = MMGS
         #: Whether the constraint glyphs are drawn in the view.
         self.show_relations = True
         #: Model geometry that can be referenced (set by the editor; None: nothing to offer).
         self.external_items: Callable[[], list[external.ExternalItem]] | None = None
         #: The model geometry under the pointer while a tool offers it (drawn highlighted).
         self.hover_external: external.ExternalItem | None = None
+        self.model_shape = None
+        self.ask_image = None
+        self._block_session: dict | None = None
         self.solve(apply=False)
 
     # -- state ----------------------------------------------------------------------------
@@ -120,6 +127,14 @@ class SketchWorkspace:
         return self.result is not None and self.result.fully_defined
 
     def status_text(self) -> str:
+        text = self._solver_status_text()
+        block = self.block_editing
+        if not block:
+            return text
+        name = self._block_session["outer"]._blocks[block]["name"]  # type: ignore[index]
+        return f"編輯區塊「{name}」（完成後所有實例一起更新）｜{text}"
+
+    def _solver_status_text(self) -> str:
         result = self.result
         if result is None:
             return self.message or "求解失敗"
@@ -1200,7 +1215,7 @@ class SketchWorkspace:
         sketch = self.sketch
         px = max(mm_per_px, 1e-9)
         if constraint.type in dimensioning.VALUE_TYPES:
-            text = dimensioning.dimension_text(sketch, constraint)
+            text = dimensioning.dimension_text(sketch, constraint, self.units)
             placement = constraint.placement
             if placement is None:
                 placement = dimensioning.default_placement(

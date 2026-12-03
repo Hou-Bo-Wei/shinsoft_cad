@@ -24,3 +24,14 @@ _plugins.register_provider("shincad.core.face_replace_features")
 # Wave AD: surfaces (曲面): surface bodies, trim / knit / thicken / cut with a surface.
 _plugins.register_provider("shincad.core.surface_features")
 _plugins.register_provider("shincad.sketch.surface_features")
+
+# Wave AI: wrap and split line (sketch-based), scale and flex (core).
+_plugins.register_provider("shincad.sketch.wrap_features")
+_plugins.register_provider("shincad.core.scale_features")
+
+# Wave AJ: sheet-metal forming tools / convert / unfold / fold, custom-profile edge flange, and mold tools.
+_plugins.register_provider("shincad.core.sheetmetal_forming_features")
+_plugins.register_provider("shincad.core.sheetmetal_convert_features")
+_plugins.register_provider("shincad.sketch.sheetmetal_profile_features")
+_plugins.register_provider("shincad.core.mold_features")
+_plugins.register_provider("shincad.sketch.mold_features")

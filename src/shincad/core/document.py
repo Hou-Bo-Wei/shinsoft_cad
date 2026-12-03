@@ -433,6 +433,9 @@ class Document:
         # Display state saved with the file but outside the undo history:
         # ``{"hidden": [datum token or reference feature id, ...]}``.
         self.view: dict[str, Any] = {"hidden": []}
+        #: 文件屬性 (units, dimension standard, grid) as plain JSON, see ``shincad.core.doc_props``; saved with the file,
+        #: outside the undo history. Empty = all defaults.
+        self.props: dict[str, Any] = {}
         #: Assembly content (components, mates, motors) as plain JSON, or None for a part document.
         #: Typed access lives in ``shincad.assembly.model``; keeping it a dict makes undo snapshots free.
         self.assembly_data: dict[str, Any] | None = None
@@ -543,6 +546,8 @@ class Document:
             data["drawing"] = copy.deepcopy(self.drawing_data)
         if with_view and self.view["hidden"]:
             data["view"] = copy.deepcopy(self.view)
+        if with_view and self.props:
+            data["props"] = copy.deepcopy(self.props)
         return data
 
     # -- display state (not undoable) -----------------------------------------
@@ -610,6 +615,8 @@ class Document:
             document.parts.append(part)
         document._bump_counters_to_cover_existing_ids()
         document.view = cls._view_from_dict(d.get("view"))
+        if isinstance(d.get("props"), dict):
+            document.props = copy.deepcopy(d["props"])
         assembly = d.get("assembly")
         if assembly is not None:
             if not isinstance(assembly, dict):

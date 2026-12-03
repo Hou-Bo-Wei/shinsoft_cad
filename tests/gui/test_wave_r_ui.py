@@ -79,7 +79,7 @@ def sheet_point(win, view, x, y):
 
 def test_the_drawing_window_has_the_chat_panel_with_the_drawing_toolset(window):
     assert isinstance(window.chat_panel, ChatPanel) and window.chat_panel.drawing and not window.chat_panel.assembly
-    assert window.task_pane.tab_names() == ["AI 助手"]
+    assert window.task_pane.tab_names() == ["AI 助手", "最近文件"]
     window.task_pane.expand("AI 助手")
     assert window.chat_panel.isVisible()
     assert window.task_pane_action.text() == "任務窗格"

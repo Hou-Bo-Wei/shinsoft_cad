@@ -541,7 +541,14 @@ def test_registry_has_only_builtin_types_after_all_tests():
     assert wave_ad <= set(features._REGISTRY)
     wave_ae = {"cosmetic_thread", "thread", "replace_face"}  # threads and 取代面
     assert wave_ae <= set(features._REGISTRY)
-    assert set(features._REGISTRY) - wave_u - wave_ab - wave_ac - wave_ad - wave_ae == {
+    wave_aj = {  # sheet-metal forming / convert / unfold / fold / profile flange and the mold tools
+        "forming_tool", "convert_to_sheet_metal", "unfold", "fold", "edge_flange_profile", "shrink", "parting_line",
+        "shut_off", "parting_surface", "tooling_split",
+    }
+    assert wave_aj <= set(features._REGISTRY)
+    wave_ai = {"wrap", "split_line", "scale", "flex"}  # wrap, split line, scale, flex
+    assert wave_ai <= set(features._REGISTRY)
+    assert set(features._REGISTRY) - wave_u - wave_ab - wave_ac - wave_ad - wave_ae - wave_aj - wave_ai == {
         "box", "cylinder", "sketch", "extrude", "revolve", "ref_plane", "ref_axis",
         "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",

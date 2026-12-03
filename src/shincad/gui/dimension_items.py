@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from shincad.core.params import ParameterError
+from shincad.core.units import DocUnits, format_angle, format_length
+from shincad.gui.units_ui import units_of_controller
 from shincad.kernel import references as refs
 from shincad.sketch.features import effective_sketch_data
 from shincad.sketch.model import Sketch
@@ -53,9 +55,13 @@ class DimItem:
     apply: Callable[[float], str]
 
 
-def _format(prefix: str, value: float, unit: str, integer: bool) -> str:
+def _format(prefix: str, value: float, unit: str, integer: bool, units: DocUnits | None = None) -> str:
     if integer:
         return f"{prefix}{int(round(value))}"
+    if units is not None and not units.is_default and unit == "mm":
+        return f"{prefix}{format_length(value, units, decimals=max(units.length_decimals, 3))}"
+    if units is not None and units.angle != "deg" and unit == "度":
+        return f"{prefix}{format_angle(value, units, decimals=max(units.angle_decimals, 3))}rad"
     shown = f"{value:.3f}".rstrip("0").rstrip(".") if abs(value) >= 1e-9 else "0"
     return f"{prefix}{shown}{'°' if unit == '度' else ''}"
 
@@ -177,7 +183,7 @@ def feature_items(controller, feature_id: str) -> list[DimItem]:  # type: ignore
         items.append(
             DimItem(
                 key=f"param:{key}",
-                text=_format(prefix, number, unit, integer),
+                text=_format(prefix, number, unit, integer, units_of_controller(controller)),
                 anchor=anchor,
                 value=number,
                 unit=unit,
@@ -228,7 +234,7 @@ def _sketch_items(controller, part, feature) -> list[DimItem]:  # type: ignore[n
         items.append(
             DimItem(
                 key=f"constraint:{constraint.id}",
-                text=_format(prefix, shown, unit, False),
+                text=_format(prefix, shown, unit, False, units_of_controller(controller)),
                 anchor=sketch.plane.to_3d(*placement),
                 value=shown,
                 unit=unit,

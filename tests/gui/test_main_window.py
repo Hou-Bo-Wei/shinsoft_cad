@@ -67,7 +67,7 @@ def test_main_window_shell(qapp):
         # SolidWorks layout: left pane tabs, the graphics area, a collapsed task pane at the right edge
         assert [window.left_pane.tabs.tabText(i) for i in range(4)] == ["特徵管理員", "屬性管理員", "組態管理員", "參數"]
         assert window.left_pane.current_tab() == "特徵管理員" and not window.left_pane.property_manager_open
-        assert window.task_pane.tab_names() == ["AI 助手"] and not window.task_pane.expanded
+        assert window.task_pane.tab_names() == ["AI 助手", "最近文件"] and not window.task_pane.expanded
         assert not window.findChildren(QDockWidget)  # no dock widgets any more
         assert window.sketch_editor.panel.isHidden() and window.command_manager.current_tab() == "特徵"
         assert window.units_label.text() == "MMGS" and window.editing_label.text() == "正在編輯：零件1"

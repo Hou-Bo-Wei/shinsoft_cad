@@ -11,6 +11,7 @@ from shincad.core.sheetmetal_features import part_settings
 from shincad.kernel.bodies import body_reference, list_bodies
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.icons import faded_icon, icon, overlay_icon
+from shincad.gui import mold_ui, sheetmetal_ui, shape_ui
 from shincad.gui.surface_ui import SURFACE_FEATURE_ICONS
 from shincad.kernel.surfaces import list_surface_bodies, surface_reference
 
@@ -70,6 +71,9 @@ BODY_FEATURE_ICONS = {
     "offset_face": "face_offset",
     "delete_face": "face_delete",
     **SURFACE_FEATURE_ICONS,
+    **sheetmetal_ui.FEATURE_ICONS,
+    **mold_ui.FEATURE_ICONS,
+    **shape_ui.FEATURE_ICONS,
     "sketch3d": "sketch3d",
     "structural_member": "structural_member",
     "weld_trim": "weld_trim",
@@ -81,6 +85,8 @@ BODY_FEATURE_ICONS = {
 def feature_icon_name(type_name: str, params: dict | None = None) -> str:
     """Icon name of a feature type ('' for types without an icon)."""
     cut = (params or {}).get("mode") == "cut"
+    if type_name == "forming_tool":
+        return "forming_" + str((params or {}).get("tool", "dimple"))
     if type_name == "extrude":
         return "extrude_cut" if cut else "extrude_boss"
     if type_name == "revolve":

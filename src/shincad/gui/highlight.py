@@ -102,6 +102,11 @@ class HighlightLayer:
     def actors(self) -> list[vtk.vtkActor]:
         return [self._fill, self._lines, self._points]
 
+    def set_color(self, color: Color) -> None:
+        """Another colour for all three kinds of highlight (系統選項)."""
+        for actor in self.actors():
+            actor.GetProperty().SetColor(*color)
+
     def remove(self) -> None:
         for actor in self.actors():
             self._renderer.RemoveActor(actor)

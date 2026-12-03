@@ -73,10 +73,11 @@ def save_document(document: Document, path: str | os.PathLike) -> None:
     write_archive(path, _payload(document))
 
 
-def write_archive(path: str | os.PathLike, payload: dict[str, Any]) -> None:
+def write_archive(path: str | os.PathLike, payload: dict[str, Any], extra_members: dict[str, bytes] | None = None) -> None:
     """Write ``payload`` (JSON-safe) as ``document.json`` in a zip archive at ``path``, atomically.
 
-    The container shared by the project file (``.shcad``) and the assembly file (``.shasm``).
+    The container shared by the project file (``.shcad``) and the assembly file (``.shasm``). ``extra_members`` are more
+    files stored beside ``document.json`` (the thumbnail picture).
     """
     target = Path(path)
     data = json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=False).encode("utf-8")
@@ -95,6 +96,8 @@ def write_archive(path: str | os.PathLike, payload: dict[str, Any]) -> None:
         with handle:
             with zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr(JSON_MEMBER, data)
+                for member, content in (extra_members or {}).items():
+                    zf.writestr(member, content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, target)

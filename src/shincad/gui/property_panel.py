@@ -31,7 +31,7 @@ from shincad.kernel import references as kernel_refs
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.feature_tree import feature_icon_name, type_label
 from shincad.gui.icons import icon
-from shincad.gui import body_ui, surface_ui, thread_ui, weldment_ui
+from shincad.gui import body_ui, mold_ui, sheetmetal_ui, shape_ui, surface_ui, thread_ui, units_ui, weldment_ui
 from shincad.gui.kind_switch import KIND_SWITCH_TYPES, KindSwitchMixin
 from shincad.gui.selection import Pick, SelectionModel, reference_from_pick
 from shincad.sketch.features import effective_sketch_data
@@ -468,6 +468,27 @@ KEY_LABELS.update(weldment_ui.KEY_LABELS)
 LABEL_OVERRIDES.update(weldment_ui.LABEL_OVERRIDES)
 TYPE_VALUE_LABELS = {**TYPE_VALUE_LABELS, **weldment_ui.TYPE_VALUE_LABELS}
 AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *weldment_ui.AUTO_ACTIVATE)
+# Wave AJ (sheet-metal forming / convert / unfold / fold / profile flange, and the mold tools) likewise.
+for _module in (sheetmetal_ui, mold_ui):
+    REFERENCE_FIELDS.update(_module.reference_fields(RefSpec, _PLANE_KINDS))
+    KEY_LABELS.update(_module.KEY_LABELS)
+    LABEL_OVERRIDES.update(_module.LABEL_OVERRIDES)
+    TYPE_VALUE_LABELS = {**TYPE_VALUE_LABELS, **_module.TYPE_VALUE_LABELS}
+    for _key, _labels in _module.VALUE_LABELS.items():
+        VALUE_LABELS.setdefault(_key, {}).update(_labels)
+    AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *_module.AUTO_ACTIVATE)
+for _type, _rules in sheetmetal_ui.CONDITIONAL_FIELDS.items():
+    CONDITIONAL_FIELDS.setdefault(_type, []).extend(_rules)
+VECTOR3_FIELDS = sheetmetal_ui.VECTOR3_FIELDS | mold_ui.VECTOR3_FIELDS
+# Wave AI (wrap, scale, flex, split line).
+REFERENCE_FIELDS.update(shape_ui.reference_fields(RefSpec, _PLANE_KINDS))
+KEY_LABELS.update(shape_ui.KEY_LABELS)
+LABEL_OVERRIDES.update(shape_ui.LABEL_OVERRIDES)
+TYPE_VALUE_LABELS = {**TYPE_VALUE_LABELS, **shape_ui.TYPE_VALUE_LABELS}
+AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *shape_ui.AUTO_ACTIVATE)
+for _type, _rules in shape_ui.CONDITIONAL_FIELDS.items():
+    CONDITIONAL_FIELDS.setdefault(_type, []).extend(_rules)
+VECTOR3_FIELDS = VECTOR3_FIELDS | shape_ui.VECTOR3_FIELDS
 
 
 def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-untyped-def]
@@ -978,6 +999,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
                 prop = {}
             field = self._make_field(type_name, key, prop, values.get(key, _UNSET))
             label = LABEL_OVERRIDES.get((type_name, key)) or KEY_LABELS.get(key, key)
+            label = units_ui.relabel(label, self._field_units(key, prop))
             label += " *" if key in required else ""
             self._add_row(key, label, field.widget, field, prop.get("description", ""))
         if type_name in ("revolve", "revolved_surface") and "axis" in self._fields and "sketch" in self._fields:
@@ -1055,6 +1077,10 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         self._form.addRow(label, widget)
         self._fields[key] = field
 
+    def _field_units(self, key: str, prop: dict) -> "units_ui.FieldUnits | None":
+        """How a length or angle field converts between the document's units and mm / degrees (None: no conversion)."""
+        return units_ui.field_units(self.controller, key, prop)
+
     def _make_field(self, type_name: str, key: str, prop: dict, value: Any) -> _Field:
         types = prop.get("type", [])
         types = [types] if isinstance(types, str) else list(types)
@@ -1081,7 +1107,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             return self._number_list_field(key, value, "例如 1, 2.5, 3（邊鏈上每個頂點一個）")
         if key == "translate":
             return self._number_list_field(key, value, "dx, dy, dz（mm）", size=3)
-        if key in ("start_direction", "end_direction", "reference_point"):
+        if key in ("start_direction", "end_direction", "reference_point") or (type_name, key) in VECTOR3_FIELDS:
             return self._number_list_field(key, value, "x, y, z（mm 或無單位向量）", size=3)
         if key == "pins" and type_name == "cpoint":
             return self._pins_field(key, value)
@@ -1092,7 +1118,7 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         if "boolean" in types:
             return self._bool_field(key, value, default)
         if not types or set(types) <= {"number", "integer", "string"}:
-            field = _text_field(key, QLineEdit())
+            field = _text_field(key, QLineEdit(), self._field_units(key, prop))
             field.default = default
             initial = default if value is _UNSET else value
             if initial is not _UNSET:
@@ -1639,13 +1665,30 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             self.edit_feature(self._feature_id)
 
 
-def _text_field(key: str, edit: QLineEdit) -> _Field:
+def _text_field(key: str, edit: QLineEdit, units: "units_ui.FieldUnits | None" = None) -> _Field:
+    """A line edit for a number or expression; with ``units`` the text is in the document's unit, the value stays mm / degrees."""
+    stored: list[Any] = []  # (stored value, the text shown for it): an unedited field gives back exactly what it was given
+
     def read() -> Any:
         if key == "__name__":
             return edit.text()
-        return _parse_text(edit.text())
+        value = _parse_text(edit.text())
+        if units is None or value is _UNSET:
+            return value
+        if stored and edit.text() == stored[1]:
+            return stored[0]
+        if isinstance(value, str):
+            converted = units.from_text(value)
+            return value if converted is None else converted
+        return units.from_number(value)
 
     def write(value: Any) -> None:
+        stored.clear()
+        if units is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
+            text = units.to_text(float(value))
+            stored.extend([value, text])
+            edit.setText(text)
+            return
         edit.setText("" if value is None or value is _UNSET else _format_number(value))
 
     return _Field(key, edit, read, write)

@@ -56,3 +56,10 @@ def _new_document_dialog_never_blocks(monkeypatch):
     except ImportError:
         return
     monkeypatch.setattr(windows, "ask_new_kind", lambda parent: "part")
+
+
+@pytest.fixture(autouse=True)
+def _user_data_folder_is_private(monkeypatch, tmp_path_factory):
+    """Options, the recent-files list and the autosave folder live in a folder of their own in every test (never the real one)."""
+    monkeypatch.setenv("SHINCAD_DATA_DIR", str(tmp_path_factory.mktemp("shincad_data")))
+    yield

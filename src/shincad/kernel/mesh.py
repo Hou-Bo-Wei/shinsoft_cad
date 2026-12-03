@@ -110,7 +110,12 @@ def _tessellate_single_face(
             triangles=np.zeros((0, 3), dtype=np.int64),
         )
     transform = location.Transformation()
-    surface = BRepAdaptor_Surface(face_wrapped, True).Surface().Surface()
+    adaptor = BRepAdaptor_Surface(face_wrapped, True)
+    surface = adaptor.Surface().Surface()
+    # The (u, v) of the nodes belong to the surface in its own frame, which can be placed differently from the
+    # triangulation (a cylinder made along Z and turned: the face has no location but its surface has one),
+    # so normals take the surface's transformation and the node coordinates keep the triangulation's.
+    normal_transform = adaptor.Trsf()
 
     count = triangulation.NbNodes()
     node_get = triangulation.Node
@@ -140,7 +145,7 @@ def _tessellate_single_face(
     shared = None
     if count and surface.DynamicType().Name() == "Geom_Plane":
         uv0 = uv_get(1)
-        shared = _single_normal(surface, transform, uv0.X(), uv0.Y(), rev)
+        shared = _single_normal(surface, normal_transform, uv0.X(), uv0.Y(), rev)
     if shared is not None:
         normals[:] = shared
         node_defined[:] = True
@@ -161,7 +166,7 @@ def _tessellate_single_face(
             # nodes must go to the triangle-mean repair instead.
             if reused.D1U().Crossed(reused.D1V()).Magnitude() < 1e-9:
                 continue
-            normal = get_norm().Transformed(transform)
+            normal = get_norm().Transformed(normal_transform)
             normals_raw[i - 1, 0] = normal.X()
             normals_raw[i - 1, 1] = normal.Y()
             normals_raw[i - 1, 2] = normal.Z()

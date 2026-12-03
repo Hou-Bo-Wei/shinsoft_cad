@@ -65,7 +65,7 @@ def test_startup_layout_has_every_solidworks_region(window):
     assert not window.flyout.isVisible() and not window.confirmation_corner.isVisible()
     # the task pane is a thin strip at the right edge, collapsed
     assert window.task_pane.isVisible() and not window.task_pane.expanded
-    assert window.task_pane.tab_names() == ["AI 助手"]
+    assert window.task_pane.tab_names() == ["AI 助手", "最近文件"]
     assert window.task_pane.width() == window.task_pane.collapsed_width() < 40
     # CommandManager: tabs below the button row, text under the big icons
     names = window.command_manager.tab_names()
@@ -80,7 +80,7 @@ def test_startup_layout_has_every_solidworks_region(window):
 
 def test_heads_up_toolbar_sits_at_the_top_centre_of_the_graphics_area(window):
     hud = window.hud
-    assert hud.isVisible() and len(hud.buttons) == 6
+    assert hud.isVisible() and len(hud.buttons) == 7  # Wave AG: 剖面視角 joined the six view buttons
     centre = hud.x() + hud.width() / 2
     assert centre == pytest.approx(window.viewport.width() / 2, abs=4)
     assert hud.y() < 20
@@ -88,7 +88,7 @@ def test_heads_up_toolbar_sits_at_the_top_centre_of_the_graphics_area(window):
     _pump(QApplication.instance(), 6)
     assert hud.x() + hud.width() / 2 == pytest.approx(window.viewport.width() / 2, abs=4)
     tips = [b.toolTip().split(chr(10))[0].split("（")[0] for b in hud.buttons]
-    assert tips == ["放大至適當大小", "局部放大", "上一個視角", "視角方位", "顯示樣式", "隱藏/顯示項目"]
+    assert tips == ["放大至適當大小", "局部放大", "上一個視角", "視角方位", "顯示樣式", "隱藏/顯示項目", "剖面視角"]
 
 
 def test_quick_access_bar_has_the_six_actions_and_options(window, qapp):
@@ -471,7 +471,11 @@ def test_status_bar_shows_the_definition_state_and_what_is_being_edited(window, 
 
 def test_evaluate_tab_measures_picks_and_reports_mass_properties(window, qapp):
     manager = window.command_manager
-    assert [a.text() for a in manager.actions_in("評估")] == ["量測", "質量屬性"]
+    # Wave AG added the analysis tools behind 量測 and 質量屬性
+    assert [a.text() for a in manager.actions_in("評估")][:2] == ["量測", "質量屬性"]
+    assert [a.text() for a in manager.actions_in("評估")][2:] == [
+        "剖面視角", "拔模分析", "底切分析", "曲率", "斑馬紋", "厚度分析", "幾何檢查"
+    ]
     shown = []
     window.evaluate.show_result = lambda title, text: shown.append((title, text))
     assert not window.evaluate.mass_properties_action.isEnabled()  # no solid yet

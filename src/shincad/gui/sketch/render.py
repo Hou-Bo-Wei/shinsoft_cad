@@ -36,6 +36,8 @@ GREEN: Color = (0.0, 0.6, 0.15)
 #: Linked external references (model geometry): dashed dark purple.
 PURPLE: Color = (0.42, 0.10, 0.55)
 GRID: Color = (0.80, 0.82, 0.87)
+#: Block instances (區塊).
+TEAL: Color = (0.0, 0.55, 0.55)
 #: Most grid lines drawn at once (a very large view just shows a coarser grid).
 MAX_GRID_LINES = 240
 WIRE: Color = (0.05, 0.35, 0.75)
@@ -279,6 +281,55 @@ class GlyphSprite:
         self.renderer.RemoveActor(self.actor)
 
 
+class PictureSprite(GlyphSprite):
+    """A sketch picture (草圖圖片): the stored image on a quad lying in the sketch plane."""
+
+    def __init__(self, renderer: vtk.vtkRenderer) -> None:
+        super().__init__(renderer)
+        self._key: object = None
+
+    def show_picture(self, corners: list[tuple[float, float, float]], record: dict) -> bool:
+        points = self.poly.GetPoints()
+        for i, (x, y, z) in enumerate(corners):
+            points.SetPoint(i, x, y, z)
+        points.Modified()
+        self.poly.Modified()
+        key = (record["format"], hash(record["data"]))
+        if self._key != key:
+            texture = picture_texture(record)
+            if texture is None:
+                self.actor.SetVisibility(False)
+                return False
+            self.actor.SetTexture(texture)
+            self._key = key
+        self.actor.GetProperty().SetOpacity(float(record["opacity"]))
+        self.actor.SetVisibility(True)
+        return True
+
+
+def picture_texture(record: dict) -> "vtk.vtkTexture | None":
+    """The vtk texture of a stored picture (None when Qt cannot decode it)."""
+    import base64
+
+    image = QImage.fromData(base64.b64decode(record["data"]))
+    if image.isNull():
+        return None
+    image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    width, height = image.width(), image.height()
+    array = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(height, image.bytesPerLine() // 4, 4)[:, :width]
+    flipped = np.ascontiguousarray(array[::-1])
+    data = vtk.vtkImageData()
+    data.SetDimensions(width, height, 1)
+    scalars = numpy_support.numpy_to_vtk(flipped.reshape(-1, 4), deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
+    scalars.SetNumberOfComponents(4)
+    data.GetPointData().SetScalars(scalars)
+    texture = vtk.vtkTexture()
+    texture.SetInputData(data)
+    texture.SetInterpolate(True)
+    texture.SetColorModeToDirectScalars()
+    return texture
+
+
 def _arrow_triangle(tip: Vec2, direction: Vec2, size: float) -> list[Vec2]:
     base = (tip[0] - direction[0] * size, tip[1] - direction[1] * size)
     half = 0.32 * size
@@ -326,6 +377,7 @@ class SketchRenderer:
         self.external = Layer(renderer, PURPLE, line_width=2.0)
         self.external_points = Layer(renderer, PURPLE, point_size=7.0)
         self.points = Layer(renderer, BLUE, point_size=7.0)
+        self.blocks = Layer(renderer, TEAL, line_width=2.5)
         self.selected = Layer(renderer, ORANGE, line_width=3.5)
         self.selected_points = Layer(renderer, ORANGE, point_size=9.0)
         self.hover = Layer(renderer, HOVER, line_width=3.5)
@@ -337,12 +389,13 @@ class SketchRenderer:
         self.dim_fills = {key: FillLayer(renderer, color) for key, color in DIM_COLORS.items()}
         self._layers = [
             self.grid, self.geometry, self.construction, self.external, self.external_points,
-            self.points, self.selected, self.selected_points,
+            self.points, self.blocks, self.selected, self.selected_points,
             self.hover, self.conflict, self.preview, self.hint, self.origin,
             *self.dim_lines.values(),
         ]
         self._labels: list[vtk.vtkBillboardTextActor3D] = []
         self._sprites: list[GlyphSprite] = []
+        self._pictures: dict[str, PictureSprite] = {}
         self.info_actor = self._make_text_actor()
         self.info_actor.GetTextProperty().SetColor(*(0.1, 0.1, 0.1))
         self.info_actor.GetTextProperty().SetJustificationToLeft()
@@ -379,6 +432,9 @@ class SketchRenderer:
         for sprite in self._sprites:
             sprite.remove()
         self._sprites.clear()
+        for picture in self._pictures.values():
+            picture.remove()
+        self._pictures.clear()
         self.renderer.RemoveActor(self.info_actor)
 
     # -- drawing ----------------------------------------------------------------------
@@ -438,6 +494,8 @@ class SketchRenderer:
                 if handle and handle in sketch.entities and spline.points[index] in sketch.entities:
                     a, b = xy(sketch, spline.points[index]), xy(sketch, handle)
                     construction.extend(dash_polyline([a, b], DASH_PX * mm_per_px, GAP_PX * mm_per_px))
+        self._update_blocks(ws, selected, sel_lines)
+        self._update_pictures(ws, mm_per_px)
         self.geometry.set_data(self._lines3(normal))
         self.construction.set_data(self._lines3(construction))
         self.external.set_data(self._lines3(external_lines))
@@ -460,6 +518,44 @@ class SketchRenderer:
         self.origin.set_data(self._lines3([[(-size, 0.0), (size, 0.0)], [(0.0, -size), (0.0, size)]]))
         self._update_grid(ws, view)
         self._update_annotations(ws, tool, mm_per_px)
+
+    def _update_blocks(self, ws: SketchWorkspace, selected: set[str], sel_lines: list[list[Vec2]]) -> None:
+        """Block instances are drawn as their expanded geometry; a selected instance (or its anchor) is orange."""
+        sketch = ws.sketch
+        lines: list[list[Vec2]] = []
+        if sketch.instances:
+            expanded = sketch.expanded()
+            chosen = {i for i, rec in sketch.instances.items() if i in selected or rec["anchor"] in selected}
+            for entity_id, entity in expanded.entities.items():
+                if "~" not in entity_id or isinstance(entity, Point):
+                    continue
+                target = sel_lines if entity_id.split("~", 1)[0] in chosen else lines
+                target.extend(entity_polylines(expanded, entity_id))
+        self.blocks.set_data(self._lines3(lines))
+
+    def _update_pictures(self, ws: SketchWorkspace, mm_per_px: float) -> None:
+        pictures = ws.sketch.pictures
+        for gone in [k for k in self._pictures if k not in pictures]:
+            self._pictures.pop(gone).remove()
+        saved = self._depth
+        self._depth = 0.25 * mm_per_px  # in front of faces lying in the plane, behind the sketch geometry
+        try:
+            for picture_id, record in pictures.items():
+                sprite = self._pictures.get(picture_id)
+                if sprite is None:
+                    sprite = self._pictures[picture_id] = PictureSprite(self.renderer)
+                if not record.get("visible", True):
+                    sprite.hide()
+                    continue
+                half_w, half_h = record["width"] / 2.0, record["height"] / 2.0
+                cos, sin = math.cos(math.radians(record["angle"])), math.sin(math.radians(record["angle"]))
+                corners = [
+                    self._p3((record["x"] + cos * dx - sin * dy, record["y"] + sin * dx + cos * dy))
+                    for dx, dy in ((-half_w, -half_h), (half_w, -half_h), (half_w, half_h), (-half_w, half_h))
+                ]
+                sprite.show_picture(corners, record)
+        finally:
+            self._depth = saved
 
     def _update_grid(self, ws: SketchWorkspace, view: tuple[float, float, float, float] | None) -> None:
         if not ws.grid_visible or view is None or ws.grid_spacing <= 0.0:
@@ -557,7 +653,7 @@ class SketchRenderer:
         cursor = getattr(tool, "cursor", None) if tool is not None else None
         if spec is not None and cursor is not None:
             try:
-                text = dimensioning.spec_text(spec)
+                text = dimensioning.spec_text(spec, ws.units)
                 add_shape(dimensioning.layout(ws.sketch, spec.type, spec.refs, cursor, text, mm_per_px, spec.conditions), "preview")
             except dimensioning.DimensionError:
                 pass
@@ -598,7 +694,7 @@ def sketch_wire_polylines(data: dict) -> list[list[tuple[float, float, float]]]:
         except Exception:  # noqa: BLE001
             return []
     try:
-        sketch = Sketch.from_dict(data)
+        sketch = Sketch.from_dict(data).expanded()
     except Exception:  # noqa: BLE001  (a broken sketch must not break the view)
         return []
     polylines = []

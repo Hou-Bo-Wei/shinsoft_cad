@@ -26,6 +26,7 @@ from shincad.gui.sketch.geometry2d import (
     xy,
 )
 from shincad.gui.sketch.workspace import SketchWorkspace, Where
+from shincad.core.units import format_length
 from shincad.sketch.errors import SketchError
 from shincad.sketch.model import Arc, Circle, Ellipse, Line, Point, Spline
 
@@ -62,7 +63,7 @@ class Option:
 
     key: str
     label: str
-    #: "float", "int", "bool" or "choice".
+    #: "float", "int", "bool", "str" or "choice".
     kind: str
     default: object
     unit: str = ""
@@ -111,6 +112,8 @@ class Tool:
             value = int(value)  # type: ignore[call-overload]
         elif spec.kind == "bool":
             value = bool(value)
+        elif spec.kind == "str":
+            value = str(value)
         elif spec.kind == "choice" and value not in {c[0] for c in spec.choices}:
             raise ValueError(value)
         self.options[key] = value
@@ -290,7 +293,10 @@ class LineTool(_TwoStepTool):
         if live is None or self.cursor is None:
             return None
         length, angle = live
-        return f"{length:.2f}  {angle:.1f}°", self.cursor
+        units = self.ws.units
+        if units.is_default:
+            return f"{length:.2f}  {angle:.1f}°", self.cursor
+        return f"{format_length(length, units, trim=False)} {units.length}  {angle:.1f}°", self.cursor
 
     def click(self, p: Pointer) -> None:
         self.message = ""
@@ -1065,9 +1071,9 @@ def make_tool(
 ) -> Tool:
     if name in TOOL_NAMES:
         return _make_basic_tool(name, ws, ask_value, ask_reference)
-    from shincad.gui.sketch import tools_draw, tools_edit
+    from shincad.gui.sketch import tools_ai, tools_draw, tools_edit
 
-    for module in (tools_draw, tools_edit):
+    for module in (tools_draw, tools_edit, tools_ai):
         factory = module.TOOLS.get(name)
         if factory is not None:
             return factory(ws, context) if module is tools_edit else factory(ws)

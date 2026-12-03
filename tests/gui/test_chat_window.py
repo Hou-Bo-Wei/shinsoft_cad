@@ -68,7 +68,7 @@ def finish(window):
 
 def test_the_task_pane_holds_the_chat_panel(window):
     assert isinstance(window.chat_panel, ChatPanel)
-    assert window.task_pane.tab_names() == ["AI 助手"]
+    assert window.task_pane.tab_names() == ["AI 助手", "最近文件"]
     window.task_pane.expand("AI 助手")
     assert window.chat_panel.isVisible() and window.chat_panel.model_label.text() == "模型：claude-sonnet-5-5"
     assert window.chat_panel.transcript() == []

@@ -26,6 +26,8 @@ class DrawingController(QObject):
     replaced = Signal()
     state_changed = Signal()
     error = Signal(str)
+    #: The document was written to a file (the path): recent files, thumbnail and autosave cleanup follow.
+    saved = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -92,6 +94,7 @@ class DrawingController(QObject):
         self.path = target
         self._saved_state = self.document.to_dict(with_view=True)
         self.state_changed.emit()
+        self.saved.emit(str(target))
         return target
 
     def _announce(self) -> None:
@@ -132,7 +135,7 @@ class DrawingController(QObject):
 
     def render(self, sheet_id: str | None = None):  # type: ignore[no-untyped-def]
         with self.busy.guard():
-            return render_sheet(self.drawing, sheet_id)
+            return render_sheet(self.document, sheet_id)  # the document: its 文件屬性 style the dimensions
 
     # -- commands ------------------------------------------------------------------------------------
 

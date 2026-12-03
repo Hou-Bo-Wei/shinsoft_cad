@@ -94,6 +94,23 @@ class Scene:
         self._dim_opacity = 0.22
         self._preview_actors: list = []
         self._preview_dimmed = False
+        #: Wave AG: actors of an 評估 colour display (they stand in for the hidden surfaces and are clipped like them).
+        self.overlay_actors: list = []
+        self._surfaces_hidden = False
+
+    @property
+    def surface_actors(self) -> list:
+        """The shaded surface actors of the model shapes (no edges, no overlays)."""
+        return list(self._surface_actors)
+
+    @property
+    def edge_actors(self) -> list:
+        return list(self._edge_actors)
+
+    def set_surfaces_hidden(self, hidden: bool) -> None:
+        """Hide the shaded surfaces while an 評估 colour display (``overlay_actors``) is drawn instead."""
+        self._surfaces_hidden = bool(hidden)
+        self._apply_appearance()
 
     def model_bounds(self) -> tuple[float, float, float, float, float, float] | None:
         """Bounds of the currently shown model actors (None when empty)."""
@@ -375,7 +392,7 @@ class Scene:
             if power is not None:
                 props.SetSpecularPower(power)
                 props.SetSpecularColor(*spec_color)
-            actor.SetVisibility(style != "wireframe")
+            actor.SetVisibility(style != "wireframe" and not self._surfaces_hidden)
             actor.SetPickable(not self._dimmed and style != "wireframe")
         for actor in self._edge_actors:
             props = actor.GetProperty()

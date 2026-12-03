@@ -84,7 +84,7 @@ class ViewportSync:
                 consumed.update(f.params["profiles"])
             if f.type in ("sweep", "loft") and isinstance(f.params.get("guides"), list):
                 consumed.update(f.params["guides"])
-            elif f.type in ("curve_pattern", "sketch_pattern", "rib"):
+            elif f.type in ("curve_pattern", "sketch_pattern", "rib", "wrap", "split_line"):
                 consumed.add(f.params.get("sketch"))
             elif f.type == "structural_member":
                 consumed.update(g.get("sketch") for g in f.params.get("groups", []) if isinstance(g, dict))

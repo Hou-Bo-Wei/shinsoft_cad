@@ -55,7 +55,7 @@ __all__ = [
 ]
 
 RELIEF_TYPES = ("rectangular", "obround", "tear", "none")
-CORNER_RELIEF_TYPES = ("none", "circular", "square")
+CORNER_RELIEF_TYPES = ("none", "circular", "square", "obround", "tear")
 HEM_TYPES = ("closed", "open", "teardrop", "rolled")
 CORNER_TYPES = ("overlap", "underlap", "butt")
 #: A "closed" hem keeps this much air between the folded leg and the sheet so that both stay separate faces.
@@ -324,6 +324,25 @@ def _apply_chain(  # noqa: PLR0913, PLR0912, PLR0915
                 height = thickness + 2.0 * margin
                 cyl = cq.Solid.makeCylinder(corner_size / 2.0, height, _cq(apex - a.u * margin), _cq(a.u))
                 result = _safe_cut(result, cyl)
+            elif corner_relief in ("obround", "tear"):
+                # both run from the corner apex into the plate along the bisector of the two flange edges
+                bis = -(a.d + b.d)
+                bis = bis / float(np.linalg.norm(bis))
+                if corner_relief == "obround":
+                    # a slot of width ``corner_size`` and length twice that, one round end centred on the apex
+                    plane = cq.Plane(origin=_cq(apex - a.u * margin), xDir=_cq(bis), normal=_cq(a.u))
+                    slot = cq.Workplane(plane).center(corner_size / 2.0, 0.0).slot2D(2.0 * corner_size, corner_size).extrude(
+                        thickness + 2.0 * margin
+                    ).val()
+                    result = _safe_cut(result, slot)
+                else:
+                    tw = _tear_width(thickness)
+                    perp = np.cross(a.u, bis)
+                    slit = _box(
+                        apex - a.u * margin, bis, perp, a.u, -tw, corner_size, -tw / 2.0, tw / 2.0, 0.0,
+                        thickness + 2.0 * margin,
+                    )
+                    result = _safe_cut(result, slit)
             else:
                 half = corner_size / 2.0
                 corner_tool = _box(

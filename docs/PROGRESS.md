@@ -48,7 +48,7 @@
 | 全域參數 | 左窗格的「參數」分頁 |
 | 3D 檢視 | 中鍵旋轉、Ctrl+中鍵平移、滾輪縮放、`F` 放大至適當大小、Ctrl+1～7 標準視角、Ctrl+8 正視於所選的面／基準面、Shift+←（或 HUD「上一個視角」）回到上一個視角、HUD「局部放大」拖曳一個矩形放大；HUD「視角方位」▾列出前／後／左／右／上／下／等角視圖／正視於；HUD「顯示樣式」▾：帶邊線塗彩（預設）、塗彩、移除隱藏線、顯示隱藏線（用半透明面＋灰色邊線近似）、線架構 |
 | 顯示特徵尺寸（雙擊） | 在特徵樹雙擊一個特徵，或在圖形區雙擊它做出來的面：圖形區出現它的尺寸標籤（伸長深度、旋轉角度、圓角半徑、倒角距離、薄殼厚度、拔模角度、孔徑與孔深、複製排列的間距與數量、參考基準面偏移；草圖則是它的尺寸限制）；雙擊標籤彈出「修改」框，改完模型立即重算（一個復原步驟）。點空白處或 Esc 隱藏；開草圖或表單時自動隱藏 |
-| 評估 | 「評估」分頁（或「工具 → 評估」）：「量測」——先選一個或兩個面／邊／頂點（Ctrl 加選）再按，一個項目顯示長度／面積／半徑／直徑／座標，兩個項目顯示最短距離、ΔX／ΔY／ΔZ，兩個平面或直線再加夾角；「質量屬性」（Wave X）——材質（沒指定材質時以密度 1000 kg/m³ 計）、質量、體積、表面積、質心、主軸與主慣性矩、慣性矩張量（取自質心，座標軸與世界座標平行）與取自世界座標原點的慣性矩張量；單位 g、mm、g·mm²。結果在可複製的等寬字對話框 |
+| 評估 | 「評估」分頁（或「工具 → 評估」）：「量測」——先選一個或兩個面／邊／頂點（Ctrl 加選）再按，一個項目顯示長度／面積／半徑／直徑／座標，兩個項目顯示最短距離、ΔX／ΔY／ΔZ，兩個平面或直線再加夾角；「質量屬性」（Wave X）——材質（沒指定材質時以密度 1000 kg/m³ 計）、質量、體積、表面積、質心、主軸與主慣性矩、慣性矩張量（取自質心，座標軸與世界座標平行）與取自世界座標原點的慣性矩張量；單位 g、mm、g·mm²。結果在可複製的等寬字對話框；Wave AG 另有「剖面視角」（HUD 按鈕）、拔模／底切分析、曲率、斑馬紋、厚度分析、幾何檢查，量測兩個項目可選最短／中心／最長距離（見 Wave AG 備忘） |
 | 材質（Wave X） | 特徵管理員的「材質 <未指定>」（基準面下面）：雙擊或右鍵「編輯材質…」開材質對話框——左邊分類樹（金屬／塑膠／其他，18 種內建：鋁合金 6061／7075、鋼 AISI 1020／4140、不鏽鋼 304／316、黃銅、銅…），右邊名稱、分類、密度（kg/m³）、彈性係數（GPa）、浦松比、顏色；新增（複製目前選的）、刪除、儲存變更、套用、不指定材質。零件顏色預設跟隨材質，可勾掉「零件顏色跟隨材質」改自訂顏色。材質庫是 `%APPDATA%\shincad\materials.json`（環境變數 `SHINCAD_MATERIALS` 可改路徑），可手改；壞掉的檔案不會被覆寫。零件存一份材質快照，所以材質庫改了不會動到舊檔 |
 | 重新計算 | 快速存取列的「重新計算」或 Ctrl+B：整個零件從頭重建（不是復原步驟） |
 | 組合件（新建／開啟） | 「檔案 → 新建」（Ctrl+N）先問「零件」或「組合件」；組合件開在自己的視窗（`.shasm`，zip 內 JSON，零件路徑同時存相對與絕對）。「開啟」選 `.shasm` 會開組合件視窗。一個視窗一份文件 |
@@ -138,9 +138,21 @@
 | Wave AF | 組合件補完與組合件特徵：彈性子組合件逐零件干涉／碰撞／佈線障礙、子組合件框架錨定、子組合件零件的原點／基準面可點選結合（樹與 3D）、組合件曲線進特徵樹與路徑結合表單、標準件 M2～M20＋ISO 4026／ISO 4035／DIN 127、智慧扣件（孔陣列一次放螺釘＋墊圈＋螺帽）與從設計庫拖放到孔、組合件除料／孔（可選傳播到零件）、線性／環狀／特徵驅動零組件排列與鏡射 | 完成（見 Wave AF 備忘） |
 | Wave AE | 螺紋（螺紋孔、錐管螺紋孔、裝飾螺紋、建模螺紋）、孔標註、sweep／loft／孔的 merge／scope、取代面、刪除並填補、移動面／偏移面 3D 拖曳箭頭、外觀（零件／本體／面的顏色與光澤）、檔案 → 另存影像 | 完成（見 Wave AE 備忘） |
 | Wave AC | 3D 草圖（點／線／三點圓弧／雲形線，沿 X／Y／Z、平行、垂直、重合、固定、相等、長度／距離尺寸，Tab 切換游標平面）、熔接件（結構構件、型材程式庫、修剪／延伸、頂蓋、角板）、除料清單（特徵樹資料夾、表格、CSV、工程圖表） | 完成（見 Wave AC 備忘的限制） |
+| Wave AG | 評估與分析工具：剖面視角（最多 3 個剖面、封蓋、拖曳箭頭，零件與組合件）、拔模分析、底切分析、曲率、斑馬紋、厚度分析、幾何檢查、量測的圓弧條件（最短／中心／最長） | 完成（見 Wave AG 備忘） |
+| Wave AI | 草圖：方程式曲線（y=f(x)／參數式）、交叉曲線、分割圖元、草圖圖片（描圖）、區塊（製作／插入／編輯／分解）、三種槽口（中心點直槽口、3 點圓弧槽口、中心點圓弧槽口）；特徵：包覆（浮凸／蝕雕／刻畫，圓柱面）、比例縮放、彎曲、分割線 | 完成（見 Wave AI 備忘） |
 | M8 | 打包（PyInstaller onedir、瘦身、凍結版自我測試、使用說明） | 完成（Wave K；沒有在乾淨電腦上驗證，見備忘） |
 
 最近一次完整測試（2026-11-27，Wave F 後）：`tests/gui` 880 通過；其餘（`--ignore=tests/gui`）3146 通過、18 跳過。
+
+### Wave AG 實作備忘（評估與分析工具）
+- **剖面視角**（`gui/analysis_section.py` 的 `SectionView`／`SectionHandle`，面板與動作 `gui/analysis_section_ui.py` 的 `SectionTools`／`SectionPanel`，平面數學 `kernel/analysis_section.py` 的 `SectionPlane`）：HUD 最右邊的按鈕（也在「評估」分頁與「工具 → 評估」；再按一次關閉）。面板最多三個剖面：參考剖面（前／上／右視基準面，或「所選的平面或面」＝選取的面、基準面、參考基準面）、偏移距離、繞 X／Y 旋轉、反轉方向，另有「顯示剖面封蓋」；確定保留、取消還原。裁切用 GPU（`mapper.AddClippingPlane`，拖曳不重新網格化），封蓋是模型與平面的截面（`vtkCutter`＋`vtkContourTriangulator`，孔與島都處理），顏色＝該零件／零組件目前的顏色（組合件每個零組件各一個封蓋，姿態用 actor 矩陣換到世界座標），加黑色截面輪廓線；封蓋被其他剖面裁掉。約定：平面法向那一側被切掉。圖面上有半透明平面與沿法向的箭頭，拖曳箭頭改偏移（面板的偏移欄同步；`SectionHandle` 用 Qt 事件過濾器，量測軸在拖曳開始時固定）。模型重建、零組件移動後 `refresh()` 重新裁切與封蓋（零件走 `ViewportSync.after_update`，組合件走 `AssemblyDisplay.pose_listeners`；簽名不變就不重算）。不改文件、不進復原堆疊。
+- **顏色分析**（`gui/analysis_tools.py` 的 `AnalysisTools`、顯示 `gui/analysis_display.py`、面板 `gui/analysis_panels.py`、引擎 `kernel/analysis.py`）：一次只跑一個，關閉面板或再按一次動作＝還原一般塗彩（模型的塗彩面藏起來，由一個 overlay actor 代替，黑色邊線保留；`Scene.set_surfaces_hidden`／`overlay_actors`，剖面視角也會裁切 overlay）。**拔模分析**：脫模方向（三個基準面法線或「所選的面、基準面、直線邊」，可反轉）＋角度；每個頂點的拔模角 = asin(n·d)，面分成 正拔模（最小 ≥ θ）、負拔模（最大 ≤ −θ）、跨立面（兩種都有）、需要拔模（其餘），面板列出各類顏色與面數。**底切分析**：每個面取樣射線，沿 ±脫模方向沒被擋住才算可脫模（方向 1／方向 2／平行），被擋住＝底切。**曲率**：`BRepLProp_SLProps` 在每個網格頂點求值，平均／高斯／最大／最小主曲率，凸為正（球 +1/R、孔壁 −1/R），藍→灰→紅色階（取 95% 位數為上限）＋色標。**斑馬紋**：貼圖座標 = 視線經面反射後在螢幕水平（或垂直）軸上的分量，相機動就重算，所以條紋隨視角移動；平面只顯示單色。**厚度分析**：把網格細分到邊長約對角線/30，從每個頂點沿法線反向射線（numpy Möller–Trumbore，約 4000 個取樣點）求到第一個面的距離；目標厚度以下紅→黃，以上綠→藍，色標；「分析」按鈕才算（模型改變後結果作廢，需重按），調目標厚度只重上色。
+- **幾何檢查**（`kernel/analysis_check.py`、`GeometryCheckDialog`）：`BRepCheck_Analyzer`（無效的面／邊，附狀態名稱）、過短的邊（預設 < 0.01 mm，退化邊不算）、開放邊（`ShapeAnalysis_FreeBounds`，只對實體的殼；曲面實體本來就是開的不算）。清單可依種類過濾，點一筆就在模型裡選取那個面／邊（高亮）。
+- **量測**（`kernel/analysis_measure.py`，`measure.measure(shapes, condition=)`）：兩個項目可選最短（`BRepExtrema`）、中心（圓邊／球／環面＝圓心，圓柱／圓錐面＝軸線）、最長（兩者的取樣點，容差 0.01 mm）距離；結果行加上 ΔX／ΔY／ΔZ（投影距離）與兩個端點座標；單一圓邊顯示圓心、球面顯示球心。`gui/analysis_measure.py` 的 `MeasureDialog`（非模態，選項即時重算）。
+- **順手修的 bug**：`kernel/mesh._tessellate_single_face` 的法向用了三角網格的 location，但 (u,v) 屬於曲面自己的座標系；從側面鑽出的孔（曲面與三角網格位置不同）法向是錯的（變成軸向）。改用 `BRepAdaptor_Surface.Trsf()`（回歸測試在 `test_wave_ag_analysis.py`）。
+- **測試**：`tests/kernel/test_wave_ag_analysis.py`（30：拔模角度分類、底切、球／圓柱／孔曲率、斑馬座標、板厚與薄區、幾何檢查壞形狀、量測圓弧條件、剖面平面數學）、`tests/gui/test_wave_ag_ui.py`（20，真實 Qt 平台、副螢幕：剖面封蓋面積、像素確認真的切掉、面板編輯／確定／取消／切換、模型改變後仍有效、拖曳箭頭（API 與真實滑鼠事件）、所選面／基準面當參考、組合件各零組件封蓋顏色與姿態跟隨、各分析面板、幾何檢查清單選取、量測對話框）；探測 `build/probe_wave_ag.py`，截圖 `build/waveAG_*.png`。改了 `test_wave_f_layout`（評估分頁清單、HUD 七個按鈕）。
+- **沒做／限制**：剖面視角不是文件狀態（不存檔、不是 Command，AI 助手碰不到）；3D 選取仍會點到被切掉的部分；封蓋對曲面實體（開放曲面）不畫；多本體重疊時各自封蓋；匯出影像（另存影像）不含封蓋。顏色分析只在零件視窗（組合件只有剖面視角）。厚度分析是取樣近似（取樣點之間可能漏掉很小的薄點），NaN（沒打到東西）顯示灰色；底切分析是取樣判斷，非精確的脫模模擬。斑馬紋是反射條紋近似（沒有真的環境貼圖）。拔模面板的方向選「所選…」時只認平面面、基準面、直線邊。曲率色階不可手動調。新增的 vtk 類別（`vtkFiltersGeneral` 的 `vtkContourTriangulator` 等）已加進 `gui/vtk_api.py`；`packaging/` 沒動，打包版要確認 `vtkmodules.vtkFiltersGeneral` 有收進去。
+- **別的 Wave 的現象**：（執行中途 `test_startup_layout_has_every_solidworks_region` 曾因別的 Wave 在工作窗格加分頁而失敗，後來又過了）；載入外掛時 `shincad.core.mold_features`／`shincad.sketch.mold_features` 找不到（Wave AJ 進行中）。
 
 ### Wave AC 實作備忘（3D 草圖、熔接件、除料清單）
 - **3D 草圖**（`sketch3d/`，特徵 `sketch3d`「3D 草圖」）：資料模型 `Sketch3D`（點、直線、三點圓弧、雲形線；限制條件 `along_x／along_y／along_z／parallel／perpendicular／coincident／fixed／equal／length／distance／coord_x／y／z`），`curves()`、`chains()`、`polyline()` 供掃出路徑與其他特徵使用；存檔 dict 帶 `"dim": 3`。**求解器是自己寫的 numpy Levenberg–Marquardt**（`sketch3d/solver.py`）：python-solvespace 的 3D `PARALLEL` 會讓行程原生 assert 直接崩潰，所以不用；自由度用 Jacobian 的秩算。
@@ -499,3 +511,29 @@
 - 外觀：`core/appearance.py`（面 > 本體 > 零件 > 材質預設）、指令 `part_appearance_set`、`Part.appearances` 存檔；場景每種外觀一個 actor（Phong，無 PBR）。另存影像 `gui/image_export.py`（離屏、白色／漸層／透明背景、超取樣平滑）。GUI：`thread_ui.py`、`appearance_ui.py`（「外觀」分頁、右鍵、檔案 → 另存影像…）。
 - **沒做／限制**：無 PBR；外觀不分組態、不分特徵；管螺紋不做實體螺紋；螺旋布林在特殊幾何可能失敗（會報錯）；取代面的側面沿法向直線延伸、平面工具視為無限平面；剖面與傾斜視圖不畫裝飾螺紋；標註一律含螺距；拖曳箭頭只支援平面面、取第一個面；真人拖曳手感未驗證。
 - **別的 Wave 的失敗**：`test_session_revert_in_group::test_command_flags_default_off_and_feature_add_offers_variants`（Wave AC 的 `cutlist_export_csv`）。
+
+### Wave AJ 實作備忘（鈑金成形／轉換／展開摺疊、模具工具）
+- **鈑金**：`kernel/sheetmetal_forming.py`（百葉窗、凸點、壓筋、抽牙孔、卡榫；局部座標 w＝面外法向、鈑金在 w∈[-T,0]，`flip` 對板厚中面鏡射）＋特徵 `forming_tool`（`core/sheetmetal_forming_features.py`，位置用輸入的 x,y,z，預設面中心，沒有點選放置）。平板型式不展平成形，只在 `FlatPattern.marks` 標出（顯示用薄環＋十字實體，DXF 新增 `FORMING` 圖層）。
+- `kernel/sheetmetal_convert.py`＋`convert_to_sheet_metal`：等厚薄殼件自動找彎折邊對（外 R+T／內 R，用沿法向偏移 −T 的平面）、倒圓角、沿角平分線切撕裂縫，最後驗證可展開。厚度與鈑金參數不符會報錯。
+- `kernel/sheetmetal_fold.py`＋`unfold`／`fold`：局部展開（剛體矩陣傳遞、彎折帶補實體），摺疊時把展開狀態的切除對映回彎折；跨彎折的矩形切除用環形楔精確回推，斜切只用外接矩形近似。展開要求彎折和相鄰板同寬。
+- `kernel/sheetmetal_profile.py`＋`edge_flange_profile`：輪廓底邊定彎折寬度，之後把平的部分裁成輪廓；只支援材料在內。斜接凸緣 `corner_relief` 新增 `obround`／`tear` 與 `corner_relief_ratio`。
+- **模具**（新分頁「模具工具」，`gui/mold_ui.py`）：`kernel/mold.py`＋`core/mold_features.py`（`shrink`、`parting_line`、`shut_off`、`parting_surface`）＋`sketch/mold_features.py`（`tooling_split`）。`shrink` 獨立於 Wave AI 的 `scale`。分模線：拔模方向＝型心退出的方向，正負拔模面之間的邊，中性面預設忽略；分模面用平坦環（offset2D 要用乾淨幾何重建邊，否則位置錯）或直紋拉伸；`tooling_split` 預設保留原零件，本體順序 [零件, 母模, 型心]，型心＝拔模方向那一半，`separation` 把兩半拉開顯示。
+- **測試**：`tests/kernel/test_wave_aj_{forming,sheetmetal,mold}.py`（41）、`tests/core/test_wave_aj_features.py`（19）、`tests/gui/test_wave_aj_ui.py`（8）；探測 `build/probe_wave_aj.py`（截圖 `build/waveAJ_*.png`）。
+- **沒做／限制**：成形工具不能在 3D 點選放置；關閉曲面只做貫穿孔／選取邊圍成的迴圈；拔模分析只有引擎層（`mold.classify_faces`），沒有色彩顯示；分模線沒有在視窗中另外高亮；自訂輪廓凸緣不支援材料在外；平板型式 3D 顯示中成形標記只是薄實體。
+- **別的 Wave 的失敗**：`test_lazy_registration`／`test_rebuild::test_registry_has_only_builtin_types…`／`test_assistant_tools::test_selectors_are_only_offered…` 還缺 Wave AI 的 `wrap`／`split_line`／`scale`／`flex`；`test_sketch_wave_e_ui` 的特徵分頁與草圖分頁清單缺 Wave AI 的按鈕（包覆、分割圖元）。
+
+### Wave AH 實作備忘（選項與生產力）
+- 單位只管顯示與輸入：`core/units.py`（`DocUnits`、`parse_quantity`、`format_*`）；沒有單位字尾的數字就是文件單位，帶單位字尾（`1in`、`2 1/2"`）會換算，內部永遠是 mm／度／公克。文件屬性存在 `Document.props`（只隨檔案存，不進復原快照），`core/doc_props.py`；指令 `document_properties_get/set`、`options_get/set`、`pack_and_go`（`core/productivity_commands.py`）。
+- 系統選項存在 `%APPDATA%\shincad\options.json`（環境變數 `SHINCAD_DATA_DIR` 可改，測試一律改到暫存資料夾）；最近檔案 `recent.json`；當機復原副本在 `recovery/`（用 ctypes 判斷行程是否還活著，Windows 上不能用 `os.kill(pid, 0)`）。
+- 縮圖：存檔後由 `controller.saved` 觸發，離屏渲染成 PNG 放進壓縮檔的 `thumbnail.png`（`core/thumbnail.py`）。
+- 每個視窗一個 `ProductivityHost`（`gui/productivity.py`，part/assembly/drawing）：選項／自訂對話框、S 鍵快捷列、滑鼠手勢、狀態列單位選單、最近檔案、自動儲存與復原窗格。`ActionRegistry`（`gui/shortcuts.py`）掃描視窗上的 `*_action` 產生指令 id。
+- 工程圖尺寸樣式用 `drawing/annotate.py` 的 ContextVar `DimStyle`，`render_sheet` 傳入 Document 時才套用。
+- 已知限制：3D 尺寸編輯、數值清單欄位（平移等）、其他面板尚未換成文件單位；`sketch.dimension` 的快速鍵由模式自己管理；DXF 輸出仍是 mm；真人手感的滑鼠手勢未實測。
+
+### Wave AI 實作備忘（草圖補完與包覆／縮放／彎曲／分割線）
+- **草圖引擎**（`sketch/`）：`equation.py`（方程式曲線，來源 `type=equation`，連動 spline，三角函數用「度」，取樣數依內插誤差自動決定 8～400）、`intersect.py`（交叉曲線，來源 `type=section`，記錄 `near`／`kind`／`dir`，重建時以中點距離加種類與方向懲罰比對邊）、`ops_more.py`（`split_entity`、三種槽口、方程式／交叉曲線的新增）、`extras.py`（草圖圖片與區塊）。`Sketch` 新增 `pictures`／`blocks`／`instances`（存檔、驗證都在 `to_dict/from_dict`），`expanded()` 把實例展開成 `<實例>~<圖元>` 的真實圖元，`profiles.py` 的 `find_profiles`／`sketch_to_faces`／`sketch_to_wire` 與 3D 線框顯示都先 `expanded()`。
+- **區塊是簡化版**：只存幾何（沒有區塊內限制條件），實例＝錨點＋角度＋縮放；編輯區塊時 `SketchWorkspace` 暫時把 `sketch` 換成區塊自己的草圖（`workspace_ai.py`），按「確認」／「完成區塊編輯」寫回並讓所有實例更新，「取消」放棄；連動模型的圖元（轉換、方程式、交叉）不能做成區塊；區塊不支援文字。草圖圖片以 base64 存在草圖資料裡（上限見 `extras.MAX_PICTURE_BYTES`）。
+- **特徵**：`kernel/wrap.py`＋`sketch/wrap_features.py`（`wrap`、`split_line`）、`kernel/deform.py`＋`core/scale_features.py`（`scale`、`flex`）。包覆只支援圓柱面（外面或孔壁）；用圓柱座標 (θR, z) 展開草圖，封閉輪廓用週期內插（面積誤差約 0.1%，測試容差 2e-3），浮凸／蝕雕用把包覆面加厚的工具體做布林，工具體浮在圓柱外或體積方向不對會報錯。`flex` 用 NURBS 控制點對映（先插節點加密，再把每個控制點依彎曲映射搬位置；有 TopLoc 位置的面要先換座標），結果是自由曲面，彎曲半徑小於厚度會失敗；`scale` 非均勻縮放用 `GTransform`。體積用 `measure_volume`（`Shape.Volume()` 對 BSpline 實體不準）。
+- **GUI**：草圖工具 `gui/sketch/tools_ai.py`（11 個，全在既有下拉群組裡：槽口組、雲形線組、修剪組、轉換圖元組、新增「草圖圖片」與區塊組），`Option` 新增 `str` 型（面板用 QLineEdit）；`render.py` 新增 `PictureSprite`（貼圖在草圖平面、比圖形略前）與區塊圖層（青綠色，選取時橘色）；特徵 `gui/shape_ui.py`＋`gui/shape_tools.py`（接在「肋／圓頂」下拉與「插入」選單，不增加分頁寬度）。
+- **測試**：`tests/sketch/test_wave_ai_engine.py`（44）、`tests/core/test_wave_ai_features.py`（19）、`tests/gui/test_wave_ai_ui.py`（14）；探測 `build/probe_wave_ai.py`（截圖 `build/waveAI_1..7_*.png`，7 景）。更新的全域清單測試：`test_lazy_registration`、`test_rebuild`、`test_assistant_tools`、`test_sketch_wave_e_ui`（特徵分頁順序與草圖分頁下拉）。
+- **沒做／限制**：交叉曲線只能用整個模型，不能只選某個面（引擎的 `face_spec` 有，GUI 沒接）；方程式曲線的樣條是取樣內插，不是精確解析曲線；區塊實例的角度／縮放只能在插入時設定（引擎有 `set_instance`，沒有表單）；區塊與草圖圖片沒有右鍵選單；草圖圖片不能在 3D 視窗顯示（只在草圖編輯中）；包覆只做圓柱面；彎曲沒有「硬彎曲／錐度」等 SolidWorks 的其他選項；真人拖曳手感沒實測。

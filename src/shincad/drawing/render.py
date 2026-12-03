@@ -9,6 +9,7 @@ from typing import Any
 from shincad.drawing import clip2d, geom2d
 from shincad.drawing import prims as P
 from shincad.drawing.annotate import balloon_prims, dim_base_text, dim_entity, dim_prims, mark_prims
+from shincad.drawing import annotate as annotate_style
 from shincad.drawing.bom import BOM_COLUMNS, bom_table
 from shincad.drawing.breaks import break_line_prims, break_map
 from shincad.drawing.model import (
@@ -419,7 +420,15 @@ def _table_prims(drawing: dict[str, Any], table: dict[str, Any], source: ModelSo
 
 
 def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: ModelSource | None = None) -> SheetRender:
-    """All primitives of one sheet (the first sheet when ``sheet_id`` is None)."""
+    """All primitives of one sheet (the first sheet when ``sheet_id`` is None); the dimensions follow the document's 文件屬性."""
+    token = annotate_style.use_style(drawing_or_document)
+    try:
+        return _render_sheet(drawing_or_document, sheet_id, source)
+    finally:
+        annotate_style.reset_style(token)
+
+
+def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelSource | None) -> SheetRender:
     drawing = drawing_or_document if isinstance(drawing_or_document, dict) else get_drawing(drawing_or_document)
     sheets = drawing["sheets"]
     sheet = sheets[0] if sheet_id is None else item_by_id(drawing, "sheets", sheet_id)

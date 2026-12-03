@@ -33,6 +33,7 @@ from shincad.assembly.library import ASSEMBLY_SUFFIX, library
 from shincad.assembly.problem import component_shapes
 from shincad.assembly.routing_parts import BUILTIN_PARTS, ensure_builtin_parts
 from shincad.assembly.routing_solve import get_routing_result
+from shincad.core.options import start_path
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.assembly import ai_context
@@ -80,6 +81,10 @@ from shincad.gui.flyout_tree import FlyoutTree
 from shincad.gui.pick_scene import View
 from shincad.gui.selection import Pick, SelectionModel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
+from shincad.gui import thumbnails
+from shincad.gui.productivity import ProductivityHost
+from shincad.gui.units_ui import units_of_controller
+from shincad.gui.analysis_section_ui import SectionTools
 from shincad.gui.viewport import ViewportWidget
 
 _logger = logging.getLogger("shincad.gui")
@@ -98,12 +103,12 @@ def _pick_part_path(parent: QWidget) -> str:
 
 
 def _pick_assembly_open(parent: QWidget) -> str:
-    path, _ = QFileDialog.getOpenFileName(parent, "開啟組合件", "", file_ui.OPEN_FILTER)
+    path, _ = QFileDialog.getOpenFileName(parent, "開啟組合件", start_path("open"), file_ui.OPEN_FILTER)
     return path
 
 
 def _pick_assembly_save(parent: QWidget, suggested: str) -> str:
-    path, _ = QFileDialog.getSaveFileName(parent, "另存組合件", suggested, ASSEMBLY_FILTER)
+    path, _ = QFileDialog.getSaveFileName(parent, "另存組合件", start_path("save", suggested), ASSEMBLY_FILTER)
     return path
 
 
@@ -123,6 +128,8 @@ class AssemblyWindow(QMainWindow):
 
         self.viewport = ViewportWidget(self)
         self.display = AssemblyDisplay(self.viewport)
+        self.section_tools = SectionTools(self, self.viewport)  # Wave AG: 剖面視角 with per-component caps
+        self.display.pose_listeners.append(lambda shown: self.section_tools.view.refresh())
         self.component_datums = ComponentDatumDisplay(self.viewport.scene.renderer)
         #: nested id -> (body id, matrix) of the parts inside rigid subassemblies (their reference geometry follows the body)
         self._nested_alias: dict[str, tuple[str, np.ndarray]] = {}
@@ -187,6 +194,17 @@ class AssemblyWindow(QMainWindow):
         self._build_command_manager()
         self._connect()
         self.refresh()
+        self.productivity = ProductivityHost(  # Wave AH: options, shortcuts, S bar, gestures, recent files, autosave
+            self, self.controller, "assembly", thumbnail=lambda: thumbnails.scene_png(self.viewport.scene),
+            file_menu=self.file_menu, tools_menu=self.tools_menu, viewport=self.viewport, task_pane=self.task_pane,
+            save_first=self.save, open_path=self.open_recent_path, open_ai_settings=self.open_ai_settings,
+        )
+
+    def open_recent_path(self, path: str) -> bool:
+        """檔案 → 最近開啟: always a window of its own (this one keeps its assembly)."""
+        from shincad.gui import windows
+
+        return windows.open_any_path(self._settings, path, self) is not None
 
     # -- layout --------------------------------------------------------------------------------
 
@@ -288,6 +306,7 @@ class AssemblyWindow(QMainWindow):
     def _build_menus(self) -> None:
         menus = self.menuBar()
         file_menu = menus.addMenu("檔案")
+        self.file_menu = file_menu
         for item in (self.new_action, self.open_action, self.save_action, self.save_as_action):
             file_menu.addAction(item)
         file_menu.addSeparator()
@@ -334,12 +353,16 @@ class AssemblyWindow(QMainWindow):
         ):
             routing_menu.addAction(item)
         tools_menu = menus.addMenu("工具")
+        self.tools_menu = tools_menu
         evaluate_menu = tools_menu.addMenu("評估")
         evaluate_menu.addAction(self.interference_action)
         evaluate_menu.addAction(self.collision_action)
         evaluate_menu.addAction(self.collision_stop_action)
         evaluate_menu.addAction(self.bom_action)
         evaluate_menu.addAction(self.mass_action)
+        evaluate_menu.addSeparator()
+        evaluate_menu.addAction(self.section_tools.action)
+        evaluate_menu.addAction(self.section_tools.edit_action)
         tools_menu.addAction(self.motion_action)
 
     def _build_command_manager(self) -> None:
@@ -389,7 +412,7 @@ class AssemblyWindow(QMainWindow):
                 self.flatten_action,
             ],
         )
-        manager.add_tab("評估", [self.interference_action, self.collision_action, self.bom_action, self.mass_action])
+        manager.add_tab("評估", [self.interference_action, self.collision_action, self.bom_action, self.mass_action, None, self.section_tools.action])
         manager.set_current_tab("組合件")
 
     def _connect(self) -> None:
@@ -1364,6 +1387,7 @@ class AssemblyWindow(QMainWindow):
         """質量屬性: the dialog with mass, centre of mass and inertia of the whole assembly."""
         if self.mass_dialog is None:
             self.mass_dialog = MassPropertiesDialog(self)
+        self.mass_dialog.units = units_of_controller(self.controller)
         name = self.controller.path.stem if self.controller.path else "組合件"
         self.mass_dialog.show_for(lambda: self.controller.assembly, name)
 
@@ -1529,5 +1553,6 @@ class AssemblyWindow(QMainWindow):
         if not self.confirm_discard():
             event.ignore()
             return
+        self.productivity.on_close()
         self.viewport.finalize()
         super().closeEvent(event)

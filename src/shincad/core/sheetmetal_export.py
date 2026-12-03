@@ -9,11 +9,12 @@ import cadquery as cq
 
 from shincad.core.sheetmetal_features import SheetMetalError
 
-__all__ = ["BEND_LAYER", "NOTE_LAYER", "OUTLINE_LAYER", "export_flat_pattern_dxf"]
+__all__ = ["BEND_LAYER", "FORMING_LAYER", "NOTE_LAYER", "OUTLINE_LAYER", "export_flat_pattern_dxf"]
 
 OUTLINE_LAYER = "OUTLINE"
 BEND_LAYER = "BEND"
 NOTE_LAYER = "BEND_NOTES"
+FORMING_LAYER = "FORMING"
 _CURVE_SAMPLES = 32
 
 
@@ -73,6 +74,7 @@ def export_flat_pattern_dxf(flat, path: str | Path, *, note_height: float | None
     doc.layers.add(OUTLINE_LAYER, color=7)
     doc.layers.add(BEND_LAYER, color=1, linetype="DASHED")
     doc.layers.add(NOTE_LAYER, color=3)
+    doc.layers.add(FORMING_LAYER, color=5)
     modelspace = doc.modelspace()
     outline_entities = 0
     for face in flat.outline:
@@ -93,6 +95,18 @@ def export_flat_pattern_dxf(flat, path: str | Path, *, note_height: float | None
         text.set_placement(
             ((x0 + x1) / 2.0 + dx, (y0 + y1) / 2.0 + dy), align=TextEntityAlignment.BOTTOM_CENTER
         )
+    # forming tools (成形工具): footprint outline, centre cross and name; the sheet around them is not formed
+    for mark in getattr(flat, "marks", []):
+        modelspace.add_lwpolyline(
+            [(x + dx, y + dy) for x, y in mark.outline], close=True, dxfattribs={"layer": FORMING_LAYER}
+        )
+        xs, ys = [p[0] for p in mark.outline], [p[1] for p in mark.outline]
+        arm = max(max(xs) - min(xs), max(ys) - min(ys)) * 0.35
+        cx, cy = mark.center
+        modelspace.add_line((cx - arm + dx, cy + dy), (cx + arm + dx, cy + dy), dxfattribs={"layer": FORMING_LAYER})
+        modelspace.add_line((cx + dx, cy - arm + dy), (cx + dx, cy + arm + dy), dxfattribs={"layer": FORMING_LAYER})
+        text = modelspace.add_text(mark.label, height=height * 0.8, dxfattribs={"layer": FORMING_LAYER})
+        text.set_placement((cx + dx, max(ys) + height * 0.4 + dy), align=TextEntityAlignment.BOTTOM_CENTER)
     target = Path(path)
     try:
         doc.saveas(str(target))
@@ -102,6 +116,7 @@ def export_flat_pattern_dxf(flat, path: str | Path, *, note_height: float | None
         "path": str(target),
         "outline_entities": outline_entities,
         "bends": len(flat.bends),
+        "forming_marks": len(getattr(flat, "marks", [])),
         "length": length,
         "width": width,
     }
