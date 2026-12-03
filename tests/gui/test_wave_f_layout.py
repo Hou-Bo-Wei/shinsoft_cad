@@ -479,8 +479,9 @@ def test_evaluate_tab_measures_picks_and_reports_mass_properties(window, qapp):
     shown = []
     window.evaluate.show_result = lambda title, text: shown.append((title, text))
     assert not window.evaluate.mass_properties_action.isEnabled()  # no solid yet
-    window.evaluate.measure_action.trigger()
-    assert not shown and "請先選取" in window.statusBar().currentMessage()
+    window.evaluate.measure_action.trigger()  # Wave BD: the tool opens empty (nothing to show in the result box yet)
+    tool = window.evaluate.measure_tool
+    assert not shown and tool.active and tool.panel.item_texts() == []
     _solid(window, qapp, "top", 10)  # 40 x 30 x 10 box
     assert window.evaluate.mass_properties_action.isEnabled()
     window.evaluate.mass_properties_action.trigger()
@@ -491,11 +492,11 @@ def test_evaluate_tab_measures_picks_and_reports_mass_properties(window, qapp):
     top = max(faces, key=lambda f: f.center[2])
     bottom = min(faces, key=lambda f: f.center[2])
     window.picker.click(Pick("face", index=top.index))
-    window.evaluate.measure_action.trigger()
-    assert shown[-1][0] == "量測" and "面積：1200.000 mm²" in shown[-1][1]
+    assert "面積：1200.000 mm²" in tool.panel.report.toPlainText()
     window.selection.set([Pick("face", index=top.index), Pick("face", index=bottom.index)])
-    window.evaluate.measure_action.trigger()
-    assert "最短距離：10.000 mm" in shown[-1][1] and "角度：0.000°" in shown[-1][1]
+    text = tool.panel.report.toPlainText()
+    assert "最短距離：10.000 mm" in text and "角度：0.000°" in text
+    tool.stop()
 
 
 # -- feature dimensions (double-click), context menus --------------------------------------------------------

@@ -174,6 +174,11 @@ class AssemblyPicker(QObject):
         if self.enabled and self._drag is None:
             self.set_hover(self._safe_pick(x, y_top))
 
+    @property
+    def hover_target(self) -> Pick | None:
+        """What is under the cursor now."""
+        return self._hover_target
+
     def set_hover(self, pick: Pick | None) -> None:
         if pick == self._hover_target:
             return

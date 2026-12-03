@@ -128,6 +128,44 @@ class AssemblyDisplay:
             surface.SetVisibility(not hidden)
             edges.SetVisibility(not hidden)
         self._looks = {cid: dict(look) for cid, look in looks.items()}
+        self._apply_fade()
+
+    # -- fading the components that are not the point (干涉檢查) ----------------------------------------
+
+    def fade_except(self, keep: "set[str] | list[str]", opacity: float = 0.2) -> None:
+        """Draw every component except those in ``keep`` translucent (``clear_fade`` undoes it)."""
+        self._faded = (set(keep), float(opacity))
+        self._apply_fade()
+        self.viewport.render()
+
+    def clear_fade(self) -> None:
+        if getattr(self, "_faded", None) is None:
+            return
+        self._faded = None
+        for cid, (_, surface, edges) in self._items.items():
+            opacity = getattr(self, "_looks", {}).get(cid, {}).get("opacity")
+            self.scene._extra_looks[id(surface)] = (1.0 if opacity is None else float(opacity), None, None)
+        self.scene._apply_appearance()
+        self.viewport.render()
+
+    @property
+    def faded(self) -> bool:
+        return getattr(self, "_faded", None) is not None
+
+    def _apply_fade(self) -> None:
+        faded = getattr(self, "_faded", None)
+        if faded is None:
+            return
+        keep, opacity = faded
+        for cid, (_, surface, edges) in self._items.items():
+            if cid in keep:
+                continue
+            base = getattr(self, "_looks", {}).get(cid, {}).get("opacity")
+            self.scene._extra_looks[id(surface)] = (opacity * (1.0 if base is None else float(base)), None, None)
+        self.scene._apply_appearance()
+        for cid, (_, surface, edges) in self._items.items():
+            if cid not in keep:
+                edges.GetProperty().SetOpacity(opacity)
 
     def hidden_ids(self) -> set[str]:
         return {cid for cid, look in getattr(self, "_looks", {}).items() if look.get("hidden")}

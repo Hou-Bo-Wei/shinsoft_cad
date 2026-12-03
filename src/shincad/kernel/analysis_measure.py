@@ -7,6 +7,7 @@ farthest point. The centre of a cylinder or cone is its axis, that of a sphere o
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import cadquery
 import numpy as np
@@ -27,8 +28,52 @@ CONDITIONS: dict[str, str] = {
 SAMPLE_TOLERANCE = 0.01
 
 
+Point3 = tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class PlaneItem:
+    """An infinite datum plane (a standard plane, a reference plane) as a measured item."""
+
+    origin: Point3
+    normal: Point3
+
+
 def _vertex(point: tuple[float, float, float]) -> cadquery.Vertex:
     return cadquery.Vertex.makeVertex(*point)
+
+
+def as_shape(item: object) -> "cadquery.Shape | PlaneItem":
+    """A measured item as a shape (a plain ``(x, y, z)`` becomes a vertex; a ``PlaneItem`` stays one)."""
+    if isinstance(item, (cadquery.Shape, PlaneItem)):
+        return item
+    try:
+        x, y, z = (float(v) for v in item)  # type: ignore[attr-defined]
+    except (TypeError, ValueError) as exc:
+        raise KernelError("不支援的量測對象（請選面、邊或頂點）") from exc
+    return _vertex((x, y, z))
+
+
+def plane_of(item: object) -> tuple[np.ndarray, np.ndarray] | None:
+    """``(origin, unit normal)`` of a planar face or a datum plane, else None."""
+    if isinstance(item, PlaneItem):
+        n = np.array(item.normal, dtype=float)
+        return np.array(item.origin, dtype=float), n / np.linalg.norm(n)
+    if isinstance(item, cadquery.Face) and item.geomType() == "PLANE":
+        plane = BRepAdaptor_Surface(item.wrapped).Plane()
+        loc, d = plane.Location(), plane.Axis().Direction()
+        return np.array([loc.X(), loc.Y(), loc.Z()]), np.array([d.X(), d.Y(), d.Z()])
+    return None
+
+
+def direction_of(item: object) -> tuple[str, np.ndarray] | None:
+    """``("line", tangent)`` of a straight edge, ``("plane", normal)`` of a planar face or datum plane, else None."""
+    if isinstance(item, cadquery.Edge) and item.geomType() == "LINE":
+        t = item.tangentAt(0.5)
+        v = np.array([t.x, t.y, t.z])
+        return "line", v / np.linalg.norm(v)
+    plane = plane_of(item)
+    return ("plane", plane[1]) if plane is not None else None
 
 
 def circle_center(shape: cadquery.Shape) -> tuple[float, float, float] | None:
@@ -81,8 +126,9 @@ def sample_points(shape: cadquery.Shape) -> np.ndarray:
     """Points on ``shape`` (vertex itself, discretised edge, face mesh with its boundary) for the maximum distance."""
     if isinstance(shape, cadquery.Vertex):
         return np.array([[shape.X, shape.Y, shape.Z]])
-    if isinstance(shape, cadquery.Edge):
-        return np.vstack([line.points for line in discretize_edges(shape, SAMPLE_TOLERANCE)])
+    if isinstance(shape, cadquery.Edge):  # a loose edge has no face to mesh: sample its parameter
+        count = max(32, min(720, int(math.ceil(shape.Length()))))
+        return np.array([shape.positionAt(i / count).toTuple() for i in range(count + 1)])
     if isinstance(shape, cadquery.Face):
         meshes = [m.vertices for m in tessellate_faces(shape, SAMPLE_TOLERANCE, 0.05) if len(m.vertices)]
         edges = [line.points for line in discretize_edges(shape, SAMPLE_TOLERANCE)] if shape.Edges() else []
@@ -112,6 +158,9 @@ def pair_distance(
     """(distance, point on a, point on b) of two items under an arc ``condition``."""
     if condition not in CONDITIONS:
         raise KernelError(f"未知的量測條件：{condition}")
+    a, b = as_shape(a), as_shape(b)  # type: ignore[assignment]
+    if isinstance(a, PlaneItem) or isinstance(b, PlaneItem):
+        return _plane_pair(a, b, condition)
     if condition == "max":
         dist, p1, p2 = _farthest(sample_points(a), sample_points(b))
         return dist, tuple(float(x) for x in p1), tuple(float(x) for x in p2)  # type: ignore[return-value]
@@ -121,6 +170,35 @@ def pair_distance(
         raise KernelError("無法計算兩個項目之間的距離")
     q1, q2 = extrema.PointOnShape1(1), extrema.PointOnShape2(1)
     return float(extrema.Value()), (q1.X(), q1.Y(), q1.Z()), (q2.X(), q2.Y(), q2.Z())
+
+
+def _plane_pair(a, b, condition: str):  # type: ignore[no-untyped-def]
+    """Distance of a datum plane (infinite) to anything: along the plane normal to the nearest / farthest sample."""
+    flipped = not isinstance(a, PlaneItem)
+    plane_item, other = (b, a) if flipped else (a, b)
+    origin, normal = plane_of(plane_item)  # type: ignore[misc]
+    if isinstance(other, PlaneItem):
+        o2, n2 = plane_of(other)  # type: ignore[misc]
+        if abs(float(normal @ n2)) > 1.0 - 1e-9:  # parallel planes: the gap between them
+            gap = float((o2 - origin) @ normal)
+            q = o2 - normal * gap
+            result = (abs(gap), tuple(float(x) for x in q), tuple(float(x) for x in o2))
+        else:
+            result = (0.0, tuple(float(x) for x in origin), tuple(float(x) for x in origin))
+    else:
+        samples = sample_points(other) if condition != "center" else sample_points(centre_geometry(other))
+        signed = (samples - origin) @ normal
+        far = condition == "max"
+        i = int(np.argmax(np.abs(signed)) if far else np.argmin(np.abs(signed)))
+        straddles = not far and signed.min() <= 0.0 <= signed.max()
+        on_other = samples[i]
+        on_plane = on_other if straddles else on_other - normal * signed[i]
+        result = (
+            0.0 if straddles else abs(float(signed[i])),
+            tuple(float(x) for x in on_plane), tuple(float(x) for x in on_other),
+        )
+    d, p_plane, p_other = result
+    return (d, p_other, p_plane) if flipped else (d, p_plane, p_other)
 
 
 def distance_lines(

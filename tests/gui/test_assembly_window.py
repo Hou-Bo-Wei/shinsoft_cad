@@ -327,10 +327,8 @@ def test_changed_part_file_reloads_when_the_window_is_activated(window, monkeypa
 
 def test_interference_check_marks_the_overlap(window, monkeypatch, parts, qapp):
     plate, pin = insert_both(window, monkeypatch, parts, qapp)
-    shown = []
-    monkeypatch.setattr(file_ui, "_show_info", lambda parent, title, text: shown.append(text))
     assert window.check_interference() == []
-    assert "沒有發現干涉" in shown[-1]
+    assert window.interference_panel.summary.text() == "沒有發現干涉"  # Wave BE: a panel, not a modal box
     plate_shape, pin_shape = shape_of(parts[0]), shape_of(parts[1])
     ok = window.controller.execute("component_move", {"component_id": pin, "position": [10, 10, 40]})
     assert ok.ok
@@ -343,8 +341,13 @@ def test_interference_check_marks_the_overlap(window, monkeypatch, parts, qapp):
     window.mate_panel.value_spin.setValue(-4.0)
     assert window.mate_panel.accept()
     found = window.check_interference()
-    assert len(found) == 1 and window.display.overlap_count == 1
-    assert "干涉體積" in shown[-1] and "plate-1" in shown[-1]
+    assert len(found) == 1
+    panel = window.interference_panel
+    assert "干涉體積" in panel.summary.text() and "plate-1" in panel.texts()[0]
+    from shincad.gui.view_annotations import annotations_of
+
+    assert annotations_of(window.viewport).keys("interference") == [0]  # the red volume is drawn in the view
+    panel.close()
 
 
 def test_save_and_open_assembly_file(window, monkeypatch, parts, qapp, tmp_path):

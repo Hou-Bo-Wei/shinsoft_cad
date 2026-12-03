@@ -245,3 +245,8 @@ class ModelPicker(QObject):
 
     def hover(self) -> Pick | None:
         return self._hover
+
+    @property
+    def hover_target(self) -> Pick | None:
+        """What is under the cursor now (also when it is selected, so not drawn as hovered)."""
+        return self._hover_target

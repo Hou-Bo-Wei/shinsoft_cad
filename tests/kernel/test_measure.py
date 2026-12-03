@@ -37,7 +37,7 @@ def test_one_planar_face_reports_its_area():
     box = make_box(40, 30, 10)
     result = measure([_face(box, 2, True)])
     assert result.lines[0][0] == "面積" and "1200.000 mm²" in result.lines[0][1]
-    assert len(result.lines) == 1
+    assert result.lines[1] == ("周長", "140.000 mm")  # Wave BD: the perimeter comes with the area
 
 
 def test_a_cylindrical_face_and_a_circular_edge_report_radius_and_diameter():
@@ -82,8 +82,8 @@ def test_invalid_selections_are_refused():
     box = make_box(1, 1, 1)
     with pytest.raises(KernelError):
         measure([])
-    with pytest.raises(KernelError):
-        measure([box.Faces()[0], box.Faces()[1], box.Faces()[2]])
+    totals = dict(measure([box.Faces()[0], box.Faces()[1], box.Faces()[2]]).lines)  # Wave BD: three or more give totals
+    assert totals["總面積"] == "3.000 mm²"
     with pytest.raises(KernelError):
         measure([box])
     assert "沒有" in str(pytest.raises(KernelError, mass_properties, None).value)

@@ -30,12 +30,15 @@ from shincad.gui.analysis_panels import (
     undercut_legend,
 )
 from shincad.gui.analysis_section_ui import SectionTools
+from shincad.gui.check_display import CheckView
 from shincad.gui.selection import Pick
 from shincad.kernel import analysis as an
 from shincad.kernel.analysis_check import check_geometry
 from shincad.kernel.errors import KernelError
 
 _logger = logging.getLogger("shincad.gui")
+
+LEGEND_OWNER = "analysis_legend"
 
 #: mode -> (action text, icon, tooltip)
 ANALYSES = {
@@ -67,6 +70,8 @@ class AnalysisTools(QObject):
         self.panel: AnalysisPanel | None = None
         self.mode: str | None = None
         self.check_dialog: GeometryCheckDialog | None = None
+        self._check_shape = None
+        self.check_view = CheckView(self.viewport)
         self.last_result = None
         self._thickness = None  # fields of the last thickness run
         self._shown_shape = None
@@ -103,6 +108,11 @@ class AnalysisTools(QObject):
 
     def _after_update(self) -> None:
         self.section_tools.view.refresh()
+        if self._check_shape is not None and self.controller.display_shape is not self._check_shape:
+            self._check_shape = None
+            self.check_view.clear()  # the model changed: the marked faces and edges no longer match it
+            if self.check_dialog is not None:
+                self.check_dialog.summary.setText("模型已變更，這份檢查結果已過期，請按「重新檢查」。")
         if self.mode is None:
             return
         shape = self.controller.display_shape
@@ -165,10 +175,19 @@ class AnalysisTools(QObject):
             panel.close()
             panel.deleteLater()
         self.display.clear()
+        self._view_legend(None, [])
         for action in self.actions.values():
             action.blockSignals(True)
             action.setChecked(False)
             action.blockSignals(False)
+
+    def _view_legend(self, title: str | None, entries: list) -> None:
+        """Wave BE: the colour key of a face-class analysis in the graphics area as well (it used to be only in the panel)."""
+        notes = self.check_view.notes
+        if notes.has(LEGEND_OWNER):
+            notes.clear(LEGEND_OWNER)
+        if title is not None and entries:
+            notes.add_legend(LEGEND_OWNER, title, [(f"{text}（{count} 個面）", color) for text, color, count in entries])
 
     def _panel_closed(self) -> None:
         self.stop()  # the panel is gone: take the colours away with it
@@ -232,10 +251,12 @@ class AnalysisTools(QObject):
                     result = an.draft_analysis(shape, direction, panel.angle.value(), self._meshes)  # type: ignore[union-attr]
                     self.display.show_classes(self._meshes, result.classes, DRAFT_COLORS, "draft")
                     panel.set_legend(draft_legend(result.counts))
+                    self._view_legend("拔模分析", draft_legend(result.counts))
                 else:
                     result = an.undercut_analysis(shape, direction, self._meshes)
                     self.display.show_classes(self._meshes, result.classes, UNDERCUT_COLORS, "undercut")
                     panel.set_legend(undercut_legend(result.counts))
+                    self._view_legend("底切分析", undercut_legend(result.counts))
                 panel.result.setText(result.summary())
                 self.last_result = result
             elif mode == "curvature":
@@ -299,9 +320,12 @@ class AnalysisTools(QObject):
             dialog = GeometryCheckDialog(self.window)
             dialog.item_chosen.connect(self._select_issue)
             dialog.recheck_requested.connect(self.check_geometry)
+            dialog.dismissed.connect(self._check_dismissed)
             self.check_dialog = dialog
             place_near(dialog, self.viewport)
         self.check_dialog.show_result(result)
+        self._check_shape = shape
+        self.check_view.show(shape, result)  # Wave BE: the faulty faces and edges in red, with tags
         self.check_dialog.show()
         status.showMessage(result.summary(), 6000)
         return True
@@ -310,3 +334,9 @@ class AnalysisTools(QObject):
         """Select the face or edge of a list entry so the viewport highlights it."""
         if element in ("face", "edge") and index >= 0:
             self.window.selection.set([Pick(element, index=index)])  # type: ignore[attr-defined]
+            self.check_view.choose(element, index)
+
+    def _check_dismissed(self) -> None:
+        """The result list was closed: take the red faces and edges away."""
+        self._check_shape = None
+        self.check_view.clear()

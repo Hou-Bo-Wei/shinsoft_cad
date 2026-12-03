@@ -52,6 +52,7 @@ from shincad.gui.assembly.interaction import AssemblyInteraction
 from shincad.gui.assembly.library_panel import STDPART_MIME, DesignLibraryPanel
 from shincad.gui.assembly.mass_dialog import MassPropertiesDialog
 from shincad.gui.assembly.mate_panel import MatePanel
+from shincad.gui.assembly.measure_ui import AssemblyMeasure
 from shincad.gui.assembly.motion_panel import MotionPanel
 from shincad.gui.assembly.picker import AssemblyPicker
 from shincad.gui.assembly.route_panel import RoutePanel
@@ -128,6 +129,7 @@ class AssemblyWindow(QMainWindow):
         self.controller = AssemblyController(self)
         self.selection = SelectionModel(self)
         self.last_interferences: list = []
+        self.interference_panel = None  # Wave BE: the 干涉檢查 result panel (created on first use)
         self._fit_next = True
         self._stale_check_enabled = True
 
@@ -197,6 +199,7 @@ class AssemblyWindow(QMainWindow):
         self.task_pane.add_tab("組態", self.topdown.config_panel)
         self.aq = AqUi(self)  # Wave AQ: 結合診斷, 間隙驗證, 孔對正, SpeedPak, 面的外部參考
         self.interaction = AssemblyInteraction(self)  # Wave BC: insert ghost, mate glide, view right-click, armed commands
+        self.measure = AssemblyMeasure(self)  # Wave BD: 量測 with dimension graphics in the view
 
         self._build_layout()
         self._build_actions()
@@ -373,6 +376,7 @@ class AssemblyWindow(QMainWindow):
         tools_menu = menus.addMenu("工具")
         self.tools_menu = tools_menu
         evaluate_menu = tools_menu.addMenu("評估")
+        evaluate_menu.addAction(self.measure.measure_action)
         evaluate_menu.addAction(self.interference_action)
         evaluate_menu.addAction(self.collision_action)
         evaluate_menu.addAction(self.collision_stop_action)
@@ -432,7 +436,7 @@ class AssemblyWindow(QMainWindow):
         manager.add_tab(
             "評估",
             [
-                self.interference_action, self.collision_action, self.bom_action, self.mass_action, None,
+                self.measure.measure_action, self.interference_action, self.collision_action, self.bom_action, self.mass_action, None,
                 self.aq.clearance_action, self.aq.holes_action, self.aq.matexpert_action, None, self.section_tools.action,
             ],
         )
@@ -1445,9 +1449,15 @@ class AssemblyWindow(QMainWindow):
         """質量屬性: the dialog with mass, centre of mass and inertia of the whole assembly."""
         if self.mass_dialog is None:
             self.mass_dialog = MassPropertiesDialog(self)
+            from shincad.gui.mass_display import MassAnnotator
+
+            self.mass_dialog.annotator = MassAnnotator(self.viewport)  # Wave BE: centre of mass and principal axes in the view
         self.mass_dialog.units = units_of_controller(self.controller)
         name = self.controller.path.stem if self.controller.path else "組合件"
         self.mass_dialog.show_for(lambda: self.controller.assembly, name)
+        from shincad.gui.view_annotations import place_right
+
+        place_right(self.mass_dialog, self.viewport)
 
     def use_move_tool(self) -> None:
         self.picker.drag_tool = "move"
@@ -1498,26 +1508,16 @@ class AssemblyWindow(QMainWindow):
     # -- evaluation and motion ------------------------------------------------------------------------------
 
     def check_interference(self) -> list:
-        """干涉檢查: list the overlapping pairs and mark the shared regions in red."""
+        """干涉檢查: the overlapping pairs are listed in a panel and drawn in the view (red volumes with volume tags)."""
         assembly = self.controller.assembly
         found = check_interference(assembly)
         self.last_interferences = found
-        self.display.show_overlaps([f.shape for f in found if f.shape is not None])
-        names = {c.id: c.name for c in assembly.components}
-        for f in found:  # parts of a flexible subassembly are named by their own ids (comp3/comp1)
-            for cid in (f.first, f.second):
-                if cid not in names:
-                    try:
-                        names[cid] = nested.component_record(assembly, cid).name
-                    except KeyError:
-                        names[cid] = cid
-        if found:
-            lines = [f"「{names[f.first]}」與「{names[f.second]}」：干涉體積 {f.volume:.3f} mm³" for f in found]
-            self.statusBar().showMessage(f"發現 {len(found)} 組干涉", 8000)
-            file_ui._show_info(self, "干涉檢查", f"發現 {len(found)} 組干涉：\n" + "\n".join(lines))
-        else:
-            self.statusBar().showMessage("沒有發現干涉", 5000)
-            file_ui._show_info(self, "干涉檢查", "沒有發現干涉。")
+        if self.interference_panel is None:
+            from shincad.gui.assembly.interference_panel import InterferencePanel
+
+            self.interference_panel = InterferencePanel(self)
+        self.interference_panel.show_result(found)
+        self.statusBar().showMessage(f"發現 {len(found)} 組干涉" if found else "沒有發現干涉", 8000 if found else 5000)
         return found
 
     def toggle_collision(self) -> None:

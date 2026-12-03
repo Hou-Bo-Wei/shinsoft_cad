@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import cadquery
 import numpy as np
-from OCP.BRepAdaptor import BRepAdaptor_Surface
-from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 
@@ -150,73 +147,10 @@ def mass_properties(shape: cadquery.Shape, density: float | None = None) -> Mass
     )
 
 
-def _direction(shape: cadquery.Shape) -> tuple[float, float, float] | None:
-    """Unit direction of a straight edge or the normal of a planar face (None for anything else)."""
-    kind = shape.geomType()
-    if isinstance(shape, cadquery.Edge) and kind == "LINE":
-        vec = shape.tangentAt(0.5)
-    elif isinstance(shape, cadquery.Face) and kind == "PLANE":
-        vec = shape.normalAt(shape.Center())
-    else:
-        return None
-    return (vec.x, vec.y, vec.z)
-
-
-def _angle_between(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    dot = abs(sum(x * y for x, y in zip(a, b)))
-    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
-
-
-def _surface_radius(face: cadquery.Face) -> float | None:
-    surface = BRepAdaptor_Surface(face.wrapped)
-    kind = face.geomType()
-    if kind == "CYLINDER":
-        return surface.Cylinder().Radius()
-    if kind == "SPHERE":
-        return surface.Sphere().Radius()
-    return None
-
-
-def _describe_one(shape: cadquery.Shape) -> list[tuple[str, str]]:
-    if isinstance(shape, cadquery.Vertex):
-        return [("點座標", f"X {shape.X:.3f}  Y {shape.Y:.3f}  Z {shape.Z:.3f} mm")]
-    if isinstance(shape, cadquery.Edge):
-        lines = [("長度", f"{shape.Length():.3f} mm")]
-        if shape.geomType() == "CIRCLE":
-            radius = shape.radius()
-            c = shape.arcCenter()
-            lines += [("半徑", f"{radius:.3f} mm"), ("直徑", f"{2 * radius:.3f} mm"), ("圓心", f"X {c.x:.3f}  Y {c.y:.3f}  Z {c.z:.3f} mm")]
-        return lines
-    if isinstance(shape, cadquery.Face):
-        lines = [("面積", f"{shape.Area():.3f} mm²")]
-        radius = _surface_radius(shape)
-        if radius:
-            lines += [("半徑", f"{radius:.3f} mm"), ("直徑", f"{2 * radius:.3f} mm")]
-        from shincad.kernel.analysis_measure import circle_center
-
-        center = circle_center(shape)
-        if center is not None:
-            lines.append(("球心", f"X {center[0]:.3f}  Y {center[1]:.3f}  Z {center[2]:.3f} mm"))
-        return lines
-    raise KernelError("不支援的量測對象（請選面、邊或頂點）")
-
-
 def measure(shapes: list[cadquery.Shape], condition: str = "min") -> Measurement:
-    """One item: its size; two items: the distance, its X/Y/Z parts, the two end points and the angle between them.
+    """One item: its size; two items: the distance, its X/Y/Z parts, the two end points and the angle between them;
+    more: the totals. ``condition`` is the arc condition of a pair's distance (``min`` / ``center`` / ``max``, see
+    ``analysis_measure``). The in-view graphics of the same measurement come from ``measure_result.measure_items``."""
+    from shincad.kernel.measure_result import measure_items
 
-    ``condition`` is the arc condition of the distance (``min`` / ``center`` / ``max``, see ``analysis_measure``).
-    """
-    if not shapes:
-        raise KernelError("請先選取要量測的面、邊或頂點")
-    if len(shapes) == 1:
-        return Measurement(tuple(_describe_one(shapes[0])))
-    if len(shapes) > 2:
-        raise KernelError("一次最多量測兩個項目")
-    from shincad.kernel.analysis_measure import distance_lines
-
-    a, b = shapes
-    lines = distance_lines(a, b, condition)
-    da, db = _direction(a), _direction(b)
-    if da is not None and db is not None:
-        lines.append(("角度", f"{_angle_between(da, db):.3f}°"))
-    return Measurement(tuple(lines))
+    return Measurement(measure_items(shapes, condition).lines)

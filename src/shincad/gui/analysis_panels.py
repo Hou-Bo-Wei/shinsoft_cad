@@ -204,6 +204,8 @@ class GeometryCheckDialog(QDialog):
     #: (element, index) of the entry chosen in the list.
     item_chosen = Signal(str, int)
     recheck_requested = Signal()
+    #: The dialog went away (closed or hidden): what it showed in the view has to go too.
+    dismissed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -267,6 +269,10 @@ class GeometryCheckDialog(QDialog):
 
     def texts(self) -> list[str]:
         return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def hideEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().hideEvent(event)
+        self.dismissed.emit()
 
 
 def place_near(widget: QWidget, anchor: QWidget, dx: int = 12, dy: int = 48) -> None:

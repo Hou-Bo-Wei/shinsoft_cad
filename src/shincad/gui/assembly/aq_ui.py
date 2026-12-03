@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from shincad.assembly import nested
 from shincad.gui.actions import make_action
 from shincad.gui.assembly.tree import KIND_MATE
+from shincad.gui.view_annotations import annotations_of
 
 if TYPE_CHECKING:
     from shincad.gui.assembly.window import AssemblyWindow
@@ -41,6 +42,9 @@ _logger = logging.getLogger("shincad.gui")
 
 ORANGE = (0.95, 0.55, 0.10)
 RED = (0.90, 0.15, 0.15)
+GREEN = (0.10, 0.60, 0.20)
+CLEARANCE_OWNER = "clearance"
+HOLES_OWNER = "holes"
 
 
 def _name(window: "AssemblyWindow", component_id: str) -> str:
@@ -266,9 +270,32 @@ class ClearanceDialog(QDialog):
             ("全部通過" if result.data["passed"] else f"有 {result.data['violations']} 組不合格")
             + (f"；最小間隙 {result.data['smallest']:.3f} mm" if result.data["smallest"] is not None else "")
         )
+        self._annotate_clearance()
         if self.clearance_rows:
             self.clearance_table.selectRow(0)
         return result.data
+
+    def _annotate_clearance(self) -> None:
+        """Wave BE: every pair's shortest line with its distance as a tag (red when it breaks the minimum, green otherwise)."""
+        from shincad.core.units import format_length
+        from shincad.gui.units_ui import units_of_controller
+
+        window = self.ui.window
+        notes = annotations_of(window.viewport)
+        notes.clear(CLEARANCE_OWNER)
+        units = units_of_controller(window.controller)
+        for i, row in enumerate(self.clearance_rows):
+            bad = row["state"] in ("interference", "too_close")
+            color = RED if bad else GREEN
+            a, b = tuple(row["point_first"]), tuple(row["point_second"])
+            notes.add_segments(CLEARANCE_OWNER, [a, b], color, 3.0, dots=True, key=i)
+            middle = tuple((a[k] + b[k]) / 2.0 for k in range(3))
+            distance = format_length(row["distance"], units, decimals=max(units.length_decimals, 3), unit=True)
+            notes.add_label(
+                CLEARANCE_OWNER, f"{row['names'][0]} ↔ {row['names'][1]}\n間隙 {distance}　{row['state_text']}", middle, color,
+                offset=(28, -30 - 4 * (i % 4)), key=i,
+            )
+        notes.reposition()
 
     def _mark_clearance(self, row: int) -> None:
         window = self.ui.window
@@ -277,6 +304,9 @@ class ClearanceDialog(QDialog):
         data = self.clearance_rows[row]
         window.display.highlight([data["first"], data["second"]], ORANGE)
         window.display.show_marks([(tuple(data["point_first"]), tuple(data["point_second"]))], RED)
+        notes = annotations_of(window.viewport)
+        notes.emphasise(CLEARANCE_OWNER, row)
+        notes.frame(CLEARANCE_OWNER, row, margin=2.0)
 
     # -- 孔對正
     def run_holes(self) -> dict | None:
@@ -302,9 +332,32 @@ class ClearanceDialog(QDialog):
                 self.hole_table.setItem(i, col, item)
         bad = result.data["misaligned"]
         self.hole_label.setText("沒有發現未對正的孔" if not bad else f"有 {bad} 組孔沒有對正")
+        self._annotate_holes()
         if self.hole_rows:
             self.hole_table.selectRow(0)
         return result.data
+
+    def _annotate_holes(self) -> None:
+        """Wave BE: the offset line between each pair of hole axes with its value as a tag."""
+        from shincad.core.units import format_length
+        from shincad.gui.units_ui import units_of_controller
+
+        window = self.ui.window
+        notes = annotations_of(window.viewport)
+        notes.clear(HOLES_OWNER)
+        units = units_of_controller(window.controller)
+        for i, row in enumerate(self.hole_rows):
+            bad = row["state"] != "aligned"
+            color = RED if bad else GREEN
+            a, b = tuple(row["point_first"]), tuple(row["point_second"])
+            notes.add_segments(HOLES_OWNER, [a, b], color, 3.0, dots=True, key=i)
+            middle = tuple((a[k] + b[k]) / 2.0 for k in range(3))
+            offset = format_length(row["offset"], units, decimals=max(units.length_decimals, 3), unit=True)
+            notes.add_label(
+                HOLES_OWNER, f"孔 {row['first']['name']} ↔ {row['second']['name']}\n偏移 {offset}　{row['state_text']}", middle, color,
+                offset=(28, -30 - 4 * (i % 4)), key=i,
+            )
+        notes.reposition()
 
     def _mark_hole(self, row: int) -> None:
         window = self.ui.window
@@ -313,10 +366,21 @@ class ClearanceDialog(QDialog):
         data = self.hole_rows[row]
         window.display.highlight([data["first"]["component"], data["second"]["component"]], ORANGE)
         window.display.show_marks([(tuple(data["point_first"]), tuple(data["point_second"]))], RED)
+        notes = annotations_of(window.viewport)
+        notes.emphasise(HOLES_OWNER, row)
+        notes.frame(HOLES_OWNER, row, margin=2.0)
+
+    def clear_view(self) -> None:
+        """Take everything this dialog pointed out in the view away."""
+        notes = annotations_of(self.ui.window.viewport)
+        for owner in (CLEARANCE_OWNER, HOLES_OWNER):
+            if notes.has(owner):
+                notes.clear(owner)
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         self.ui.window.display.clear_marks()
         self.ui.window.display.clear_highlight()
+        self.clear_view()
         super().closeEvent(event)
 
 
@@ -447,6 +511,8 @@ class AqUi(QObject):
     def after_refresh(self) -> None:
         """The window redrew after an assembly change: an open diagnosis follows it, point-outs that no longer fit go away."""
         self.window.display.clear_marks()
+        if self.clearance_dialog is not None:
+            self.clearance_dialog.clear_view()  # the lines and tags no longer match the redrawn assembly
         if self.matexpert_dialog is not None and self.matexpert_dialog.isVisible():
             self.matexpert_dialog.refresh()
         if self.clearance_dialog is not None and self.clearance_dialog.isVisible():

@@ -44,6 +44,8 @@ class MassPropertiesDialog(QDialog):
         self._source = None  # type: ignore[assignment]
         #: Shown in the document's units; the window sets this before ``show_for`` (default MMGS).
         self.units: DocUnits = MMGS
+        #: Wave BE: draws the centre of mass and principal axes in the assembly's view (a ``MassAnnotator``); cleared on close.
+        self.annotator = None
 
     def show_for(self, assembly_source, name: str) -> None:  # type: ignore[no-untyped-def]
         """Compute and show; ``assembly_source()`` returns the current :class:`Assembly` (used by 重新計算)."""
@@ -66,3 +68,18 @@ class MassPropertiesDialog(QDialog):
             self.summary.setText(f"質量 {shown}　（{len(self.result.parts)} 個零件）")
         else:
             self.summary.setText("沒有可計算的零件")
+        self._annotate()
+
+    def _annotate(self) -> None:
+        if self.annotator is None:
+            return
+        result = self.result
+        if result is None or not result.parts or result.mass <= 0.0:
+            self.annotator.clear()
+            return
+        self.annotator.show(result.center, result.principal_axes, result.principal_moments, result.mass, self.units, name="組合件")
+
+    def hideEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self.annotator is not None:
+            self.annotator.clear()
+        super().hideEvent(event)

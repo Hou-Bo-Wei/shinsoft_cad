@@ -495,27 +495,25 @@ def test_geometry_check_dialog_lists_and_selects_problems(window, qapp):
 # -- 量測 with arc conditions ----------------------------------------------------------------------------------
 
 
-def test_measure_dialog_switches_between_shortest_centre_and_longest_distance(window, qapp):
+def test_measure_panel_switches_between_shortest_centre_and_longest_distance(window, qapp):
     circles_part(window, qapp, [(0.0, 0.0), (30.0, 0.0)], radius=5.0, depth=20.0)
     shape = window.controller.part.shape
     round_faces = [i for i, f in enumerate(shape.Faces()) if f.geomType() == "CYLINDER"]
     assert len(round_faces) == 2
     window.selection.set([Pick("face", index=i) for i in round_faces])
     evaluate = window.evaluate
-    evaluate.measure_action.trigger()
-    dialog = evaluate.measure_dialog
-    assert dialog is not None and dialog.condition() == "min" and "最短距離：20.000 mm" in dialog.report.toPlainText()
-    assert not dialog.radios["center"].isHidden()
-    dialog.radios["center"].setChecked(True)
-    text = dialog.report.toPlainText()
+    evaluate.measure_action.trigger()  # Wave BD: the floating panel with the in-view graphics
+    panel = evaluate.measure_tool.panel
+    assert panel.condition() == "min" and "最短距離：20.000 mm" in panel.report.toPlainText()
+    panel.set_condition("center")
+    text = panel.report.toPlainText()
     assert "中心距離：30.000 mm" in text and "ΔX：30.000 mm" in text and "點 1" in text
-    dialog.radios["max"].setChecked(True)
-    assert "最長距離：44.7" in dialog.report.toPlainText()
-    # one item: no conditions, the size and the centre
+    panel.set_condition("max")
+    assert "最長距離：44.7" in panel.report.toPlainText()
+    # one item: the size and the centre
     window.selection.set([Pick("face", index=round_faces[0])])
-    evaluate.measure_action.trigger()
-    assert dialog.radios["min"].isHidden() and "半徑：5.000 mm" in dialog.report.toPlainText()
-    dialog.close()
+    assert "半徑：5.000 mm" in panel.report.toPlainText()
+    panel.close()
 
 
 def test_a_selected_face_or_datum_plane_can_be_the_reference(window, qapp):
