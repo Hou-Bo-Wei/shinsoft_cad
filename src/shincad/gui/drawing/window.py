@@ -32,11 +32,14 @@ from shincad.drawing.fileio import FILE_EXTENSION, FileFormatError
 from shincad.drawing.model import item_by_id, view_scale
 from shincad.drawing.render import view_inverse
 from shincad.drawing.views import ViewGeometry, compute_view
+from shincad.gui import window_fit
+from shincad.gui.scroll_stack import scrollable
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.chat_panel import ChatPanel
-from shincad.gui.command_manager import CommandManager
-from shincad.gui.drawing import ai_context, tools as tools_module, tools_w
+from shincad.gui.command_manager import CommandGroup, CommandManager
+from shincad.gui.drawing import ai_context, al_forms, tools as tools_module, tools_w
+from shincad.gui.drawing.al_install import WaveAL
 from shincad.gui.drawing.controller import DrawingController
 from shincad.gui.drawing.panels import DrawingTree, PropertiesPanel, ToolPanel
 from shincad.gui.drawing.scene import DrawingView, SheetScene
@@ -107,6 +110,7 @@ class DrawingWindow(QMainWindow):
         super().__init__()
         self._settings = settings
         self.resize(1280, 800)
+        window_fit.install()  # opens inside the screen's available area (also dialogs)
         self.controller = DrawingController(self)
         self.scene = SheetScene(self)
         self.view = DrawingView(self.scene)
@@ -136,6 +140,7 @@ class DrawingWindow(QMainWindow):
 
         self._build_layout()
         self._build_actions()
+        self.al = WaveAL(self)  # Wave AL: sheet format, layers, drawing sketch, weld symbols, auto balloons
         self._build_menus()
         self._build_command_manager()
         self._connect()
@@ -157,7 +162,7 @@ class DrawingWindow(QMainWindow):
     def _build_layout(self) -> None:
         manager_page = QSplitter(Qt.Orientation.Vertical)
         manager_page.addWidget(self.tree)
-        manager_page.addWidget(self.properties)
+        manager_page.addWidget(scrollable(self.properties))  # the forms are tall: scroll them instead of growing the window
         manager_page.setStretchFactor(0, 3)
         manager_page.setStretchFactor(1, 2)
         self.left_stack = QStackedWidget()
@@ -281,6 +286,7 @@ class DrawingWindow(QMainWindow):
         sheet_menu = menus.addMenu("圖頁")
         sheet_menu.addAction(self.add_sheet_action)
         sheet_menu.addAction(self.delete_sheet_action)
+        self.al.extend_menus(insert_menu, sheet_menu)
         self.tools_menu = menus.addMenu("工具")  # 選項 and 自訂 are added by the productivity host
 
     def _build_command_manager(self) -> None:
@@ -290,36 +296,28 @@ class DrawingWindow(QMainWindow):
             [
                 self.select_action,
                 None,
-                self.model_view_action,
-                self.standard_action,
-                self.projected_action,
-                self.section_action,
-                self.detail_action,
-                self.aux_view_action,
-                self.aligned_section_action,
-                self.broken_out_action,
-                self.break_view_action,
-                self.crop_action,
+                CommandGroup(self.model_view_action, self.standard_action, self.projected_action),
+                CommandGroup(self.section_action, self.aligned_section_action),
+                CommandGroup(self.detail_action, self.broken_out_action),
+                CommandGroup(self.aux_view_action, self.break_view_action, self.crop_action),
                 None,
                 self.dimension_action,
                 self.model_items_action,
-                self.center_mark_action,
-                self.centerline_action,
-                self.note_action,
-                self.balloon_action,
+                CommandGroup(self.center_mark_action, self.centerline_action),
+                CommandGroup(self.note_action, self.balloon_action),
                 self.bom_action,
                 None,
-                self.harness_action,
-                self.flat_view_action,
+                CommandGroup(self.harness_action, self.flat_view_action),
             ],
         )
         manager.add_tab(
             "註記",
             [
                 self.surface_finish_action, self.gdt_action, self.datum_action, None, self.hole_table_action, self.revision_table_action,
-                self.general_table_action,
+                self.general_table_action, None, *self.al.annotation_actions,
             ],
         )
+        self.al.add_tabs(manager)
         manager.add_tab("輸出", [self.pdf_action, self.dxf_action])
         manager.set_current_tab("工程圖")
 
@@ -429,6 +427,7 @@ class DrawingWindow(QMainWindow):
         ):
             act.setCheckable(True)
             act.setChecked(name == key)
+        self.al.sync_checked(key)
         if key == "select":
             self.left_stack.setCurrentIndex(0)
             self.view.unsetCursor()
@@ -474,7 +473,7 @@ class DrawingWindow(QMainWindow):
         kind, _, item_id = single.partition(":")
         if kind == "viewline":
             kind = "view"
-        if kind in ("view", "dim", "mark", "note", "balloon", "table", "anno") and item_id:
+        if kind in ("view", "dim", "mark", "note", "balloon", "table", "anno", *al_forms.KINDS) and item_id:
             self.tree.choose(kind, item_id)
             self.properties.set_selection(kind, item_id)
         else:
@@ -491,7 +490,7 @@ class DrawingWindow(QMainWindow):
             self.selected = set()
             self.scene.set_selected(set())
             return
-        if kind in ("view", "dim", "mark", "note", "balloon", "table", "anno"):
+        if kind in ("view", "dim", "mark", "note", "balloon", "table", "anno", "dsk"):
             owner = f"{kind}:{item_id}"
             self.selected = {owner}
             self.scene.set_selected(self.selected)
@@ -519,12 +518,17 @@ class DrawingWindow(QMainWindow):
             text = self.ask_text("註解", "註解文字：", note["text"], True)
             if text:
                 self.run("note_edit", {"note_id": item_id, "text": text})
+        elif kind in ("ftext", "dsk"):
+            self.al.edit_text_of(owner)
 
     def delete_selected(self) -> None:
         for owner in sorted(self.selected):
             kind, _, item_id = owner.partition(":")
+            if kind in ("fline", "ftext", "fimg"):  # the items of the sheet format being edited
+                self.run("sheet_format_item_delete", {"sheet_id": self.sheet_id, "item_id": item_id})
+                continue
             command = {
-                "view": ("view_delete", "view_id"), "dim": ("dimension_delete", "dimension_id"), "mark": ("mark_delete", "mark_id"),
+                "dsk": ("drawing_sketch_delete", "item_id"), "view": ("view_delete", "view_id"), "dim": ("dimension_delete", "dimension_id"), "mark": ("mark_delete", "mark_id"),
                 "note": ("note_delete", "note_id"), "balloon": ("balloon_delete", "balloon_id"), "table": ("table_delete", "table_id"),
                 "anno": ("annotation_delete", "annotation_id"),
             }.get(kind)
@@ -581,7 +585,7 @@ class DrawingWindow(QMainWindow):
                 self.sheet_tabs.addTab(sheet["name"])
             self.sheet_tabs.setCurrentIndex(next(i for i, s in enumerate(sheets) if s["id"] == self.sheet_id))
             self.sheet_tabs.blockSignals(False)
-            self.render = self.controller.render(self.sheet_id)
+            self.render = self.controller.render(self.sheet_id, edit_format=self.al.editing_format)
             self.selected = {o for o in self.selected if self._owner_exists(o)}
             self.scene.selected = set(self.selected)
             self.scene.load(self.render)
@@ -631,6 +635,7 @@ class DrawingWindow(QMainWindow):
         self.harness_action.setEnabled(source.assembly is not None and bool(source.assembly.routing.routes))
         self.flat_view_action.setEnabled(source.part is not None and _is_sheet_metal(source.part))
         self.delete_sheet_action.setEnabled(len(self._sheets()) > 1)
+        self.al.refresh_state()
 
     def fit(self) -> None:
         self.view.fit_sheet()

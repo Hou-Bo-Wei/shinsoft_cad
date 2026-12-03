@@ -28,7 +28,7 @@ from shincad.core.builtin_commands import default_feature_name
 from shincad.core.features import get_feature_type
 from shincad.gui import units_ui
 from shincad.gui.actions import make_action
-from shincad.gui.command_manager import CommandGroup
+from shincad.gui.command_manager import CommandGroup, CommandStack
 from shincad.gui.sketch import dimensioning
 from shincad.gui.sketch.inline_edit import InlineValueBox
 from shincad.gui.icons import icon
@@ -105,18 +105,19 @@ TOOL_INFO = {
     "dimension": ("智慧型尺寸", "點選圖元後移動滑鼠預覽，再點一下放置並輸入數值；在草圖外選了草圖或平面也可直接開始標註"),
 }
 #: Layout of the command manager's 草圖 tab after the 草圖 button: tool names (a tuple = one drop-down
-#: group), None = separator. SolidWorks' order; 選取 is reached with Esc or the right-click menu.
+#: group, ``STACK`` first = small stacked buttons), None = separator. SolidWorks' order; 選取 is reached with
+#: Esc or the right-click menu. Related tools share drop-downs so the whole tab, names included, fits 1280 px.
+STACK = "*stack*"
 TOOL_LAYOUT = (
     ("dimension",),
     ("line", "centerline"), ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
     ("slot", "slot_center", "slot_arc3", "slot_arc_center"),
-    ("circle", "circle_3pt"), ("arc", "arc_3pt", "arc_tangent"), ("ellipse", "ellipse_partial"), ("polygon",),
+    ("circle", "circle_3pt", "arc", "arc_3pt", "arc_tangent"), ("ellipse", "ellipse_partial", "polygon"),
     ("spline", "equation_curve"), ("fillet_sketch", "chamfer_sketch"),
-    ("point",), ("text",), None,
-    ("trim", "extend", "split_entity"), ("convert_entities", "intersection_curve"), ("offset",), ("mirror_sketch",),
-    ("pattern_linear_sketch", "pattern_circular_sketch"),
-    ("move_entities", "copy_entities", "rotate_entities", "scale_entities"),
-    ("sketch_picture",), ("make_block", "insert_block", "edit_block", "explode_block"), None,
+    (STACK, "point", "text"), None,
+    ("trim", "extend", "split_entity"), ("convert_entities", "intersection_curve", "offset", "mirror_sketch"),
+    ("move_entities", "copy_entities", "rotate_entities", "scale_entities", "pattern_linear_sketch", "pattern_circular_sketch"),
+    ("make_block", "insert_block", "edit_block", "explode_block", "sketch_picture"), None,
 )
 #: Key of the smart dimension (打 D in a sketch).
 DIMENSION_SHORTCUT = "D"
@@ -227,11 +228,12 @@ class SketchEditor(QObject):
                 self.command_items.append(None)
             elif len(entry) == 1:
                 self.command_items.append(self.tool_actions[entry[0]])
+            elif entry[0] == STACK:
+                self.command_items.append(CommandStack(*(self.tool_actions[n] for n in entry[1:])))
             else:
                 self.command_items.append(CommandGroup(*(self.tool_actions[n] for n in entry)))
         self.command_items += [
-            CommandGroup(self.relations_action, self.add_constraint_action),
-            CommandGroup(self.grid_action, self.grid_snap_action),
+            CommandGroup(self.grid_action, self.grid_snap_action, self.relations_action, self.add_constraint_action),
         ]
         window.addAction(self.escape_action)
         for action in (self.delete_action, self.undo_action, self.redo_action, self.confirm_action):

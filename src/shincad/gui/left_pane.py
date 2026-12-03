@@ -9,7 +9,9 @@ the tree back.
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QLabel, QStackedWidget, QTabWidget, QTreeWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QTabWidget, QTreeWidget, QVBoxLayout, QWidget
+
+from shincad.gui.scroll_stack import ScrollStack
 
 FEATURE_MANAGER = "特徵管理員"
 PROPERTY_MANAGER = "屬性管理員"
@@ -40,7 +42,7 @@ class LeftPane(QWidget):
         self.tree_layout.addWidget(tree)
         self.tabs.addTab(self.tree_page, FEATURE_MANAGER)
 
-        self.property_stack = QStackedWidget()
+        self.property_stack = ScrollStack()  # tall forms scroll, so the window can be as low as 720 px
         idle = QLabel(IDLE_TEXT)
         idle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         idle.setStyleSheet("color: #7a7a7a;")

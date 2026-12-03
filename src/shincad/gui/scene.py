@@ -69,6 +69,24 @@ def to_polydata(vertices: np.ndarray, triangles: np.ndarray) -> vtk.vtkPolyData:
     return poly
 
 
+#: Ambient light fraction of a surface; metals get more (see ``Scene._apply_appearance``).
+BASE_AMBIENT = 0.08
+METAL_AMBIENT = 0.32
+
+
+def add_light_kit(renderer) -> vtk.vtkLightKit:  # type: ignore[no-untyped-def]
+    """Key, fill, head and back light that follow the camera (``vtkLightKit``): shaded parts get a clear light-to-dark
+    gradient and metals have something to reflect, where VTK's single head light gives a flat look and one hot spot."""
+    kit = vtk.vtkLightKit()
+    kit.SetKeyLightIntensity(0.85)
+    kit.SetKeyToFillRatio(2.5)
+    kit.SetKeyToHeadRatio(4.0)
+    kit.SetKeyToBackRatio(5.0)
+    kit.MaintainLuminanceOff()
+    kit.AddLightsToRenderer(renderer)
+    return kit
+
+
 class Scene:
     """Holds one vtkRenderer with shaded actors plus feature edges."""
 
@@ -80,6 +98,7 @@ class Scene:
         self.renderer.SetBackground(bottom)
         self.renderer.SetBackground2(top)
         self.renderer.GradientBackgroundOn()
+        self._install_lights()
         self._actors: list = []
         #: The surface and edge actors among ``_actors`` (the display style treats them differently).
         self._surface_actors: list = []
@@ -149,6 +168,9 @@ class Scene:
             marker_extent=1.1 * largest_side if largest_side > 0.0 else None,
         )
         self.refresh_clipping_range()
+
+    def _install_lights(self) -> None:
+        self.light_kit = add_light_kit(self.renderer)
 
     def show_shape(
         self,
@@ -386,8 +408,10 @@ class Scene:
             opacity, power, spec_color = self._extra_looks.get(id(actor), (1.0, None, None))
             props.SetOpacity(dim * (0.12 if style == "hidden_visible" else opacity))
             props.SetColor(*((1.0, 1.0, 1.0) if flat else color))
-            props.SetAmbient(1.0 if flat else 0.0)
-            props.SetDiffuse(0.0 if flat else 1.0)
+            # metals (a tinted highlight) get more ambient light: they have nothing to reflect here and would go near black
+            metallic = spec_color is not None and tuple(spec_color) != (1.0, 1.0, 1.0)
+            props.SetAmbient(1.0 if flat else METAL_AMBIENT if metallic else BASE_AMBIENT)
+            props.SetDiffuse(0.0 if flat else 0.8 if metallic else 1.0)
             props.SetSpecular(0.0 if flat else specular)
             if power is not None:
                 props.SetSpecularPower(power)

@@ -9,7 +9,6 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFormLayout,
     QLabel,
     QLineEdit,
@@ -38,9 +37,10 @@ from shincad.drawing.model import (
 )
 from shincad.drawing.symbols import annotation_summary
 from shincad.drawing.tables import TABLE_KIND_LABELS
-from shincad.gui.drawing import forms_w
+from shincad.gui.drawing import al_forms, forms_w
 from shincad.gui.drawing.controller import DrawingController
 from shincad.gui.icons import icon
+from shincad.gui.unit_spin import spin_for_suffix
 
 KIND_ROLE = int(Qt.ItemDataRole.UserRole)
 VALUE_ROLE = KIND_ROLE + 1
@@ -112,9 +112,11 @@ class DrawingTree(QTreeWidget):
                                 self._add(item, "balloon", balloon["id"], f"零件號球 {balloon['item']}", "balloon")
                         for anno in drawing.get("annotations", []):
                             if anno["view"] == view["id"]:
-                                self._add(item, "anno", anno["id"], annotation_summary(anno), {"surface_finish": "surface_finish", "gdt": "gdt", "datum": "datum"}.get(anno["kind"], "note"))
+                                self._add(item, "anno", anno["id"], annotation_summary(anno), {"surface_finish": "surface_finish", "gdt": "gdt", "datum": "datum", "weld": "weld_symbol"}.get(anno["kind"], "note"))
+                        al_forms.tree_items(self, item, "view", view["id"], drawing)
 
                 add_views(sheet_item, None)
+                al_forms.tree_items(self, sheet_item, "sheet", sheet["id"], drawing)
                 for note in drawing["notes"]:
                     if note["sheet"] == sheet["id"]:
                         self._add(sheet_item, "note", note["id"], "註解：" + note["text"].split("\n")[0][:20], "note")
@@ -212,6 +214,8 @@ class PropertiesPanel(QWidget):
                 forms_w.anno_form(self, form, drawing, item_id)
             elif kind == "table":
                 forms_w.table_form(self, form, drawing, item_id)
+            elif kind in al_forms.KINDS:
+                al_forms.build(self, form, drawing, kind, item_id)
             elif kind in ("mark", "balloon"):
                 button = QPushButton("刪除")
                 button.clicked.connect(lambda: self._run({"mark": "mark_delete", "balloon": "balloon_delete"}[kind], {f"{kind}_id": item_id}))
@@ -222,6 +226,11 @@ class PropertiesPanel(QWidget):
                 self._drawing_form(form, drawing, item_id if kind == "sheet" else None)
         except KeyError:
             form.addRow(QLabel("（項目已不存在）"))
+        if kind in ("dim", "mark", "note", "balloon", "table", "anno"):  # 圖層 of the selected item (the sketch form adds its own row)
+            try:
+                al_forms.layer_row(self, form, kind, item_id)
+            except KeyError:
+                pass
         self._layout.addWidget(widget)
         self._form_widget = widget
 
@@ -262,6 +271,7 @@ class PropertiesPanel(QWidget):
         self.fields["sheet_orientation"] = orientation
         form.addRow("方向", orientation)
         form.addRow("比例", self._scale_combo("sheet_scale", sheet["scale"], lambda text: self._run("sheet_edit", {"sheet_id": sheet["id"], "scale": text})))
+        al_forms.sheet_format_rows(self, form, drawing, sheet)
 
     def _set_title(self, key: str, text: str) -> None:
         if text != str(self.controller.drawing.get("title", {}).get(key, "")):
@@ -318,11 +328,7 @@ class PropertiesPanel(QWidget):
             display.activated.connect(lambda _i: self._run("view_edit", {"view_id": view_id, "display": display.currentData()}))
             self.fields["display"] = display
             form.addRow("顯示樣式", display)
-            tangent = QCheckBox("顯示相切邊線")
-            tangent.setChecked(bool(view.get("tangent")))
-            tangent.clicked.connect(lambda checked: self._run("view_edit", {"view_id": view_id, "tangent": bool(checked)}))
-            self.fields["tangent"] = tangent
-            form.addRow(tangent)
+            al_forms.tangent_rows(self, form, view)  # 相切邊線 visible / dashed / removed and the thread switch
         if view["kind"] == "section":
             flip = QCheckBox("反向")
             flip.setChecked(bool(view["section"].get("flip")))
@@ -333,10 +339,9 @@ class PropertiesPanel(QWidget):
             for key, label, low, high, default, unit in (
                 ("hatch_angle", "剖面線角度", -180.0, 180.0, 45.0, "°"), ("hatch_spacing", "剖面線間距", 0.5, 20.0, 3.0, " mm"),
             ):
-                spin = QDoubleSpinBox()
+                spin = spin_for_suffix(unit, self.controller)
                 spin.setRange(low, high)
                 spin.setDecimals(1)
-                spin.setSuffix(unit)
                 spin.setValue(float(hatch.get(key.split("_")[1], default)))
                 spin.editingFinished.connect(lambda s=spin, k=key: self._run("view_edit", {"view_id": view_id, k: s.value()}))
                 self.fields[key] = spin

@@ -272,11 +272,14 @@ class OptionsDialog(QDialog):
         self.autosave_check.setChecked(o.autosave_enabled)
         self.autosave_minutes = _spin(1, 240, o.autosave_minutes, " 分鐘")
         self.recent_max = _spin(0, 50, o.recent_max, " 個")
+        self.large_assembly = _spin(0, 100000, o.large_assembly_threshold, " 個零組件")
+        self.large_assembly.setSpecialValueText("不使用")
         self.open_folder = _FolderEdit(o.default_open_folder)
         self.save_folder = _FolderEdit(o.default_save_folder)
         form.addRow(self.autosave_check)
         form.addRow("自動儲存間隔", self.autosave_minutes)
         form.addRow("最近開啟的檔案保留", self.recent_max)
+        form.addRow("大型組合件模式（輕量化開啟）門檻", self.large_assembly)
         form.addRow("開啟檔案的預設資料夾", self.open_folder)
         form.addRow("另存新檔的預設資料夾", self.save_folder)
         self.autosave_check.toggled.connect(self.autosave_minutes.setEnabled)
@@ -431,6 +434,7 @@ class OptionsDialog(QDialog):
             "grid_visible": self.sys_grid_visible.isChecked(), "grid_snap": self.sys_grid_snap.isChecked(),
             "grid_spacing": self.sys_grid_spacing.value(), "autosave_enabled": self.autosave_check.isChecked(),
             "autosave_minutes": self.autosave_minutes.value(), "recent_max": self.recent_max.value(),
+            "large_assembly_threshold": self.large_assembly.value(),
             "default_open_folder": self.open_folder.text(), "default_save_folder": self.save_folder.text(),
         }
         return {key: value for key, value in now.items() if getattr(o, key) != value}

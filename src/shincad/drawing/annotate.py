@@ -484,4 +484,9 @@ def balloon_prims(balloon: dict[str, Any], to_paper: Callable[[Vec2], Vec2]) -> 
         out.append(P.line(DIM, edge, target, owner=owner))
         out.append(P.arrow_head(target, u, 2.2, 0.5, owner=owner))
     out.append(P.text("TEXT", pos, str(balloon.get("item", "?")), height=style().text_height, anchor="mc", owner=owner))
+    away = (-u[0], -u[1]) if math.hypot(*d) > BALLOON_R else (0.0, 1.0)  # stacked balloons (堆疊): more circles beyond the first, away from the target
+    for k, extra in enumerate(balloon.get("stack") or [], start=1):
+        centre = (pos[0] + away[0] * 2 * BALLOON_R * k, pos[1] + away[1] * 2 * BALLOON_R * k)
+        out.append(P.circle(DIM, centre, BALLOON_R, owner=owner))
+        out.append(P.text("TEXT", centre, str(extra), height=style().text_height, anchor="mc", owner=owner))
     return out

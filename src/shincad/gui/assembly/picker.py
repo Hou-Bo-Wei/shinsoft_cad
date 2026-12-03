@@ -12,9 +12,9 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from shincad.assembly import nested
 from shincad.assembly.drag import DragError, DragSession
 from shincad.assembly.model import Assembly
-from shincad.gui.assembly.picking import AssemblyPickScene, local_mesh
+from shincad.gui.assembly.picking import AssemblyPickScene, coarse_mesh, local_mesh
 from shincad.gui.highlight import HOVER_COLOR, SELECT_COLOR, HighlightLayer
-from shincad.gui.pick_scene import View
+from shincad.gui.pick_scene import View, section_cut_planes
 from shincad.gui.selection import Pick, SelectionModel
 from shincad.gui.viewport import ViewportWidget
 
@@ -32,6 +32,7 @@ class AssemblyPicker(QObject):
         self.viewport = viewport
         self.selection = selection
         self.scene = AssemblyPickScene()
+        self.scene.cut_provider = self._section_planes  # what a 剖面視角 cuts away cannot be picked
         self.enabled = True
         #: "move" drags the grabbed point, "rotate" turns the component about its centre.
         self.drag_tool = "move"
@@ -62,6 +63,13 @@ class AssemblyPicker(QObject):
         self._handle_active = False
         #: (component id, world point) of the face the last click landed on (a hole form takes its position from it).
         self.last_hit: tuple[str, np.ndarray] | None = None
+        #: Wave AM: components drawn from cached triangles (輕量化): a click on them picks the whole component.
+        self._coarse: set[str] = set()
+        #: SmartMates: ``(source pick, target pick, x, y_top) -> None`` called when an Alt-drag ends on a second entity.
+        self.on_smart_drop: Callable[[Pick, Pick, float, float], None] | None = None
+        self._smart_source: Pick | None = None
+        self._smart_target: Pick | None = None
+        self._smart_pos = (0.0, 0.0)
         self._hover_target: Pick | None = None
         self._drag: DragSession | None = None
         self._drag_press: tuple[float, float] | None = None
@@ -85,12 +93,22 @@ class AssemblyPicker(QObject):
 
     # -- content -----------------------------------------------------------------------------
 
+    def _section_planes(self) -> list:
+        return section_cut_planes(self.viewport)
+
     def refresh(
         self, shapes: dict, poses: dict[str, np.ndarray], datums: list | None = None, shown: set | None = None,
-        curves: dict[Pick, np.ndarray] | None = None,
+        curves: dict[Pick, np.ndarray] | None = None, coarse: dict | None = None,
     ) -> None:
-        """Rebuild what can be picked from the drawn components (``poses`` as drawn; ``datums``: reference geometry)."""
+        """Rebuild what can be picked from the drawn components (``poses`` as drawn; ``datums``: reference geometry).
+
+        ``coarse`` maps components that are only drawn from cached triangles (輕量化) to those ``(vertices, triangles)``."""
         items = []
+        self._coarse = set()
+        for cid, (vertices, triangles) in (coarse or {}).items():
+            if cid in poses and shapes.get(cid) is None:
+                items.append((cid, coarse_mesh(vertices, triangles), poses[cid]))
+                self._coarse.add(cid)
         for cid, shape in shapes.items():
             if shape is None or cid not in poses:
                 continue
@@ -120,7 +138,13 @@ class AssemblyPicker(QObject):
 
     def pick_at(self, x: float, y_top: float) -> Pick | None:
         view = View(self.viewport.scene.renderer)
-        return self.scene.pick_component(view, x, view.height - 1 - y_top)
+        found = self.scene.pick_component(view, x, view.height - 1 - y_top)
+        if found is not None and found.kind == "face" and found.key in self._coarse:
+            return Pick("component", key=found.key)  # nothing finer is known until the component is resolved
+        return found
+
+    def is_coarse(self, component_id: str) -> bool:
+        return component_id in self._coarse
 
     def _safe_pick(self, x: float, y_top: float) -> Pick | None:
         try:
@@ -201,6 +225,12 @@ class AssemblyPicker(QObject):
         return self._drag is not None
 
     def _begin_drag(self, x: float, y_top: float) -> bool:
+        if self.enabled and self.on_smart_drop is not None and self._style.alt_down():
+            source = self._safe_pick(x, y_top)  # SmartMates: Alt-drag a face / edge / vertex onto another component's
+            if source is not None and source.kind in ("face", "edge", "vertex"):
+                self._smart_source, self._smart_target = source, None
+                self.set_hover(None)
+                return True
         if self.enabled and self.handle_begin is not None and self.handle_begin(x, y_top):
             self._handle_active = True
             self.set_hover(None)
@@ -229,6 +259,12 @@ class AssemblyPicker(QObject):
         return True
 
     def _drag_to(self, x: float, y_top: float) -> None:
+        if self._smart_source is not None:
+            self._smart_pos = (x, y_top)
+            target = self._safe_pick(x, y_top)
+            self._smart_target = target if target is not None and target.kind in ("face", "edge", "vertex") and target.key != self._smart_source.key else None
+            self.set_hover(self._smart_target)
+            return
         if self._handle_active:
             if self.handle_move is not None:
                 self.handle_move(x, y_top)
@@ -265,6 +301,12 @@ class AssemblyPicker(QObject):
             self.on_drag_collision(drag)
 
     def _end_drag(self) -> None:
+        if self._smart_source is not None:
+            source, target, self._smart_source, self._smart_target = self._smart_source, self._smart_target, None, None
+            self.set_hover(None)
+            if target is not None and self.on_smart_drop is not None:
+                self.on_smart_drop(source, target, *self._smart_pos)
+            return
         if self._handle_active:
             self._handle_active = False
             if self.handle_end is not None:

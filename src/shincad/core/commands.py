@@ -168,6 +168,7 @@ _COMMAND_PROVIDERS = (
     "shincad.core.sheetmetal_commands", "shincad.core.body_commands", "shincad.core.config_commands",
     "shincad.assembly.config_commands", "shincad.drawing.config_commands",
     "shincad.core.weldment_commands", "shincad.core.appearance_commands", "shincad.core.productivity_commands",
+    "shincad.simulation.commands", "shincad.assembly.motion_commands",
 )
 
 

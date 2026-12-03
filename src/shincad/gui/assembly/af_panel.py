@@ -13,7 +13,6 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -33,6 +32,8 @@ from shincad.assembly.problem import component_shapes
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.icons import icon
 from shincad.gui.selection import Pick, SelectionModel
+from shincad.gui.unit_spin import UnitLabel, UnitSpinBox
+from shincad.gui.units_ui import units_of_controller
 
 __all__ = ["AfPanel", "MODE_TITLES"]
 
@@ -232,9 +233,11 @@ class AfPanel(QWidget):
         row.addWidget(line, 1)
         return box
 
-    @staticmethod
-    def _spin(value: float, tip: str, *, low: float = 0.0, high: float = 100000.0) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
+    def _units(self):  # type: ignore[no-untyped-def]
+        return units_of_controller(self.controller)
+
+    def _spin(self, value: float, tip: str, *, low: float = 0.0, high: float = 100000.0) -> UnitSpinBox:
+        spin = UnitSpinBox("angle" if "（度）" in tip else "length", self._units)
         spin.setRange(low, high)
         spin.setDecimals(3)
         spin.setSingleStep(1.0)
@@ -242,12 +245,11 @@ class AfPanel(QWidget):
         spin.setToolTip(tip)
         return spin
 
-    @staticmethod
-    def _row(text: str, widget: QWidget) -> QWidget:
+    def _row(self, text: str, widget: QWidget) -> QWidget:
         box = QWidget()
         row = QHBoxLayout(box)
         row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(QLabel(text))
+        row.addWidget(UnitLabel(text, self._units))
         row.addWidget(widget, 1)
         return box
 

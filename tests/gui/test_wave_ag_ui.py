@@ -98,7 +98,7 @@ def pixel_at(viewport, world) -> np.ndarray:
 
 def test_section_action_is_in_the_evaluate_tab_the_menu_and_the_hud(window):
     names = [a.text() for a in window.command_manager.actions_in("評估")]
-    assert names == ["量測", "質量屬性", "剖面視角", "拔模分析", "底切分析", "曲率", "斑馬紋", "厚度分析", "幾何檢查"]
+    assert names == ["量測", "質量屬性", "剖面視角", "拔模分析", "底切分析", "曲率", "斑馬紋", "厚度分析", "幾何檢查", "靜態應力分析"]
     action = window.analysis.section_tools.action
     assert any(button.defaultAction() is action for button in window.hud.buttons)
     assert action.isCheckable() and not action.isEnabled()  # nothing to cut yet

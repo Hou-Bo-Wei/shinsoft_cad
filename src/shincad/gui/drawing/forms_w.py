@@ -22,6 +22,7 @@ from shincad.drawing.breaks import BREAK_STYLE_LABELS
 from shincad.drawing.model import item_by_id
 from shincad.drawing.symbols import GDT_LABELS, MACHINING_LABELS, MODIFIER_LABELS
 from shincad.drawing.tables import TABLE_KIND_LABELS
+from shincad.gui.unit_spin import spin_for_suffix
 
 __all__ = ["TOLERANCE_LABELS", "anno_form", "table_form", "tolerance_rows", "view_feature_rows"]
 
@@ -29,10 +30,9 @@ TOLERANCE_LABELS = {"none": "無公差", "symmetric": "對稱（±）", "bilater
 
 
 def _spin(panel, key: str, value: float, low: float, high: float, decimals: int = 3, suffix: str = " mm") -> QDoubleSpinBox:  # type: ignore[no-untyped-def]
-    box = QDoubleSpinBox()
+    box = spin_for_suffix(suffix, panel.controller)  # shows the drawing's units (文件屬性); the value stays mm / degrees
     box.setRange(low, high)
     box.setDecimals(decimals)
-    box.setSuffix(suffix)
     box.setValue(float(value))
     panel.fields[key] = box
     return box
@@ -150,6 +150,12 @@ def anno_form(panel, form: QFormLayout, drawing: dict[str, Any], anno_id: str) -
         edit = panel._line(key, str(anno.get(key, "")), lambda text, k=key: run("annotation_edit", {"annotation_id": anno_id, k: text}) if text != str(anno.get(k, "")) else None)
         form.addRow(label, edit)
 
+    if kind == "weld":
+        from shincad.gui.drawing import al_forms
+
+        al_forms.weld_rows(panel, form, anno)
+        form.addRow(_button(panel, "delete", "刪除符號", lambda: run("annotation_delete", {"annotation_id": anno_id})))
+        return
     if kind == "surface_finish":
         form.addRow(QLabel("<b>表面粗糙度</b>"))
         machining = QComboBox()
@@ -271,6 +277,10 @@ def table_form(panel, form: QFormLayout, drawing: dict[str, Any], table_id: str)
             form.addRow(_button(panel, "column_add", "新增欄", lambda: run("table_column_add", {"table_id": table_id})))
             form.addRow(_button(panel, "column_delete", "刪除選取欄", lambda: run("table_column_delete", {"table_id": table_id, "column": max(grid.currentColumn(), 0)}) if len(columns) > 1 else None))
         form.addRow(_button(panel, "row_delete", "刪除選取列", lambda: run("table_row_delete", {"table_id": table_id, "row": current_row()}) if current_row() >= 1 else None))
+    if kind == "bom":
+        from shincad.gui.drawing import al_forms
+
+        al_forms.bom_rows(panel, form, drawing, table)
     form.addRow(_button(panel, "delete", "刪除表格", lambda: run("table_delete", {"table_id": table_id})))
 
 

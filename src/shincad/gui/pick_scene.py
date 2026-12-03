@@ -141,7 +141,7 @@ class _Lines:
         return lines
 
     def nearest(
-        self, view: View, cursor: np.ndarray, tol: float, hidden=None  # type: ignore[no-untyped-def]
+        self, view: View, cursor: np.ndarray, tol: float, hidden=None, cut=()  # type: ignore[no-untyped-def]
     ) -> tuple[Pick, float, float] | None:
         """(owner, screen distance, depth) of the best owner within ``tol`` pixels.
 
@@ -152,6 +152,8 @@ class _Lines:
             return None
         xy, depth = view.project(self.points)
         dist, seg_depth = _segment_distances(xy, depth, self.seg, cursor)
+        if cut:  # a segment whose middle a section view cuts away cannot be hit
+            dist[cut_away((self.points[self.seg[:, 0]] + self.points[self.seg[:, 1]]) / 2.0, cut)] = np.inf
         near = np.flatnonzero(dist <= tol)
         if not len(near):
             return None
@@ -160,6 +162,26 @@ class _Lines:
             if hidden is None or not hidden(float(seg_depth[i])):
                 return self.owners[int(self.owner[i])], float(dist[i]), float(seg_depth[i])
         return None
+
+
+#: A point this far (mm) inside a section plane's cut-away side still counts as kept (rounding of the cut edge).
+CUT_TOLERANCE = 1e-6
+
+
+def cut_away(points: np.ndarray, planes) -> np.ndarray:  # type: ignore[no-untyped-def]
+    """Mask of the ``(n, 3)`` ``points`` a 剖面視角 cuts away; ``planes`` are ``(point, normal)`` pairs, the side the normal
+    points to is cut away. Nothing is cut away without planes."""
+    mask = np.zeros(len(points), dtype=bool)
+    for origin, normal in planes:
+        mask |= (points - origin) @ normal > CUT_TOLERANCE
+    return mask
+
+
+def section_cut_planes(viewport) -> list[tuple[np.ndarray, np.ndarray]]:  # type: ignore[no-untyped-def]
+    """``(point, normal)`` of the section planes (剖面視角) of a viewport, empty without a section view."""
+    view = getattr(viewport, "section_view", None)
+    planes = getattr(view, "planes", None) or []
+    return [(np.asarray(p.point(), dtype=float), np.asarray(p.normal(), dtype=float)) for p in planes]
 
 
 def _ray_triangles(
@@ -197,6 +219,12 @@ class PickScene:
         self._axes: dict[Pick, np.ndarray] = {}
         self._axis_lines = _Lines()
         self._origin: np.ndarray | None = None
+        #: Returns the ``(point, normal)`` of every active section plane (the side the normal points to is cut away);
+        #: what a 剖面視角 hides cannot be picked. Set by the picker that owns this scene.
+        self.cut_provider = None
+
+    def _cut_planes(self) -> list:
+        return list(self.cut_provider()) if self.cut_provider is not None else []
 
     # -- content -----------------------------------------------------------------------
 
@@ -247,12 +275,22 @@ class PickScene:
 
     # -- picking -----------------------------------------------------------------------
 
+    def _ray_hits(self, origin: np.ndarray, direction: np.ndarray) -> np.ndarray:
+        """Hit distance of the ray with every triangle; inf for a miss and for a hit the section view has cut away."""
+        v0 = self._tri[:, 0]
+        t = _ray_triangles(origin, direction, v0, self._tri[:, 1] - v0, self._tri[:, 2] - v0)
+        planes = self._cut_planes()
+        if planes:
+            hit = np.isfinite(t)
+            points = origin[None, :] + direction[None, :] * np.where(hit, t, 0.0)[:, None]
+            t = np.where(hit & cut_away(points, planes), np.inf, t)
+        return t
+
     def _face_hit(self, view: View, origin: np.ndarray, direction: np.ndarray) -> tuple[int, float] | None:
         """(face index, view depth) of the nearest face under the ray."""
         if not len(self._tri):
             return None
-        v0 = self._tri[:, 0]
-        t = _ray_triangles(origin, direction, v0, self._tri[:, 1] - v0, self._tri[:, 2] - v0)
+        t = self._ray_hits(origin, direction)
         i = int(np.argmin(t))
         if not np.isfinite(t[i]):
             return None
@@ -264,8 +302,7 @@ class PickScene:
         if not len(self._tri):
             return None
         origin, direction = view.ray(x, y)
-        v0 = self._tri[:, 0]
-        t = _ray_triangles(origin, direction, v0, self._tri[:, 1] - v0, self._tri[:, 2] - v0)
+        t = self._ray_hits(origin, direction)
         i = int(np.argmin(t))
         if not np.isfinite(t[i]):
             return None
@@ -288,6 +325,9 @@ class PickScene:
             xy, depth = view.project(self._vertices)
             dist = np.linalg.norm(xy - cursor, axis=1)
             dist[depth <= 1e-6] = np.inf
+            planes = self._cut_planes()
+            if planes:
+                dist[cut_away(self._vertices, planes)] = np.inf
             for i in np.argsort(dist):
                 if dist[i] > VERTEX_TOL_PX:
                     break
@@ -295,7 +335,7 @@ class PickScene:
                     return Pick("vertex", int(i))
         # 2. edges
         hit = self._edge_lines.nearest(
-            view, cursor, EDGE_TOL_PX, lambda depth: hidden(depth, EDGE_TOL_PX)
+            view, cursor, EDGE_TOL_PX, lambda depth: hidden(depth, EDGE_TOL_PX), self._cut_planes()
         )
         if hit is not None:
             return hit[0]

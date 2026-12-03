@@ -10,7 +10,6 @@ from shincad.drawing import clip2d, geom2d
 from shincad.drawing import prims as P
 from shincad.drawing.annotate import balloon_prims, dim_base_text, dim_entity, dim_prims, mark_prims
 from shincad.drawing import annotate as annotate_style
-from shincad.drawing.bom import BOM_COLUMNS, bom_table
 from shincad.drawing.breaks import break_line_prims, break_map
 from shincad.drawing.model import (
     TITLE_FIELDS,
@@ -176,7 +175,17 @@ def _hatch_prims(geometry: ViewGeometry, to_paper, scale: float, owner: str, vie
     return out
 
 
-def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeometry) -> tuple[list[Prim], tuple[float, float, float, float] | None]:
+def tangent_mode(view: dict[str, Any]) -> str:
+    """How tangent edges show: ``visible`` / ``dashed`` / ``removed`` (``tangent_style``; older drawings only have the ``tangent`` flag)."""
+    style = view.get("tangent_style")
+    if style in ("visible", "dashed", "removed"):
+        return style
+    return "visible" if view.get("tangent") else "removed"
+
+
+def _view_prims(
+    drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeometry, fills: "list[tuple[str, list]] | None" = None
+) -> tuple[list[Prim], tuple[float, float, float, float] | None]:
     _to_paper_mapped, scale = view_transform(drawing, view, geometry)
     bmap = break_map(view, scale)
     px, py = view.get("position", [0.0, 0.0])
@@ -187,20 +196,25 @@ def _view_prims(drawing: dict[str, Any], view: dict[str, Any], geometry: ViewGeo
 
     owner = f"view:{view['id']}"
     display = view.get("display", "hidden_removed")
-    tangent = bool(view.get("tangent", False))
+    tangent_style = tangent_mode(view)
+    tangent = tangent_style != "removed"
     drawn = lambda curves: _drawn_curves(curves, bmap)  # noqa: E731
-    out = _curve_prims(drawn(geometry.visible), to_paper, scale, "VISIBLE", "continuous", 0.5, owner)
+    out: list[Prim] = []
+    for color, triangles in fills or ():  # 帶邊線塗彩: the fills lie under every line
+        out.append(Prim("HATCH", "fill", tuple(to_paper(q) for tri in triangles for q in tri), text=color, owner=owner))
+    out += _curve_prims(drawn(geometry.visible), to_paper, scale, "VISIBLE", "continuous", 0.5, owner)
     if tangent:
-        out += _curve_prims(drawn(geometry.tangent_visible), to_paper, scale, "VISIBLE", "continuous", 0.25, owner)
+        out += _curve_prims(drawn(geometry.tangent_visible), to_paper, scale, "VISIBLE", "dashed" if tangent_style == "dashed" else "continuous", 0.25, owner)
     if display == "hidden_dashed":
         out += _curve_prims(drawn(geometry.hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
         if tangent:
             out += _curve_prims(drawn(geometry.tangent_hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
     elif display == "wireframe":
         out += _curve_prims(drawn(geometry.hidden), to_paper, scale, "VISIBLE", "continuous", 0.35, owner)
-    out += _curve_prims(drawn(geometry.threads), to_paper, scale, "VISIBLE", "continuous", 0.25, owner)  # ISO 6410 thin lines
-    if display == "hidden_dashed":
-        out += _curve_prims(drawn(geometry.threads_hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
+    if view.get("threads", True):  # 螺紋顯示: the cosmetic threads can be turned off per view
+        out += _curve_prims(drawn(geometry.threads), to_paper, scale, "VISIBLE", "continuous", 0.25, owner)  # ISO 6410 thin lines
+        if display == "hidden_dashed":
+            out += _curve_prims(drawn(geometry.threads_hidden), to_paper, scale, "HIDDEN", "dashed", 0.25, owner)
     out += _hatch_prims(geometry, to_paper, scale, owner, view, bmap)
     for a, b in geometry.bend_lines:
         out.append(P.line("CENTER", to_paper(a), to_paper(b), style="center", width=0.25, owner=owner))
@@ -362,7 +376,9 @@ def _title_block(drawing: dict[str, Any], sheet: dict[str, Any]) -> list[Prim]:
 
 def table_data(drawing: dict[str, Any], table: dict[str, Any], source: ModelSource) -> tuple[list[float], list[list[str]]]:
     if table.get("kind") == "bom":
-        return [w for _h, w, _k in BOM_COLUMNS], bom_table(source)
+        from shincad.drawing.bom_options import table_data as bom_table_data
+
+        return bom_table_data(drawing, table, source)
     if table.get("kind") == "wire_list":
         from shincad.drawing.harness import WIRE_COLUMNS, wire_table
 
@@ -419,16 +435,36 @@ def _table_prims(drawing: dict[str, Any], table: dict[str, Any], source: ModelSo
 # -- the sheet ----------------------------------------------------------------------------------------------------
 
 
-def render_sheet(drawing_or_document: Any, sheet_id: str | None = None, source: ModelSource | None = None) -> SheetRender:
-    """All primitives of one sheet (the first sheet when ``sheet_id`` is None); the dimensions follow the document's 文件屬性."""
+def render_sheet(
+    drawing_or_document: Any, sheet_id: str | None = None, source: ModelSource | None = None, *, edit_format: bool = False
+) -> SheetRender:
+    """All primitives of one sheet (the first sheet when ``sheet_id`` is None); the dimensions follow the document's 文件屬性.
+
+    ``edit_format`` renders only the border and the sheet format, with every format item selectable and the linked
+    properties shown as typed (編輯圖頁格式)."""
     token = annotate_style.use_style(drawing_or_document)
     try:
-        return _render_sheet(drawing_or_document, sheet_id, source)
+        return _render_sheet(drawing_or_document, sheet_id, source, edit_format)
     finally:
         annotate_style.reset_style(token)
 
 
-def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelSource | None) -> SheetRender:
+def _sheet_block(drawing: dict[str, Any], sheet: dict[str, Any], source: ModelSource, result: SheetRender, edit: bool) -> list[Prim]:
+    """The title block: the sheet's format when it has one, else the original fixed block."""
+    if not sheet.get("format"):
+        return _title_block(drawing, sheet)
+    from shincad.drawing import sheet_format
+
+    prims, images = sheet_format.format_prims(drawing, sheet, source, edit)
+    result.images.update(images)
+    spot = sheet["format"].get("projection")
+    if spot is not None:
+        cx, cy = sheet_format.border_corner(sheet)
+        prims += _projection_symbol(cx + float(spot[0]), cy + float(spot[1]), drawing.get("projection", "first") == "first")
+    return prims
+
+
+def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelSource | None, edit_format: bool = False) -> SheetRender:
     drawing = drawing_or_document if isinstance(drawing_or_document, dict) else get_drawing(drawing_or_document)
     sheets = drawing["sheets"]
     sheet = sheets[0] if sheet_id is None else item_by_id(drawing, "sheets", sheet_id)
@@ -438,7 +474,9 @@ def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelS
     result = SheetRender(sheet, width, height)
     bx0, by0, bx1, by1 = border_rect(sheet)
     result.prims.append(_rect("BORDER", bx0, by0, bx1, by1, 0.7, "frame"))
-    result.prims.extend(_title_block(drawing, sheet))
+    result.prims.extend(_sheet_block(drawing, sheet, source, result, edit_format))
+    if edit_format:
+        return result
     if source.error and drawing.get("model", {}).get("kind") != "none":
         result.problems.append(source.error)
     views = [v for v in drawing.get("views", []) if v.get("sheet") == sheet["id"]]
@@ -450,7 +488,12 @@ def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelS
             if geometry.error not in result.problems:
                 result.problems.append(f"視圖 {view.get('name', view['id'])}：{geometry.error}")
             continue
-        prims, box = _view_prims(drawing, view, geometry)
+        fills = None
+        if view.get("display") == "shaded":
+            from shincad.drawing import shading
+
+            fills = shading.view_fills(drawing, view, source, geometry.frame)
+        prims, box = _view_prims(drawing, view, geometry, fills)
         result.prims.extend(replace(p, group=view["id"]) for p in prims)
         if box is not None:
             result.view_boxes[view["id"]] = box
@@ -509,6 +552,17 @@ def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelS
             continue
         to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
         result.prims.extend(replace(p, group=view["id"]) for p in anno_prims(anno, to_paper, scale))
+    for item in drawing.get("sketch_items", []):  # 工程圖草圖
+        from shincad.drawing.dsketch import dsketch_prims
+
+        if item.get("view"):
+            view = on_sheet.get(item["view"])
+            if view is None or view["id"] not in geometries or geometries[view["id"]].error:
+                continue
+            to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
+            result.prims.extend(replace(p, group=view["id"]) for p in dsketch_prims(item, to_paper, scale))
+        elif item.get("sheet") == sheet["id"]:
+            result.prims.extend(dsketch_prims(item, lambda p: p, 1.0))
     for table in drawing.get("tables", []):
         if table.get("sheet") == sheet["id"]:
             result.prims.extend(_table_prims(drawing, table, source))
@@ -516,4 +570,7 @@ def _render_sheet(drawing_or_document: Any, sheet_id: str | None, source: ModelS
             if view is not None and view["id"] in geometries and not geometries[view["id"]].error:
                 to_paper, scale = view_transform(drawing, view, geometries[view["id"]])
                 result.prims.extend(replace(p, group=view["id"]) for p in hole_overlay_prims(drawing, table, view, source, to_paper, scale))
+    from shincad.drawing.layers import apply_layers
+
+    apply_layers(drawing, result)
     return result

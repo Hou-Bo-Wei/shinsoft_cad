@@ -12,7 +12,7 @@ from typing import Any
 from shincad.core.doc_props import units_of
 from shincad.core.units import ANGLE_UNITS, MMGS, DocUnits, UnitError, param_kind, parse_quantity
 
-__all__ = ["FieldUnits", "display_text", "field_units", "mass_report_in_units", "relabel", "units_of_controller"]
+__all__ = ["FieldUnits", "display_text", "field_units", "length_units", "mass_report_in_units", "relabel", "units_of_controller"]
 
 
 def units_of_controller(controller: Any) -> DocUnits:
@@ -66,6 +66,12 @@ def field_units(controller: Any, key: str, prop: dict) -> FieldUnits | None:
     if kind is None:
         return None
     converter = FieldUnits(kind, units_of_controller(controller))
+    return None if converter.identity else converter
+
+
+def length_units(controller: Any) -> FieldUnits | None:
+    """The length converter of a document (None when it works in mm)."""
+    converter = FieldUnits("length", units_of_controller(controller))
     return None if converter.identity else converter
 
 

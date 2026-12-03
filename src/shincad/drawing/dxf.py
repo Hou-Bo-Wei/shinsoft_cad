@@ -20,6 +20,19 @@ _ANCHORS = {
 }
 
 
+def nearest_aci(color: str) -> int:
+    """The AutoCAD colour index closest to ``#rrggbb`` (indices 1..255)."""
+    from ezdxf.colors import DXF_DEFAULT_COLORS
+
+    r, g, b = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+
+    def distance(index: int) -> int:
+        rgb = DXF_DEFAULT_COLORS[index]
+        return (r - (rgb >> 16 & 255)) ** 2 + (g - (rgb >> 8 & 255)) ** 2 + (b - (rgb & 255)) ** 2
+
+    return min(range(1, 256), key=distance)
+
+
 def _weight(width: float) -> int:
     target = width * 100.0
     return min(_LINEWEIGHTS, key=lambda w: abs(w - target))
@@ -58,6 +71,26 @@ def _add_dimension(msp: Any, entity: DimEntity) -> None:
         mtext.dxf.width = max(abs(end[0] - place[0]), 1.0)
 
 
+def _add_image(doc: Any, msp: Any, prim: Prim, render: SheetRender, folder: Path) -> None:
+    """An IMAGE entity for a sheet-format picture; the file is written next to the DXF (``<name>_<key>.<ext>``)."""
+    from shincad.drawing.sheet_format import image_pixel_size
+
+    entry = render.images.get(prim.text)
+    if entry is None:
+        return
+    data, name = entry
+    size = image_pixel_size(data)
+    if size is None:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    suffix = Path(name).suffix.lower() or ".png"
+    file_name = f"logo_{prim.text.replace(':', '_')}{suffix}"
+    (folder / file_name).write_bytes(data)
+    definition = doc.add_image_def(filename=file_name, size_in_pixel=size)
+    (x0, y0), (x1, y1) = prim.pts
+    msp.add_image(definition, insert=(x0, y0), size_in_units=(abs(x1 - x0), abs(y1 - y0)), rotation=0, dxfattribs={"layer": prim.layer})
+
+
 def write_dxf(render: SheetRender, path: str | Path) -> tuple[Path, dict[str, int]]:
     """Write the primitives of one rendered sheet; returns the file and the number of entities per layer."""
     import ezdxf
@@ -69,8 +102,17 @@ def write_dxf(render: SheetRender, path: str | Path) -> tuple[Path, dict[str, in
     doc.dimstyles.new(DIMSTYLE, dxfattribs=_DIMSTYLE)
     for name, (_label, color) in LAYERS.items():
         doc.layers.add(name, color=color)
+    for name, layer in render.layers.items():  # 圖層: the user's layers with their colour, line type and print flag
+        entry = doc.layers.add(name, color=nearest_aci(layer.get("color", "#000000")), linetype=_LINETYPES.get(layer.get("linetype", "continuous"), "CONTINUOUS"))
+        if not layer.get("print", True):
+            entry.dxf.plot = 0
+        if not layer.get("visible", True):
+            entry.off()
+    target = Path(path)
+    target_dir = target.parent
     msp = doc.modelspace()
     counts: dict[str, int] = {name: 0 for name in LAYERS}
+    counts.update({name: 0 for name in render.layers})
 
     def attribs(prim: Prim) -> dict[str, Any]:
         out: dict[str, Any] = {"layer": prim.layer, "lineweight": _weight(prim.width)}
@@ -98,6 +140,13 @@ def write_dxf(render: SheetRender, path: str | Path) -> tuple[Path, dict[str, in
         elif kind == "solid":
             a, b, c = prim.pts[:3]
             msp.add_solid([a, b, c, c], dxfattribs={"layer": prim.layer})
+        elif kind == "fill":  # 塗彩: one SOLID per triangle in the nearest grey of the AutoCAD palette
+            grey = 250 + min(5, int(sum(int(prim.text[i:i + 2], 16) for i in (1, 3, 5)) / 3 / 255 * 6))
+            for i in range(0, len(prim.pts) - 2, 3):
+                a, b, c = prim.pts[i:i + 3]
+                msp.add_solid([a, b, c, c], dxfattribs={"layer": prim.layer, "color": grey})
+        elif kind == "image":
+            _add_image(doc, msp, prim, render, target_dir)
         elif kind == "text":
             if not prim.text:
                 continue
@@ -106,7 +155,6 @@ def write_dxf(render: SheetRender, path: str | Path) -> tuple[Path, dict[str, in
         else:
             continue
         counts[prim.layer] = counts.get(prim.layer, 0) + 1
-    target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     doc.saveas(target)
     return target, counts

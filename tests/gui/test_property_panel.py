@@ -127,7 +127,7 @@ def test_sketch_feature_shows_summary_and_disabled_edit_button(setup):
     panel.edit_feature(sketch_id)
     summary = panel.field_widget("sketch")
     assert isinstance(summary, QLabel)
-    assert summary.text() == "平面：top；圖元 8 個；約束 4 個"
+    assert summary.text() == "平面：top；圖元 8 個；限制條件 4 個"
     assert not panel.edit_sketch_button.isHidden()
     assert not panel.edit_sketch_button.isEnabled()
     panel.set_field("__name__", "底板")

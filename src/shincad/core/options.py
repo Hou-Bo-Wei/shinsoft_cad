@@ -144,6 +144,8 @@ class SystemOptions:
     autosave_enabled: bool = True
     autosave_minutes: int = 10
     recent_max: int = 10
+    #: 大型組合件模式: an assembly with at least this many components opens lightweight (0 = never)
+    large_assembly_threshold: int = 100
     default_open_folder: str = ""
     default_save_folder: str = ""
     language: str = "zh-TW"
@@ -180,6 +182,7 @@ class SystemOptions:
         self.grid_spacing = _check_float("grid_spacing", self.grid_spacing, 0.001, 100000)
         self.autosave_minutes = _check_int("autosave_minutes", self.autosave_minutes, 1, 240)
         self.recent_max = _check_int("recent_max", self.recent_max, 0, 50)
+        self.large_assembly_threshold = _check_int("large_assembly_threshold", self.large_assembly_threshold, 0, 100000)
         self.default_open_folder = _check_folder("default_open_folder", self.default_open_folder)
         self.default_save_folder = _check_folder("default_save_folder", self.default_save_folder)
         if self.language != "zh-TW":

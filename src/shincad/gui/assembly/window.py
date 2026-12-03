@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from shincad.assembly import asm_features, nested
+from shincad.assembly import asm_configs, asm_features, lightweight, nested
 from shincad.assembly import poses as P
 from shincad.assembly.explode import explode_offsets
 from shincad.assembly.explode_commands import ANIMATION_FRAMES
@@ -34,11 +34,13 @@ from shincad.assembly.problem import component_shapes
 from shincad.assembly.routing_parts import BUILTIN_PARTS, ensure_builtin_parts
 from shincad.assembly.routing_solve import get_routing_result
 from shincad.core.options import start_path
+from shincad.gui import window_fit
 from shincad.gui import file_ui
 from shincad.gui.actions import make_action
 from shincad.gui.assembly import ai_context
 from shincad.gui.assembly.af_display import AfOverlay
 from shincad.gui.assembly.af_panel import MODE_TITLES, AfPanel
+from shincad.gui.assembly.am_ui import TopDownUi
 from shincad.gui.assembly.bom_panel import BomPanel
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.datums import ComponentDatumDisplay, DatumItem, component_items, datum_plane_pick, origin_pick
@@ -74,11 +76,12 @@ from shincad.gui.assembly.tree import (
 )
 from shincad.gui.assembly.wire_dialogs import WireDialog, WireLibraryDialog
 from shincad.gui.chat_panel import ChatPanel
-from shincad.gui.command_manager import CommandManager
+from shincad.gui.command_manager import CommandGroup, CommandManager
 from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.datum import PLANE_COLORS
 from shincad.gui.flyout_tree import FlyoutTree
 from shincad.gui.pick_scene import View
+from shincad.gui.scroll_stack import ScrollStack
 from shincad.gui.selection import Pick, SelectionModel
 from shincad.gui.task_pane import PANEL_WIDTH as TASK_PANE_WIDTH, TaskPane
 from shincad.gui import thumbnails
@@ -119,6 +122,7 @@ class AssemblyWindow(QMainWindow):
         super().__init__()
         self._settings = settings
         self.resize(1280, 800)
+        window_fit.install()  # opens inside the screen's available area (also dialogs)
         self.controller = AssemblyController(self)
         self.selection = SelectionModel(self)
         self.last_interferences: list = []
@@ -187,6 +191,8 @@ class AssemblyWindow(QMainWindow):
         self.viewport.setAcceptDrops(True)
         self.viewport.installEventFilter(self)
         self.task_pane.add_tab("設計庫", self.library_panel)
+        self.topdown = TopDownUi(self)  # Wave AM: SmartMates, new part, edit in context, 組態, large assemblies
+        self.task_pane.add_tab("組態", self.topdown.config_panel)
 
         self._build_layout()
         self._build_actions()
@@ -209,7 +215,7 @@ class AssemblyWindow(QMainWindow):
     # -- layout --------------------------------------------------------------------------------
 
     def _build_layout(self) -> None:
-        self.left_stack = QStackedWidget()
+        self.left_stack = ScrollStack()  # panels scroll; the window stays usable at 720 px height
         self.left_stack.addWidget(self.tree)
         self.left_stack.addWidget(self.mate_panel)
         self.left_stack.addWidget(self.route_panel)
@@ -277,6 +283,9 @@ class AssemblyWindow(QMainWindow):
         self.mass_action = action("質量屬性", "bom", "計算組合件的質量、質心與慣性矩（依各零件的材質）", self.show_mass_properties)
         self.bom_action = action("材料明細表", "bom", "顯示或隱藏材料明細表（頂層、縮排、僅零件；可匯出 CSV）", self.toggle_bom, checkable=True)
         self.motor_action = action("旋轉馬達", "motor", "為選取的圓柱面或圓形邊所屬的零組件加旋轉馬達", self.add_motor)
+        self.linear_motor_action = action(
+            "線性馬達", "linear_motor", "為選取的圓柱面（軸線）或直線邊所屬的零組件加線性馬達，沿著它平移", self.add_linear_motor
+        )
         self.motion_action = action("動作研究", "motion", "顯示或隱藏動作研究面板（播放馬達或結合的動畫）", self.toggle_motion, checkable=True)
         self.fit_action = action("縮放至適當大小", "fit_all", "把整個組合件放進視窗", self.viewport.fit_all, ["F"])
         self.exit_action = action("離開", "exit", "關閉這個組合件視窗", self.close)
@@ -316,6 +325,8 @@ class AssemblyWindow(QMainWindow):
         edit_menu = menus.addMenu("編輯")
         for item in (self.undo_action, self.redo_action, self.rebuild_action, self.delete_action):
             edit_menu.addAction(item)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.topdown.edit_part_action)
         view_menu = menus.addMenu("檢視")
         view_menu.addAction(self.fit_action)
         view_menu.addSeparator()
@@ -328,7 +339,10 @@ class AssemblyWindow(QMainWindow):
         view_menu.addSeparator()
         view_menu.addAction(self.task_pane_action)
         insert_menu = menus.addMenu("插入")
-        for item in (self.insert_action, self.mate_action, self.explode_action, self.motor_action):
+        for item in (
+            self.insert_action, self.topdown.new_part_action, self.mate_action, self.topdown.smart_action,
+            self.explode_action, self.motor_action,
+        ):
             insert_menu.addAction(item)
         insert_menu.addSeparator()
         for item in (
@@ -360,9 +374,11 @@ class AssemblyWindow(QMainWindow):
         evaluate_menu.addAction(self.collision_stop_action)
         evaluate_menu.addAction(self.bom_action)
         evaluate_menu.addAction(self.mass_action)
+        tools_menu.addAction(self.topdown.ext_refs_action)
         evaluate_menu.addSeparator()
         evaluate_menu.addAction(self.section_tools.action)
         evaluate_menu.addAction(self.section_tools.edit_action)
+        tools_menu.addAction(self.linear_motor_action)
         tools_menu.addAction(self.motion_action)
 
     def _build_command_manager(self) -> None:
@@ -370,31 +386,23 @@ class AssemblyWindow(QMainWindow):
         manager.add_tab(
             "組合件",
             [
-                self.insert_action,
-                self.mate_action,
+                CommandGroup(self.insert_action, self.topdown.new_part_action),
+                CommandGroup(self.mate_action, self.topdown.smart_action),
+                self.topdown.edit_part_action,
                 None,
-                self.explode_action,
-                self.explode_toggle_action,
-                self.explode_animate_action,
+                CommandGroup(self.explode_action, self.explode_toggle_action, self.explode_animate_action),
                 None,
-                self.move_action,
-                self.rotate_action,
-                self.collision_action,
-                self.collision_stop_action,
+                CommandGroup(self.move_action, self.rotate_action),
+                CommandGroup(self.collision_action, self.collision_stop_action),
                 None,
-                self.motor_action,
-                self.motion_action,
+                CommandGroup(self.motor_action, self.linear_motor_action, self.motion_action),
                 None,
-                self.interference_action,
-                self.bom_action,
-                self.mass_action,
+                CommandGroup(self.interference_action, self.bom_action, self.mass_action),
                 None,
-                self.cut_action,
-                self.hole_action,
-                self.pattern_linear_action,
-                self.pattern_circular_action,
-                self.pattern_feature_action,
-                self.mirror_action,
+                CommandGroup(self.cut_action, self.hole_action),
+                CommandGroup(
+                    self.pattern_linear_action, self.pattern_circular_action, self.pattern_feature_action, self.mirror_action
+                ),
                 self.fastener_action,
                 self.curve_action,
             ],
@@ -427,6 +435,11 @@ class AssemblyWindow(QMainWindow):
         self.tree.animate_explode_requested.connect(self.animate_explode)
         self.tree.edit_feature_requested.connect(self.edit_af_feature)
         self.tree.edit_pattern_requested.connect(self.edit_af_pattern)
+        self.tree.edit_context_requested.connect(self.topdown.edit_in_context)
+        self.tree.resolve_requested.connect(lambda cid: self.topdown.resolve([cid]))
+        self.tree.new_part_requested.connect(lambda: self.topdown.insert_new_part())
+        self.tree.ext_refs_requested.connect(self.topdown.show_external_references)
+        self.picker.on_smart_drop = self.topdown.on_smart_drop
         self.af_panel.finished.connect(self._af_finished)
         self.af_panel.preview_changed.connect(self.af_overlay.set_tool)
         self.explode_panel.finished.connect(self._explode_finished)
@@ -447,6 +460,7 @@ class AssemblyWindow(QMainWindow):
         self.picker.handle_end = self._handle_end
         self.picker.offset_of = self._offset_of
         self.motion_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
+        self.motion_panel.export_requested.connect(self.export_animation)
         self.bom_panel.message.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.picker.on_drag_collision = self._drag_collision
         self.motion_panel.running_changed.connect(self._motion_running)
@@ -501,22 +515,31 @@ class AssemblyWindow(QMainWindow):
     def refresh(self) -> None:
         """Redraw after a document change: components, picking, titles and the enabled commands."""
         assembly = self.controller.assembly
-        shapes, _errors = component_shapes(assembly)
+        document = self.controller.document
+        needed = lightweight.shapes_needed(document, assembly)  # 輕量化: only the components the mates touch are loaded
+        shapes, _errors = component_shapes(assembly, only=needed)
+        meshes = None
+        if needed is not None:
+            meshes = {cid: m for cid, m in lightweight.display_meshes(document).items() if shapes.get(cid) is None and m is not None}
         poses = nested.stored_poses(assembly)
         had = bool(self.display.drawn())
         self.display.clear_overlaps()
         self._refreshing = True
         try:
             # assembly features cut what is drawn (not what is picked: mates keep the part's own faces)
-            self.display.sync(self._drawn_shapes(assembly, shapes, poses), poses)
+            self.display.sync(self._drawn_shapes(assembly, shapes, poses), poses, meshes)
+            self.display.set_looks(asm_configs.display_effective(assembly))  # 顯示狀態
             self._sync_explode(render=False)
         finally:
             self._refreshing = False
         self._sync_route_visibility()
         self._sync_datums(shapes)
         self.af_overlay.sync_curves(assembly, {p.key for p in self.selection.items() if p.kind == "curve"})
-        self._refresh_picking(shapes)
-        self.routing_display.sync(assembly, get_routing_result(self.controller.document))
+        self._refresh_picking(shapes, meshes)
+        if lightweight.is_lightweight(self.controller.document) and assembly.routing.is_empty():
+            self.routing_display.clear()  # looking for routing points would open every part file
+        else:
+            self.routing_display.sync(assembly, get_routing_result(self.controller.document))
         if self._fit_next and self.display.drawn():
             self.viewport.scene.reset_camera_iso()
             self._fit_next = False
@@ -524,6 +547,7 @@ class AssemblyWindow(QMainWindow):
             self.viewport.scene.reset_camera_iso()
         self.viewport.render()
         self._refresh_state()
+        self.topdown.notify_contexts()
 
     @staticmethod
     def _drawn_shapes(assembly, shapes: dict, poses: dict) -> dict:  # type: ignore[no-untyped-def]
@@ -553,13 +577,17 @@ class AssemblyWindow(QMainWindow):
         self.routing_display.set_hidden(exploded)
         return exploded
 
-    def _refresh_picking(self, shapes: dict | None = None) -> None:
-        """Rebuild what can be clicked from the poses as drawn (explosion included)."""
+    def _refresh_picking(self, shapes: dict | None = None, meshes: dict | None = None) -> None:
+        """Rebuild what can be clicked from the poses as drawn (explosion included); hidden components cannot be clicked."""
         if shapes is None:
-            shapes, _ = component_shapes(self.controller.assembly)
+            shapes, _ = component_shapes(self.controller.assembly, only=lightweight.shapes_needed(self.controller.document, self.controller.assembly))
         items, shown = self._world_datum_items(shapes)
         curves = {Pick("curve", key=c.id): np.array(c.polyline(), dtype=float) for c in self.controller.assembly.curves}
-        self.picker.refresh(shapes, self.display.shown_poses(), items, shown, curves)
+        hidden = self.display.hidden_ids()
+        self.picker.refresh(
+            {cid: s for cid, s in shapes.items() if cid not in hidden}, self.display.shown_poses(), items, shown, curves,
+            {cid: m for cid, m in (meshes or {}).items() if cid not in hidden},
+        )
 
     # -- reference geometry ------------------------------------------------------------------------------
 
@@ -893,6 +921,10 @@ class AssemblyWindow(QMainWindow):
 
     def _selection_changed(self) -> None:
         picks = self.selection.items()
+        if self._busy_forms():  # a form needs faces and edges: a picked lightweight component is loaded in full
+            for pick in picks:
+                if self.topdown.resolve_for_pick(pick):
+                    return
         topology = [p for p in picks if p.kind in ("face", "edge", "vertex")]
         datums = [p for p in picks if p.kind in ("datum_plane", "origin", "ref_plane", "ref_axis", "curve")]
         if datums and (key := self._tree_key_of(datums[-1])) is not None:
@@ -1500,19 +1532,34 @@ class AssemblyWindow(QMainWindow):
             self.bom_panel.refresh()
 
     def add_motor(self) -> bool:
-        """旋轉馬達: the selected cylindrical face or circular edge becomes the axis of a motor."""
+        return self._add_motor("rotary")
+
+    def _add_motor(self, kind: str) -> bool:
+        """旋轉馬達 / 線性馬達: the selected cylindrical face, circular edge (or, for linear, straight edge) gives the axis."""
         for pick in self.selection.items():
             if pick.kind in ("face", "edge"):
-                result = self.controller.execute(
-                    "motor_add", {"component_id": pick.key, "axis": {"kind": pick.kind, "index": pick.index}}
-                )
+                params = {"component_id": pick.key, "axis": {"kind": pick.kind, "index": pick.index}}
+                if kind == "linear":
+                    params.update(kind="linear", speed=20.0, start=0.0, end=100.0)
+                result = self.controller.execute("motor_add", params)
                 if result.ok:
                     self.motion_action.setChecked(True)
                     self.toggle_motion()
                     self.motion_panel.select_driver("motor", result.data["motor_id"])
                 return result.ok
-        self.statusBar().showMessage("請先在圖形區選取馬達要繞的圓柱面或圓形邊", 6000)
+        what = "圓柱面或直線邊" if kind == "linear" else "圓柱面或圓形邊"
+        self.statusBar().showMessage(f"請先在圖形區選取馬達要{'沿著' if kind == 'linear' else '繞'}的{what}", 6000)
         return False
+
+    def add_linear_motor(self) -> bool:
+        return self._add_motor("linear")
+
+    def export_animation(self) -> None:
+        """匯出動畫: PNG sequence / GIF of one run of the 動作研究 panel."""
+        from shincad.gui.assembly.motion_export import MotionExportDialog
+
+        dialog = MotionExportDialog(self.motion_panel, self)
+        dialog.exec()
 
     def toggle_motion(self) -> None:
         visible = self.motion_action.isChecked()

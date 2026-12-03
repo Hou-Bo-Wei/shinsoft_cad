@@ -57,31 +57,77 @@ class AssemblyDisplay:
 
     # -- content -----------------------------------------------------------------------------
 
-    def sync(self, shapes: dict[str, cadquery.Shape | None], poses: dict[str, np.ndarray]) -> bool:
+    def sync(
+        self, shapes: dict[str, cadquery.Shape | None], poses: dict[str, np.ndarray],
+        meshes: "dict[str, tuple[np.ndarray, np.ndarray] | None] | None" = None,
+    ) -> bool:
         """Show exactly the components in ``shapes`` (``None`` = nothing to draw) at ``poses``.
 
-        Returns True when the set of drawn components or one of their shapes changed.
+        ``meshes`` (輕量化) are cached triangles drawn for the components that have no shape loaded; a component with
+        a shape is drawn from the shape. Returns True when the set of drawn components or one of their shapes changed.
         """
         changed = False
+        wanted: dict[str, object] = {cid: m for cid, m in (meshes or {}).items() if m is not None}
+        wanted.update({cid: shape for cid, shape in shapes.items() if shape is not None})
         for cid in list(self._items):
-            shape = shapes.get(cid)
-            if shape is None or self._items[cid][0] is not shape:
+            token = wanted.get(cid)
+            if token is None or self._items[cid][0] is not token:
                 _, surface, edges = self._items.pop(cid)
                 self.scene.remove_shape_actors(surface, edges)
                 changed = True
-        for cid, shape in shapes.items():
-            if shape is None or cid in self._items:
+        for cid, token in wanted.items():
+            if cid in self._items:
                 continue
             try:
-                surface, edges = self.scene.show_shape(shape, color=self._color_of(cid))
+                if isinstance(token, tuple):
+                    surface, edges = self._show_mesh(token, self._color_of(cid))
+                else:
+                    surface, edges = self.scene.show_shape(token, color=self._color_of(cid))
             except Exception:  # noqa: BLE001  (one bad part must not blank the whole assembly)
                 _logger.exception("could not display component %s", cid)
                 continue
-            self._items[cid] = (shape, surface, edges)
+            self._items[cid] = (token, surface, edges)
             changed = True
         self.set_poses(poses, render=False)
         self.scene.update_datum_size()
         return changed
+
+    def _show_mesh(self, mesh: "tuple[np.ndarray, np.ndarray]", color: tuple[float, float, float]):  # type: ignore[no-untyped-def]
+        """A component drawn from cached triangles (輕量化): the same surface and outline actors as a shape."""
+        from shincad.gui.scene import to_polydata
+
+        vertices, triangles = mesh
+        actor, normals = self.scene._add_surface(to_polydata(np.asarray(vertices, dtype=float), np.asarray(triangles, dtype=np.int64)), color, 0.4, 40)
+        edge_actor = self.scene._add_edges(normals, 1.2)
+        self.scene._apply_appearance()
+        self.scene.update_datum_size()
+        return actor, edge_actor
+
+    def is_mesh(self, cid: str) -> bool:
+        """True when ``cid`` is drawn from cached triangles (not loaded in full)."""
+        item = self._items.get(cid)
+        return item is not None and isinstance(item[0], tuple)
+
+    def set_looks(self, looks: dict[str, dict]) -> None:
+        """顯示狀態: per component ``{"hidden": bool, "color": "#RRGGBB" | None, "opacity": float | None}``."""
+        for cid, (_, surface, edges) in self._items.items():
+            look = looks.get(cid, {})
+            color = look.get("color")
+            if color:
+                self.scene.set_shape_color(surface, tuple(int(color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)))  # type: ignore[arg-type]
+            else:
+                self.scene.set_shape_color(surface, self._color_of(cid))
+            opacity = look.get("opacity")
+            self.scene._extra_looks[id(surface)] = (1.0 if opacity is None else float(opacity), None, None)
+        self.scene._apply_appearance()
+        for cid, (_, surface, edges) in self._items.items():
+            hidden = bool(looks.get(cid, {}).get("hidden"))
+            surface.SetVisibility(not hidden)
+            edges.SetVisibility(not hidden)
+        self._looks = {cid: dict(look) for cid, look in looks.items()}
+
+    def hidden_ids(self) -> set[str]:
+        return {cid for cid, look in getattr(self, "_looks", {}).items() if look.get("hidden")}
 
     def _color_of(self, cid: str) -> tuple[float, float, float]:
         if cid not in self._colors:
@@ -129,6 +175,9 @@ class AssemblyDisplay:
 
     def _center_of(self, cid: str) -> np.ndarray:
         shape = self._items[cid][0]
+        if isinstance(shape, tuple):  # cached triangles
+            vertices = np.asarray(shape[0], dtype=float)
+            return (vertices.min(axis=0) + vertices.max(axis=0)) / 2.0
         box = shape.BoundingBox()  # type: ignore[attr-defined]
         return np.array([box.center.x, box.center.y, box.center.z])
 

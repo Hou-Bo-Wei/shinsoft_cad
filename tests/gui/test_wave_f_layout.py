@@ -474,8 +474,8 @@ def test_evaluate_tab_measures_picks_and_reports_mass_properties(window, qapp):
     # Wave AG added the analysis tools behind 量測 and 質量屬性
     assert [a.text() for a in manager.actions_in("評估")][:2] == ["量測", "質量屬性"]
     assert [a.text() for a in manager.actions_in("評估")][2:] == [
-        "剖面視角", "拔模分析", "底切分析", "曲率", "斑馬紋", "厚度分析", "幾何檢查"
-    ]
+        "剖面視角", "拔模分析", "底切分析", "曲率", "斑馬紋", "厚度分析", "幾何檢查", "靜態應力分析"
+    ]  # Wave AN added the stress analysis
     shown = []
     window.evaluate.show_result = lambda title, text: shown.append((title, text))
     assert not window.evaluate.mass_properties_action.isEnabled()  # no solid yet

@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 
 from shincad.gui.highlight import HOVER_COLOR, SELECT_COLOR, HighlightLayer
-from shincad.gui.pick_scene import PickScene, View
+from shincad.gui.pick_scene import PickScene, View, section_cut_planes
 from shincad.gui.selection import Pick, SelectionModel
 from shincad.gui.viewport import ViewportWidget
 
@@ -31,6 +31,7 @@ class ModelPicker(QObject):
         self.selection = selection
         self.sync = sync
         self.scene = PickScene()
+        self.scene.cut_provider = self._section_planes  # what a 剖面視角 cuts away cannot be picked
         self.enabled = True
         #: While set, a left click on a face calls ``point_placer(face_index, world_point)``
         #: instead of changing the selection (hole placement).
@@ -58,6 +59,9 @@ class ModelPicker(QObject):
         selection.changed.connect(self._update_selection_layer)
 
     # -- scene content -----------------------------------------------------------------
+
+    def _section_planes(self) -> list:
+        return section_cut_planes(self.viewport)
 
     def refresh(self) -> None:
         """Rebuild the pickable content from the part and what is currently drawn."""

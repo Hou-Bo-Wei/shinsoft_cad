@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 __all__ = ["register_commands"]
 
-_FIELDS = ("density", "elastic_modulus", "poisson_ratio", "color", "category")
+_FIELDS = ("density", "elastic_modulus", "poisson_ratio", "color", "category", "yield_strength")
 
 
 def _part(document: "Document", part_id: str):  # type: ignore[no-untyped-def]
@@ -65,7 +65,7 @@ def _specs() -> list[CommandSpec]:
             description=(
                 "指定零件的材質（質量屬性與預設顯示顏色依它而定）。name 是材質庫的名稱（例如「鋁合金 6061」「鋼 AISI 1020」"
                 "「不鏽鋼 304」「ABS」「黃銅」「銅」）；name 給空字串＝取消材質。要用庫裡沒有的材質，連同 density（kg/m³）"
-                "一起給（可再給 elastic_modulus GPa、poisson_ratio、color、category）。"
+                "一起給（可再給 elastic_modulus GPa、poisson_ratio、yield_strength MPa、color、category）。"
             ),
             label="指定材質",
             schema={
@@ -76,6 +76,7 @@ def _specs() -> list[CommandSpec]:
                     "density": {"type": "number", "exclusiveMinimum": 0, "description": "自訂材質的密度（kg/m³）"},
                     "elastic_modulus": {"type": "number", "minimum": 0, "description": "彈性係數（GPa）"},
                     "poisson_ratio": {"type": "number", "minimum": 0, "exclusiveMaximum": 0.5, "description": "浦松比"},
+                    "yield_strength": {"type": "number", "minimum": 0, "description": "降伏強度（MPa；應力分析的安全係數用）"},
                     "color": {"type": "string", "description": "顯示顏色 #RRGGBB"},
                     "category": {"type": "string", "description": "材質分類（例如 金屬、塑膠）"},
                 },

@@ -548,7 +548,9 @@ def test_registry_has_only_builtin_types_after_all_tests():
     assert wave_aj <= set(features._REGISTRY)
     wave_ai = {"wrap", "split_line", "scale", "flex"}  # wrap, split line, scale, flex
     assert wave_ai <= set(features._REGISTRY)
-    assert set(features._REGISTRY) - wave_u - wave_ab - wave_ac - wave_ad - wave_ae - wave_aj - wave_ai == {
+    wave_am = {"mate_reference"}  # mate references on a part (assembly SmartMates)
+    assert wave_am <= set(features._REGISTRY)
+    assert set(features._REGISTRY) - wave_u - wave_ab - wave_ac - wave_ad - wave_ae - wave_aj - wave_ai - wave_am == {
         "box", "cylinder", "sketch", "extrude", "revolve", "ref_plane", "ref_axis",
         "fillet", "chamfer", "hole", "shell", "draft",
         "linear_pattern", "circular_pattern", "mirror", "sweep", "loft", "cpoint", "rpoint",

@@ -133,9 +133,9 @@ class DrawingController(QObject):
         except Exception:  # noqa: BLE001  (a label must never break the tree)
             return dim, ""
 
-    def render(self, sheet_id: str | None = None):  # type: ignore[no-untyped-def]
+    def render(self, sheet_id: str | None = None, *, edit_format: bool = False):  # type: ignore[no-untyped-def]
         with self.busy.guard():
-            return render_sheet(self.document, sheet_id)  # the document: its 文件屬性 style the dimensions
+            return render_sheet(self.document, sheet_id, edit_format=edit_format)  # the document: its 文件屬性 style the dimensions
 
     # -- commands ------------------------------------------------------------------------------------
 

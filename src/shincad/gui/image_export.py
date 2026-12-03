@@ -15,7 +15,7 @@ import numpy as np
 from vtkmodules.util import numpy_support
 
 from shincad.gui import vtk_api as vtk
-from shincad.gui.scene import Scene
+from shincad.gui.scene import Scene, add_light_kit
 
 __all__ = ["BACKGROUNDS", "MAX_SIZE", "ImageOptions", "render_image", "render_image_array"]
 
@@ -55,16 +55,19 @@ def _live_aspect(scene: Scene) -> float:
     return width / height if width > 0 and height > 0 else 4.0 / 3.0
 
 
-def render_image_array(scene: Scene, options: ImageOptions, extra_actors=()) -> np.ndarray:  # type: ignore[no-untyped-def]
+def render_image_array(scene: Scene, options: ImageOptions, extra_actors=(), extra_props=()) -> np.ndarray:  # type: ignore[no-untyped-def]
     """The picture as an (height, width, 4) uint8 RGBA array, top row first."""
     options = options.validated()
     factor = options.antialias
     transparent = options.background == "transparent"
     renderer = vtk.vtkRenderer()
+    add_light_kit(renderer)  # the same lighting as the live view
     for actor in [*scene.export_actors(), *extra_actors]:
         copy = vtk.vtkActor()
         copy.ShallowCopy(actor)
         renderer.AddActor(copy)
+    for prop in extra_props:  # props that cannot be copied as a vtkActor (scalar bars, billboard text) are shared
+        renderer.AddViewProp(prop)
     if options.background == "current":
         renderer.SetBackground(scene.renderer.GetBackground())
         renderer.SetBackground2(scene.renderer.GetBackground2())

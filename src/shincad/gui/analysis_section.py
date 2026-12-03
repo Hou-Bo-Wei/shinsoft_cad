@@ -240,14 +240,19 @@ class SectionView(QObject):
                 props.SetLighting(False)
             else:
                 props.SetColor(*color)
-                props.SetAmbient(0.55)
-                props.SetDiffuse(0.55)
+                # a flat tone: the cap polygons carry no normals, so lit shading smears across the cut face
+                props.SetAmbient(0.85)
+                props.SetDiffuse(0.0)
                 props.SetSpecular(0.0)
             actor.SetPickable(False)
             actor.SetUseBounds(0)
             self.scene.renderer.AddActor(actor)
             self._cap_actors.append(actor)
             self._cap_owner.append((index, id(source)))
+
+    def export_actors(self) -> list:
+        """The cap actors (what 另存影像 adds to the model: the clipped model alone would look hollow)."""
+        return list(self._cap_actors)
 
     @property
     def cap_actor_count(self) -> int:

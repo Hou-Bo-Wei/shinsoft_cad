@@ -13,7 +13,6 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -33,6 +32,8 @@ from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.datums import component_of_pick, split_key
 from shincad.gui.icons import icon
 from shincad.gui.selection import Pick, SelectionModel
+from shincad.gui.unit_spin import UnitLabel, UnitSpinBox
+from shincad.gui.units_ui import units_of_controller
 
 DEFAULT_DISTANCE = 50.0
 DEFAULT_SPACING = 20.0
@@ -117,14 +118,14 @@ class ExplodePanel(QWidget):
         self.reverse_check = QCheckBox("反向")
         layout.addWidget(self.reverse_check)
         row = QHBoxLayout()
-        row.addWidget(QLabel("爆炸距離（mm）"))
+        row.addWidget(UnitLabel("爆炸距離（mm）", self._units))
         self.distance_spin = self._spin(DEFAULT_DISTANCE)
         row.addWidget(self.distance_spin, 1)
         layout.addLayout(row)
         self.auto_check = QCheckBox("自動間隔零組件")
         layout.addWidget(self.auto_check)
         spacing_row = QHBoxLayout()
-        self.spacing_label = QLabel("間距（mm）")
+        self.spacing_label = UnitLabel("間距（mm）", self._units)
         spacing_row.addWidget(self.spacing_label)
         self.spacing_spin = self._spin(DEFAULT_SPACING)
         spacing_row.addWidget(self.spacing_spin, 1)
@@ -159,9 +160,11 @@ class ExplodePanel(QWidget):
         controller.changed.connect(self._document_changed)
         self._update_controls()
 
-    @staticmethod
-    def _spin(value: float) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
+    def _units(self):  # type: ignore[no-untyped-def]
+        return units_of_controller(self.controller)
+
+    def _spin(self, value: float) -> UnitSpinBox:
+        spin = UnitSpinBox("length", self._units)
         spin.setRange(-100000.0, 100000.0)
         spin.setDecimals(2)
         spin.setSingleStep(5.0)

@@ -60,7 +60,7 @@ class MotionStudy:
     # -- drivers ---------------------------------------------------------------------------------
 
     def drive_motor(self, motor: Motor) -> None:
-        """The motor turns its component about its axis; value 0 is the current position."""
+        """The motor turns (rotary) or slides (linear) its component along its axis; value 0 is the current position."""
         index = self.problem.index.get(motor.component)
         if index is None:
             raise MotionError("馬達所屬的零組件已被抑制或不存在")
@@ -68,27 +68,38 @@ class MotionStudy:
             entity = entity_from_ref(motor.axis, self.problem.shapes.get(motor.component))
         except MateReferenceError as exc:
             raise MotionError(str(exc)) from None
+        linear = motor.kind == "linear"
         if entity is None or entity.kind != "line":
-            raise MotionError("馬達的旋轉軸必須是圓柱面或圓形邊的軸線")
+            raise MotionError("線性馬達的方向必須是圓柱面的軸線或直線邊" if linear else "馬達的旋轉軸必須是圓柱面或圓形邊的軸線")
         body = self.problem.bodies[index]
         if body.fixed:
             raise MotionError("固定的零組件不能裝馬達")
         axis_local = entity.direction
         assert axis_local is not None
-        u_local = _perpendicular(axis_local)
         rot0 = self._poses[index][:3, :3]
         axis_world = rot0 @ axis_local
-        e1 = rot0 @ u_local
-        e2 = np.cross(axis_world, e1)
+        if linear:
+            point_local = np.asarray(entity.point, dtype=float)
+            start_point = (self._poses[index] @ np.append(point_local, 1.0))[:3]
 
-        def residual(poses) -> np.ndarray:  # noqa: ANN001
-            theta = math.radians(self._driver_value)
-            target = math.cos(theta) * e1 + math.sin(theta) * e2
-            return poses[index][:3, :3] @ u_local - target
+            def residual(poses) -> np.ndarray:  # noqa: ANN001
+                point = (poses[index] @ np.append(point_local, 1.0))[:3]
+                return np.array([float(axis_world @ (point - start_point)) - self._driver_value])
 
-        self._extras = [residual]
+            self._extras = [residual]
+        else:
+            u_local = _perpendicular(axis_local)
+            e1 = rot0 @ u_local
+            e2 = np.cross(axis_world, e1)
+
+            def residual(poses) -> np.ndarray:  # noqa: ANN001
+                theta = math.radians(self._driver_value)
+                target = math.cos(theta) * e1 + math.sin(theta) * e2
+                return poses[index][:3, :3] @ u_local - target
+
+            self._extras = [residual]
         self._mate = None
-        self.driver = "motor"
+        self.driver = "linear" if linear else "motor"
         self._driver_value = 0.0
 
     def drive_mate(self, mate_id: str) -> None:

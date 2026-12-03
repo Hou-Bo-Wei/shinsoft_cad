@@ -9,7 +9,6 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -34,6 +33,8 @@ from shincad.gui.assembly.datums import split_key
 from shincad.gui.assembly.tree import MATE_ICONS
 from shincad.gui.icons import icon
 from shincad.gui.selection import Pick, SelectionModel
+from shincad.gui.unit_spin import UnitLabel, UnitSpinBox
+from shincad.gui.units_ui import units_of_controller
 
 DEFAULT_DISTANCE = 10.0
 DEFAULT_ANGLE = 90.0
@@ -154,8 +155,8 @@ class MatePanel(QWidget):
         self.value_row = QWidget()
         value_layout = QHBoxLayout(self.value_row)
         value_layout.setContentsMargins(0, 0, 0, 0)
-        self.value_label = QLabel("距離")
-        self.value_spin = QDoubleSpinBox()
+        self.value_label = UnitLabel("距離", self._units)
+        self.value_spin = UnitSpinBox("length", self._units)  # shows the document's units, value() stays mm / degrees
         self.value_spin.setRange(-100000.0, 100000.0)
         self.value_spin.setDecimals(3)
         self.value_spin.setSingleStep(1.0)
@@ -167,8 +168,8 @@ class MatePanel(QWidget):
         self.limit_row = QWidget()
         limit_layout = QHBoxLayout(self.limit_row)
         limit_layout.setContentsMargins(0, 0, 0, 0)
-        self.limit_min_spin = QDoubleSpinBox()
-        self.limit_max_spin = QDoubleSpinBox()
+        self.limit_min_spin = UnitSpinBox("length", self._units)
+        self.limit_max_spin = UnitSpinBox("length", self._units)
         for label, spin in (("最小", self.limit_min_spin), ("最大", self.limit_max_spin)):
             spin.setRange(-100000.0, 100000.0)
             spin.setDecimals(3)
@@ -525,6 +526,9 @@ class MatePanel(QWidget):
         if not self._busy:
             self._preview()
 
+    def _units(self):  # type: ignore[no-untyped-def]
+        return units_of_controller(self.controller)
+
     def _update_options(self) -> None:
         mate_type = self._type
         coupling = mate_type in COUPLING_TYPES
@@ -541,8 +545,11 @@ class MatePanel(QWidget):
         self.limit_min_spin.setRange(-limit, limit)
         self.limit_max_spin.setRange(-limit, limit)
         self.align_row.setVisible(mate_type not in (None, *_NO_ALIGNMENT))
+        kind = "angle" if mate_type == "angle" else None if mate_type == "gear" else "length"
+        for spin in (self.value_spin, self.limit_min_spin, self.limit_max_spin):
+            spin.set_kind(kind)
         if mate_type in _VALUE_LABELS:
-            self.value_label.setText(_VALUE_LABELS[mate_type])
+            self.value_label.set_template(_VALUE_LABELS[mate_type])
         self.ok_button.setEnabled(self.mode == "edit" or (self._type is not None and self._count_ok(self._type)))
 
     def _candidate(self) -> Mate | None:

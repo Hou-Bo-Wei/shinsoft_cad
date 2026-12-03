@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QCursor, QGuiApplication
+from PySide6.QtGui import QAction, QCursor, QFontMetrics, QGuiApplication
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QToolButton, QVBoxLayout
 
 from shincad.core.options import CONTEXTS
@@ -12,6 +12,8 @@ __all__ = ["SToolbar"]
 
 COLUMNS = 5
 BUTTON_SIZE = QSize(66, 58)
+#: The buttons widen to the longest command name (never cut it); this caps the width.
+MAX_BUTTON_WIDTH = 132
 
 
 class SToolbar(QFrame):
@@ -48,17 +50,20 @@ class SToolbar(QFrame):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.buttons = {}
+        font = self.font()
+        font.setPointSizeF(max(7.0, font.pointSizeF() - 1.0))
+        widest = max((QFontMetrics(font).horizontalAdvance(action.text().replace("&", "")) for _, action in items), default=0)
+        width = min(max(BUTTON_SIZE.width(), widest + 14), MAX_BUTTON_WIDTH)
         for index, (action_id, action) in enumerate(items):
             button = QToolButton(self)
             button.setObjectName(f"s_{action_id}")
             button.setDefaultAction(action)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             button.setIconSize(QSize(28, 28))
-            button.setFixedSize(BUTTON_SIZE)
+            button.setFixedSize(width, BUTTON_SIZE.height())
             button.setAutoRaise(True)
-            font = button.font()
-            font.setPointSizeF(max(7.0, font.pointSizeF() - 1.0))
             button.setFont(font)
+            button.setToolTip(action.toolTip() or action.text().replace("&", ""))
             button.clicked.connect(lambda _checked=False, i=action_id: self._picked(i))
             self._grid.addWidget(button, index // COLUMNS, index % COLUMNS)
             self.buttons[action_id] = button

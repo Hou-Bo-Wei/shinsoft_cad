@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from shincad.assembly import poses as P
+from shincad.assembly.keyframes import PROFILES, MotionTimeline
 from shincad.assembly.routing_model import Routing
 
 __all__ = [
@@ -330,9 +331,13 @@ class Motor:
     axis: MateRef
     #: degrees per second
     speed: float = 60.0
-    #: angle range in degrees; the animation runs start -> end (and stops, or loops)
+    #: angle range in degrees (mm for a linear motor); the animation runs start -> end (and stops, or loops)
     start: float = 0.0
     end: float = 360.0
+    #: "rotary" (speed in degrees/s about the axis) or "linear" (speed in mm/s along the axis)
+    kind: str = "rotary"
+    #: how the distance is covered in time: see ``keyframes.PROFILES``
+    profile: str = "constant"
 
     @property
     def component(self) -> str:
@@ -340,7 +345,7 @@ class Motor:
         return self.axis.component
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "axis": self.axis.to_dict(),
@@ -348,6 +353,11 @@ class Motor:
             "start": self.start,
             "end": self.end,
         }
+        if self.kind != "rotary":
+            data["kind"] = self.kind
+        if self.profile != "constant":
+            data["profile"] = self.profile
+        return data
 
     @classmethod
     def from_dict(cls, d: Any) -> "Motor":
@@ -366,7 +376,15 @@ class Motor:
             speed=float(d.get("speed", 60.0)),
             start=float(d.get("start", 0.0)),
             end=float(d.get("end", 360.0)),
+            kind=_choice(d.get("kind", "rotary"), ("rotary", "linear"), "馬達種類"),
+            profile=_choice(d.get("profile", "constant"), tuple(PROFILES), "馬達速度曲線"),
         )
+
+
+def _choice(value: Any, allowed: tuple[str, ...], what: str) -> str:
+    if value not in allowed:
+        raise ValueError(f"{what}必須是 {'、'.join(allowed)} 之一，收到 {value!r}")
+    return value
 
 
 def _check_direction(direction: Any) -> dict[str, Any]:
@@ -608,6 +626,12 @@ class Assembly:
     features: list[AsmFeature] = field(default_factory=list)
     #: 零組件複製排列 and 鏡射; stored only when there are some.
     patterns: list[ComponentPattern] = field(default_factory=list)
+    #: 組態 of the assembly itself (see ``asm_configs``): raw dict, stored only when the assembly has more than one.
+    configs: dict[str, Any] = field(default_factory=dict)
+    #: 顯示狀態 (see ``asm_configs``): raw dict, stored only when the assembly has more than the default one.
+    display_states: dict[str, Any] = field(default_factory=dict)
+    #: 動作研究 keyframes (stored only when there are some); see ``assembly/keyframes.py``.
+    timeline: MotionTimeline = field(default_factory=MotionTimeline)
 
     def feature(self, feature_id: str) -> AsmFeature:
         for f in self.features:
@@ -661,6 +685,12 @@ class Assembly:
             data["features"] = [f.to_dict() for f in self.features]
         if self.patterns:
             data["patterns"] = [p.to_dict() for p in self.patterns]
+        if self.configs:
+            data["configs"] = copy.deepcopy(self.configs)
+        if self.display_states:
+            data["display_states"] = copy.deepcopy(self.display_states)
+        if not self.timeline.is_empty():
+            data["motion"] = self.timeline.to_dict()
         return data
 
     @classmethod
@@ -691,6 +721,12 @@ class Assembly:
             if not isinstance(raw, list):
                 raise ValueError(f"組合件的 {key} 必須是清單")
             target.extend(parser(item) for item in raw)
+        for key in ("configs", "display_states"):
+            raw = d.get(key, {})
+            if not isinstance(raw, dict):
+                raise ValueError(f"組合件的 {key} 必須是物件")
+            setattr(out, key, copy.deepcopy(raw))
+        out.timeline = MotionTimeline.from_dict(d.get("motion"))
         ids = [
             x.id
             for x in (

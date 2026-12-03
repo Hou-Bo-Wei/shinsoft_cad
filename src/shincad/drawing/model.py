@@ -57,8 +57,10 @@ _ORIENTATION_FRAMES = {
     "bottom": ((0.0, 0.0, -1.0), (0.0, -1.0, 0.0)),
     "iso": ((1.0, -1.0, 1.0), (0.0, 0.0, 1.0)),
 }
-DISPLAY_MODES = ("hidden_removed", "hidden_dashed", "wireframe")
-DISPLAY_LABELS = {"hidden_removed": "移除隱藏線", "hidden_dashed": "隱藏線可見", "wireframe": "線架構"}
+DISPLAY_MODES = ("hidden_removed", "hidden_dashed", "wireframe", "shaded")
+DISPLAY_LABELS = {"hidden_removed": "移除隱藏線", "hidden_dashed": "隱藏線可見", "wireframe": "線架構", "shaded": "帶邊線塗彩"}
+TANGENT_STYLES = ("visible", "dashed", "removed")
+TANGENT_LABELS = {"visible": "實線顯示", "dashed": "虛線顯示", "removed": "移除"}
 DIM_TYPES = ("horizontal", "vertical", "aligned", "diameter", "radius", "angle")
 DIM_LABELS = {
     "horizontal": "水平", "vertical": "垂直", "aligned": "對齊", "diameter": "直徑", "radius": "半徑", "angle": "角度",

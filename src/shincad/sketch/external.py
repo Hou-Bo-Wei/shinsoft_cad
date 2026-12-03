@@ -61,7 +61,7 @@ _PLANE_LABELS = {"top": "上視基準面", "front": "前視基準面", "right": 
 
 SOURCE_TYPES = (
     "origin", "datum_plane", "ref_plane", "datum_axis", "ref_axis", "edge", "vertex", "edge_center", "sketch_entity",
-    "equation", "section",
+    "equation", "section", "asm_ref",
 )
 
 
@@ -89,6 +89,8 @@ class ExternalEnv:
     ref_plane: Callable[[str], tuple[str, refs.PlaneFrame]] = field(default_factory=lambda: _missing("基準面特徵"))
     ref_axis: Callable[[str], tuple[str, Vec3, Vec3]] = field(default_factory=lambda: _missing("基準軸特徵"))
     sketch: Callable[[str], tuple[str, Sketch]] = field(default_factory=lambda: _missing("草圖特徵"))
+    #: In-context editing (Wave AM): an object with ``items(plane)`` listing other components' geometry as pickable items.
+    context: Any = None
 
 
 # -- helpers ---------------------------------------------------------------------------------------
@@ -276,6 +278,10 @@ def describe_source(source: dict, env: ExternalEnv | None = None) -> str:
         except ExternalReferenceError:
             name = None
         return f"草圖「{name or source.get('feature')}」的圖元 {source.get('entity')}"
+    if kind == "asm_ref":
+        from shincad.sketch.asm_ref import describe
+
+        return describe(source)
     return {
         "edge": "模型邊線", "vertex": "模型頂點", "edge_center": "圓形邊線的圓心", "equation": "方程式曲線", "section": "交叉曲線",
     }.get(str(kind), "外部參考")
@@ -324,6 +330,10 @@ def resolve_source(source: dict, plane: SketchPlane, env: ExternalEnv) -> Geomet
             from shincad.sketch.intersect import resolve_section
 
             return resolve_section(source, plane, env)
+        if kind == "asm_ref":
+            from shincad.sketch.asm_ref import resolve_asm_ref
+
+            return resolve_asm_ref(source, plane)
     except ExternalReferenceError:
         raise
     except (KernelError, SketchError, TypeError, ValueError, KeyError, IndexError) as exc:
@@ -588,6 +598,9 @@ def collect_items(plane: SketchPlane, env: ExternalEnv, listing: ModelListing | 
                 centre = other.get(entity.center)  # type: ignore[union-attr]
                 centre_source = {"type": "sketch_entity", "feature": feature_id, "entity": centre.id}
                 add_point(f"sk_{feature_id}_{centre.id}", label, geometry[1], lambda s=centre_source: dict(s))
+    if env.context is not None:  # other components of the assembly the part is being edited in
+        for item in env.context.items(plane):
+            (points if item.kind == "point" else curves).append(item)
     return [*points, *curves]
 
 

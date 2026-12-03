@@ -23,6 +23,7 @@ from shincad.assembly.explode_commands import register_explode_commands
 from shincad.assembly.wave_af_commands import register_wave_af_commands
 from shincad.assembly.wave_y_commands import register_wave_y_commands
 from shincad.assembly.library import library
+from shincad.assembly.keyframes import PROFILES
 from shincad.assembly.model import (
     LIMIT_TYPES,
     MATE_LABELS,
@@ -214,7 +215,12 @@ def _cmd_component_insert(document: "Document", params: dict) -> dict:
     assembly.components.append(component)
     _commit(document, assembly)
     _solved(document)
-    return {"component_id": component.id, "name": component.name, "fixed": component.fixed}
+    data = {"component_id": component.id, "name": component.name, "fixed": component.fixed}
+    if params.get("auto_mate"):
+        from shincad.assembly.smart_mates import auto_mate_component
+
+        data["auto_mates"] = auto_mate_component(document, component.id)
+    return data
 
 
 def _cmd_component_move(document: "Document", params: dict) -> dict:
@@ -258,6 +264,9 @@ def _cmd_component_delete(document: "Document", params: dict) -> dict:
     gone_mates = [m for m in assembly.mates if {nested.top_id(c) for c in m.components()} & set(removed)]
     assembly.mates = [m for m in assembly.mates if m not in gone_mates]
     assembly.motors = [m for m in assembly.motors if m.component not in removed]
+    for key in assembly.timeline.keys:  # a deleted component leaves the 動作研究 keyframes too
+        for gone in removed:
+            key.poses.pop(gone, None)
     for gone in removed:
         _forget_component(assembly, gone)
     drop_component(assembly)
@@ -355,7 +364,7 @@ def _cmd_mate_add(document: "Document", params: dict) -> dict:
             f"「{MATE_LABELS[mate_type]}」結合需要 {low}{'' if low == high else f'～{high}'} 個參考 (refs)"
             f"（{_REF_ROLES.get(mate_type, '兩個參考')}）"
         )
-    shapes, _ = component_shapes(assembly)
+    shapes, _ = component_shapes(assembly, only={nested.top_id(spec["component"]) for spec in params["refs"] if spec.get("component")})
     for spec in params["refs"]:
         owner = next((c for c in assembly.components if c.id == nested.top_id(spec.get("component") or "")), None)
         if owner is not None and owner.derived:
@@ -501,23 +510,30 @@ def _cmd_motor_add(document: "Document", params: dict) -> dict:
     shapes, _ = component_shapes(assembly)
     spec = {**params["axis"], "component": component.id}
     ref = _make_ref(assembly, shapes, spec)
+    kind = params.get("kind", "rotary")
+    linear = kind == "linear"
     if ref.kind not in ("face", "edge"):
-        raise CommandError("馬達的旋轉軸必須是圓柱面或圓形邊")
+        raise CommandError("線性馬達的方向必須是圓柱面或直線邊" if linear else "馬達的旋轉軸必須是圓柱面或圓形邊")
     from shincad.assembly.entities import entity_from_ref
 
     try:
         entity = entity_from_ref(ref, shapes.get(component.id))
     except MateReferenceError as exc:
         raise CommandError(str(exc)) from None
-    if entity is None or entity.kind != "line" or entity.radius is None:
-        raise CommandError("馬達的旋轉軸必須是圓柱面或圓形邊")
+    if entity is None or entity.kind != "line" or (not linear and entity.radius is None):
+        raise CommandError("線性馬達的方向必須是圓柱面或直線邊" if linear else "馬達的旋轉軸必須是圓柱面或圓形邊")
+    profile = params.get("profile", "constant")
+    if profile not in PROFILES:
+        raise CommandError(f"速度曲線必須是 {'、'.join(PROFILES)} 之一")
     motor = Motor(
         id=document.new_id("motor"),
-        name=(params.get("name") or "").strip() or _next_name([m.name for m in assembly.motors], "旋轉馬達"),
+        name=(params.get("name") or "").strip() or _next_name([m.name for m in assembly.motors], "線性馬達" if linear else "旋轉馬達"),
         axis=ref,
         speed=float(params["speed"]),
         start=float(params["start"]),
         end=float(params["end"]),
+        kind="linear" if linear else "rotary",
+        profile=profile,
     )
     assembly.motors.append(motor)
     _commit(document, assembly)
@@ -533,6 +549,10 @@ def _cmd_motor_edit(document: "Document", params: dict) -> None:
     for key in ("speed", "start", "end"):
         if key in params:
             setattr(motor, key, float(params[key]))
+    if "profile" in params:
+        if params["profile"] not in PROFILES:
+            raise CommandError(f"速度曲線必須是 {'、'.join(PROFILES)} 之一")
+        motor.profile = params["profile"]
     if "name" in params and params["name"].strip():
         motor.name = params["name"].strip()
     _commit(document, assembly)
@@ -587,7 +607,7 @@ def _cmd_assembly_info(document: "Document", params: dict) -> dict:
             }
             for m in assembly.mates
         ],
-        "motors": [{"id": m.id, "name": m.name, "component": m.component} for m in assembly.motors],
+        "motors": [{"id": m.id, "name": m.name, "component": m.component, "kind": m.kind, "profile": m.profile} for m in assembly.motors],
         "features": [
             {"id": f.id, "name": f.name, "type": f.type, "suppressed": f.suppressed, "components": list(f.components)}
             for f in assembly.features
@@ -732,6 +752,7 @@ def _specs() -> list[CommandSpec]:
                 path={"type": "string", "minLength": 1, "description": "零件檔 (.shcad) 的完整路徑"},
                 name={"type": "string", "description": "零組件名稱（可省略，預設「檔名-1」）"},
                 fixed={"type": "boolean", "description": "是否固定（第一個零組件預設固定，其餘預設浮動）"},
+                auto_mate={"type": "boolean", "description": "插入後依「結合參考」自動結合（跟其他零組件同名的結合參考；預設 false）"},
                 **_POSE_PROPERTIES,
             ),
             _cmd_component_insert,
@@ -884,21 +905,24 @@ def _specs() -> list[CommandSpec]:
                     },
                     "required": ["kind", "index"],
                 },
-                speed={"type": "number", "default": 60, "description": "轉速（度／秒）"},
-                start={"type": "number", "default": 0, "description": "起始角度（度）"},
-                end={"type": "number", "default": 360, "description": "結束角度（度）"},
+                speed={"type": "number", "default": 60, "description": "轉速（度／秒）；線性馬達是速度（mm／秒）"},
+                start={"type": "number", "default": 0, "description": "起始角度（度）；線性馬達是起始位移（mm）"},
+                end={"type": "number", "default": 360, "description": "結束角度（度）；線性馬達是結束位移（mm）"},
+                kind={"type": "string", "enum": ["rotary", "linear"], "default": "rotary", "description": "rotary 旋轉馬達（軸＝圓柱面或圓形邊）；linear 線性馬達（方向＝圓柱面軸線或直線邊，沿它平移）"},
+                profile={"type": "string", "enum": list(PROFILES), "default": "constant", "description": "速度曲線：constant 等速、ease_in 漸快、ease_out 漸慢、ease_in_out 漸入漸出（總時間 = 距離／速度）"},
                 name={"type": "string"},
             ),
             _cmd_motor_add,
         ),
         spec(
-            "motor_edit", "修改旋轉馬達的轉速（度／秒）、起始與結束角度或名稱。參數 motor_id。", "編輯馬達",
+            "motor_edit", "修改馬達的轉速（度／秒；線性馬達 mm／秒）、起始與結束角度（或位移）、速度曲線 profile 或名稱。參數 motor_id。", "編輯馬達",
             _schema(
                 "motor_id",
                 motor_id={"type": "string"},
                 speed={"type": "number", "minimum": 0.001},
                 start={"type": "number"},
                 end={"type": "number"},
+                profile={"type": "string", "enum": list(PROFILES)},
                 name={"type": "string"},
             ),
             _cmd_motor_edit,
@@ -970,3 +994,6 @@ def register_commands(registry: CommandRegistry) -> None:
     register_explode_commands(registry)
     register_wave_y_commands(registry)
     register_wave_af_commands(registry)
+    from shincad.assembly.wave_am_commands import register_wave_am_commands  # imports this module: loaded late
+
+    register_wave_am_commands(registry)

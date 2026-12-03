@@ -57,6 +57,13 @@ def save_assembly(document: Document, path: str | os.PathLike) -> None:
         target,
         {"format": FORMAT_NAME, "version": FORMAT_VERSION, "app_version": shincad.__version__, "document": record},
     )
+    document.runtime["asm_path"] = str(target)
+    try:  # 大型組合件: keep the display cache beside the file (only a cache, so a failure is not an error)
+        from shincad.assembly import lightweight
+
+        lightweight.write_sidecar(document, target)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _resolve_part(component: dict[str, Any], base: Path) -> str:
@@ -71,8 +78,12 @@ def _resolve_part(component: dict[str, Any], base: Path) -> str:
     return str(candidates[0]) if candidates else ""
 
 
-def load_assembly(path: str | os.PathLike) -> Document:
-    """Open a ``.shasm`` file as a solved assembly document."""
+def load_assembly(path: str | os.PathLike, lightweight: bool | None = None) -> Document:
+    """Open a ``.shasm`` file as a solved assembly document.
+
+    ``lightweight`` (輕量化) opens it without loading the part files the mates do not touch; ``None`` decides by the
+    大型組合件模式 threshold option (see ``assembly.lightweight``).
+    """
     file_path = Path(path).resolve()
     data = read_archive(file_path, FILE_EXTENSION)
     if data.get("format") != FORMAT_NAME:
@@ -90,6 +101,11 @@ def load_assembly(path: str | os.PathLike) -> Document:
         document = Document.from_dict(record)
     except (ValueError, KeyError) as exc:
         raise FileFormatError(f"無法開啟組合件檔 '{file_path}'：內容無法解讀：{exc}") from None
+    from shincad.assembly import lightweight as light
+
+    count = len(record["assembly"].get("components", []))
+    document.runtime["asm_path"] = str(file_path)
+    document.runtime["lightweight"] = light.should_open_lightweight(count) if lightweight is None else bool(lightweight)
     try:
         document.rebuild_all()
     except ValueError as exc:

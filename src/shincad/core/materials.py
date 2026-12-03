@@ -61,6 +61,7 @@ class Material:
     poisson_ratio: float = 0.3
     color: str = "#c0c0c0"
     category: str = CUSTOM_CATEGORY
+    yield_strength: float = 0.0  # MPa (0 = not given); the stress analysis' factor of safety needs it
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -78,6 +79,10 @@ class Material:
         object.__setattr__(self, "color", normalize_color(self.color))
         if not isinstance(self.category, str) or not self.category.strip():
             raise MaterialError(f"材質分類不可是空白，收到：{self.category!r}")
+        yield_value = self.yield_strength
+        if isinstance(yield_value, bool) or not isinstance(yield_value, (int, float)) or not math.isfinite(yield_value) or yield_value < 0:
+            raise MaterialError(f"降伏強度必須是不小於 0 的有限數值，收到：{yield_value!r}")
+        object.__setattr__(self, "yield_strength", float(yield_value))
 
     @property
     def density_g_mm3(self) -> float:
@@ -90,7 +95,7 @@ class Material:
         return tuple(int(self.color[i : i + 2], 16) / 255.0 for i in (1, 3, 5))  # type: ignore[return-value]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "name": self.name,
             "category": self.category,
             "density": self.density,
@@ -98,6 +103,9 @@ class Material:
             "poisson_ratio": self.poisson_ratio,
             "color": self.color,
         }
+        if self.yield_strength > 0:
+            data["yield_strength"] = self.yield_strength
+        return data
 
     @classmethod
     def from_dict(cls, data: Any) -> "Material":
@@ -112,6 +120,7 @@ class Material:
             poisson_ratio=data.get("poisson_ratio", 0.3),
             color=data.get("color", "#c0c0c0"),
             category=data.get("category", CUSTOM_CATEGORY),
+            yield_strength=data.get("yield_strength", 0.0),
         )
 
 
@@ -119,28 +128,28 @@ def builtin_materials() -> list[Material]:
     """The common materials the library starts with."""
     metal, plastic, other = "金屬", "塑膠", "其他"
 
-    def mat(name: str, category: str, density: float, modulus: float, poisson: float, color: str) -> Material:
-        return Material(name, density, modulus, poisson, color, category)
+    def mat(name: str, category: str, density: float, modulus: float, poisson: float, color: str, yield_mpa: float = 0.0) -> Material:
+        return Material(name, density, modulus, poisson, color, category, yield_mpa)
 
     return [
-        mat("鋁合金 6061", metal, 2700, 68.9, 0.33, "#c9ced6"),
-        mat("鋁合金 7075", metal, 2810, 71.7, 0.33, "#bfc5cf"),
-        mat("鋼 AISI 1020", metal, 7870, 205.0, 0.29, "#8d949c"),
-        mat("合金鋼 AISI 4140", metal, 7850, 205.0, 0.29, "#7f858c"),
-        mat("不鏽鋼 304", metal, 8000, 193.0, 0.29, "#d4d8dc"),
-        mat("不鏽鋼 316", metal, 8000, 193.0, 0.30, "#cfd3d8"),
-        mat("黃銅", metal, 8500, 100.0, 0.34, "#d8b24a"),
-        mat("銅", metal, 8960, 110.0, 0.34, "#c8794a"),
-        mat("鈦合金 Ti-6Al-4V", metal, 4430, 113.8, 0.34, "#a7a9ad"),
-        mat("鑄鐵", metal, 7200, 110.0, 0.28, "#6e7378"),
-        mat("ABS", plastic, 1040, 2.3, 0.35, "#e8e2d0"),
-        mat("PC 聚碳酸酯", plastic, 1200, 2.4, 0.37, "#dfe6ea"),
-        mat("尼龍 PA6", plastic, 1140, 2.8, 0.39, "#efe9dc"),
-        mat("POM 聚甲醛", plastic, 1410, 3.1, 0.35, "#f2f2ee"),
-        mat("PTFE 鐵氟龍", plastic, 2200, 0.5, 0.46, "#fafafa"),
-        mat("橡膠", other, 1100, 0.01, 0.49, "#2e2e30"),
-        mat("木材（橡木）", other, 750, 11.0, 0.35, "#b98c58"),
-        mat("玻璃", other, 2500, 70.0, 0.22, "#cfe6ee"),
+        mat("鋁合金 6061", metal, 2700, 68.9, 0.33, "#c9ced6", 276),
+        mat("鋁合金 7075", metal, 2810, 71.7, 0.33, "#bfc5cf", 503),
+        mat("鋼 AISI 1020", metal, 7870, 205.0, 0.29, "#8d949c", 350),
+        mat("合金鋼 AISI 4140", metal, 7850, 205.0, 0.29, "#7f858c", 415),
+        mat("不鏽鋼 304", metal, 8000, 193.0, 0.29, "#d4d8dc", 215),
+        mat("不鏽鋼 316", metal, 8000, 193.0, 0.30, "#cfd3d8", 205),
+        mat("黃銅", metal, 8500, 100.0, 0.34, "#d8b24a", 200),
+        mat("銅", metal, 8960, 110.0, 0.34, "#c8794a", 70),
+        mat("鈦合金 Ti-6Al-4V", metal, 4430, 113.8, 0.34, "#a7a9ad", 880),
+        mat("鑄鐵", metal, 7200, 110.0, 0.28, "#6e7378", 130),
+        mat("ABS", plastic, 1040, 2.3, 0.35, "#e8e2d0", 40),
+        mat("PC 聚碳酸酯", plastic, 1200, 2.4, 0.37, "#dfe6ea", 62),
+        mat("尼龍 PA6", plastic, 1140, 2.8, 0.39, "#efe9dc", 70),
+        mat("POM 聚甲醛", plastic, 1410, 3.1, 0.35, "#f2f2ee", 65),
+        mat("PTFE 鐵氟龍", plastic, 2200, 0.5, 0.46, "#fafafa", 12),
+        mat("橡膠", other, 1100, 0.01, 0.49, "#2e2e30", 10),
+        mat("木材（橡木）", other, 750, 11.0, 0.35, "#b98c58", 40),
+        mat("玻璃", other, 2500, 70.0, 0.22, "#cfe6ee", 50),
     ]
 
 

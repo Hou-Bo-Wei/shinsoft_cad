@@ -87,6 +87,11 @@ class AssemblyTree(QTreeWidget):
     #: Edit an assembly feature / a component pattern (its id).
     edit_feature_requested = Signal(str)
     edit_pattern_requested = Signal(str)
+    #: Wave AM: 編輯零件 (in the assembly) / 還原 a lightweight component (its id); 插入新零件; 外部參考.
+    edit_context_requested = Signal(str)
+    resolve_requested = Signal(str)
+    new_part_requested = Signal()
+    ext_refs_requested = Signal()
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -189,7 +194,10 @@ class AssemblyTree(QTreeWidget):
 
     def _component_datums(self, parent: QTreeWidgetItem, component) -> None:  # type: ignore[no-untyped-def]
         """Under a component: its 原點, 前／上／右基準面 and the 基準面／基準軸 features of its part (clickable in a mate)."""
-        self._datum_items(parent, component.id, "" if component.suppressed else component.part_path, component.config, component.suppressed)
+        runtime = self.controller.document.runtime
+        unloaded = bool(runtime.get("lightweight")) and component.id not in runtime.get("resolved", ())
+        # a lightweight component keeps its part file closed: the part's own datums show once it is resolved
+        self._datum_items(parent, component.id, "" if component.suppressed or unloaded else component.part_path, component.config, component.suppressed)
 
     def _datum_items(self, parent: QTreeWidgetItem, owner: str, part_path: str, config: str = "", suppressed: bool = False) -> None:
         self._item(parent, KIND_CORIGIN, owner, "原點", "origin")
@@ -428,6 +436,10 @@ class AssemblyTree(QTreeWidget):
             component = assembly.component(value)
             sub = component.part_path.lower().endswith(ASSEMBLY_SUFFIX)
             menu.addAction("開啟子組合件" if sub else "開啟零件", lambda: self.open_part_requested.emit(value))
+            if not sub:
+                menu.addAction("編輯零件", lambda: self.edit_context_requested.emit(value))
+            if self.controller.document.runtime.get("lightweight") and value not in self.controller.document.runtime.get("resolved", ()):
+                menu.addAction("還原（完整載入）", lambda: self.resolve_requested.emit(value))
             menu.addAction("浮動" if component.fixed else "固定", lambda: self.act_toggle_fixed(value))
             if sub:
                 menu.addAction(
@@ -481,6 +493,9 @@ class AssemblyTree(QTreeWidget):
         elif kind == KIND_WIRE:
             menu.addAction("電線指派…", self.edit_wires_requested.emit)
             menu.addAction("刪除", lambda: self.controller.execute("wire_delete", {"wire_id": value}))
+        elif kind == KIND_ROOT:
+            menu.addAction("插入新零件…", self.new_part_requested.emit)
+            menu.addAction("外部參考…", self.ext_refs_requested.emit)
         else:
             return None
         return menu

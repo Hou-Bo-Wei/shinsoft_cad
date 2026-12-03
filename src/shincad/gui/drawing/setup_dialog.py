@@ -4,7 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from shincad.drawing.model import PROJECTIONS, SHEET_SIZES
 
@@ -27,12 +39,25 @@ class DrawingSetupDialog(QDialog):
         self.projection = QComboBox()
         for key, label in PROJECTIONS.items():
             self.projection.addItem(label, key)
+        self.sheet_format = QComboBox()  # 圖頁格式: the built-in standards, or a .shdrt file picked with the button
+        self.sheet_format.addItem("標準標題欄（預設）", "")
+        self.sheet_format.addItem("CNS 標題欄", "CNS")
+        self.sheet_format.addItem("ISO 標題欄", "ISO")
+        self.format_file = ""
+        self.format_button = QPushButton("選擇格式檔…")
+        self.format_button.clicked.connect(self._pick_format_file)
+        format_row = QWidget()
+        format_layout = QHBoxLayout(format_row)
+        format_layout.setContentsMargins(0, 0, 0, 0)
+        format_layout.addWidget(self.sheet_format, 1)
+        format_layout.addWidget(self.format_button)
         self.standard = QCheckBox("自動加入標準三視圖與等角視")
         self.standard.setChecked(bool(model_path))
         self.standard.setEnabled(bool(model_path))
         form.addRow("紙張大小", self.size)
         form.addRow("方向", self.orientation)
         form.addRow("投影法", self.projection)
+        form.addRow("圖頁格式", format_row)
         layout.addLayout(form)
         layout.addWidget(self.standard)
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -42,8 +67,23 @@ class DrawingSetupDialog(QDialog):
         box.rejected.connect(self.reject)
         layout.addWidget(box)
 
+    def _pick_format_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "選擇圖頁格式檔", "", "圖頁格式 (*.shdrt)")
+        if path:
+            from pathlib import Path as _Path
+
+            self.format_file = path
+            label = f"檔案：{_Path(path).name}"
+            if self.sheet_format.count() > 3:
+                self.sheet_format.setItemText(3, label)
+                self.sheet_format.setItemData(3, path)
+            else:
+                self.sheet_format.addItem(label, path)
+            self.sheet_format.setCurrentIndex(3)
+
     def values(self) -> dict:
         return {
+            "sheet_format": self.sheet_format.currentData() or "",
             "sheet_size": self.size.currentText(),
             "orientation": self.orientation.currentData(),
             "projection": self.projection.currentData(),

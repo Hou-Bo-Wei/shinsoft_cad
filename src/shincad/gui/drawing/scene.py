@@ -7,13 +7,14 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PySide6.QtWidgets import (
     QGraphicsEllipseItem,
     QGraphicsItem,
     QGraphicsItemGroup,
     QGraphicsLineItem,
     QGraphicsPathItem,
+    QGraphicsPixmapItem,
     QGraphicsPolygonItem,
     QGraphicsRectItem,
     QGraphicsScene,
@@ -82,6 +83,7 @@ class SheetScene(QGraphicsScene):
         self.print_mode = False
         self.selected: set[str] = set()
         self.hover: str = ""
+        self.layer_colors: dict[str, str] = {}
         self.view_groups: dict[str, QGraphicsItemGroup] = {}
         self.owner_groups: dict[tuple[str, str], QGraphicsItemGroup] = {}
         self._preview: list[QGraphicsItem] = []
@@ -92,6 +94,7 @@ class SheetScene(QGraphicsScene):
         """Replace the scene content with ``render`` (selection and hover are kept)."""
         self.render_data = render
         self.print_mode = print_mode
+        self.layer_colors = {name: layer.get("color", "#000000") for name, layer in (render.layers.items() if render is not None else ())}
         self._build()
 
     def refresh_colors(self) -> None:
@@ -150,7 +153,7 @@ class SheetScene(QGraphicsScene):
             return QColor(SELECTED_COLOR)
         if prim.owner and prim.owner == self.hover:
             return QColor(HOVER_COLOR)
-        return QColor(SCREEN_COLORS.get(prim.layer, "#000000"))
+        return QColor(SCREEN_COLORS.get(prim.layer) or self.layer_colors.get(prim.layer, "#000000"))
 
     def _pen(self, prim: Prim) -> QPen:
         pen = QPen(self._color(prim))
@@ -188,6 +191,25 @@ class SheetScene(QGraphicsScene):
             color = self._color(prim)
             item.setPen(QPen(Qt.PenStyle.NoPen))  # type: ignore[attr-defined]
             item.setBrush(QBrush(color))  # type: ignore[attr-defined]
+        elif kind == "fill":  # 帶邊線塗彩: all triangles of a face at one shade as one path (no seams between them)
+            path = QPainterPath()
+            path.setFillRule(Qt.FillRule.WindingFill)
+            for i in range(0, len(prim.pts) - 2, 3):
+                path.addPolygon(QPolygonF([QPointF(x, -y) for x, y in prim.pts[i:i + 3]]))
+                path.closeSubpath()
+            item = QGraphicsPathItem(path)
+            item.setPen(QPen(Qt.PenStyle.NoPen))  # type: ignore[attr-defined]
+            item.setBrush(QBrush(QColor(prim.text)))  # type: ignore[attr-defined]
+        elif kind == "image":  # a picture of the sheet format (logo)
+            entry = self.render_data.images.get(prim.text) if self.render_data is not None else None
+            pixmap = QPixmap()
+            if entry is None or not pixmap.loadFromData(entry[0]) or pixmap.isNull():
+                return None
+            (x0, y0), (x1, y1) = prim.pts
+            item = QGraphicsPixmapItem(pixmap)
+            item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)  # type: ignore[attr-defined]
+            item.setTransform(QTransform.fromScale(abs(x1 - x0) / pixmap.width(), abs(y1 - y0) / pixmap.height()))
+            item.setPos(min(x0, x1), -max(y0, y1))
         elif kind == "text":
             if not prim.text:
                 return None
@@ -402,7 +424,9 @@ def pick_owner(render: SheetRender | None, x: float, y: float, tol: float, accep
     if render is None:
         return ""
     best: tuple[float, int, str] | None = None
-    priority = {"dim": 0, "balloon": 0, "note": 0, "anno": 0, "mark": 1, "table": 1, "viewline": 1, "view": 2}
+    priority = {
+        "dim": 0, "balloon": 0, "note": 0, "anno": 0, "dsk": 0, "ftext": 0, "fline": 0, "fimg": 0, "mark": 1, "table": 1, "viewline": 1, "view": 2,
+    }
     for prim in render.prims:
         if not prim.owner or prim.owner == "frame":
             continue

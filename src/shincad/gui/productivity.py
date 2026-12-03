@@ -31,6 +31,7 @@ from shincad.gui.mouse_gesture import GestureController
 from shincad.gui.options_dialog import OptionsDialog
 from shincad.gui.s_toolbar import SToolbar
 from shincad.gui.shortcuts import ActionRegistry
+from shincad.gui.unit_spin import refresh_unit_widgets
 
 _logger = logging.getLogger("shincad.gui")
 
@@ -233,6 +234,7 @@ class ProductivityHost(QObject):
 
     def _after_document_properties(self) -> None:
         self.refresh_units_label()
+        refresh_unit_widgets(self.window)
         self.units_changed.emit()
         hook = getattr(self.window, "on_document_properties_changed", None)
         if callable(hook):

@@ -489,6 +489,8 @@ AUTO_ACTIVATE_TYPES = (*AUTO_ACTIVATE_TYPES, *shape_ui.AUTO_ACTIVATE)
 for _type, _rules in shape_ui.CONDITIONAL_FIELDS.items():
     CONDITIONAL_FIELDS.setdefault(_type, []).extend(_rules)
 VECTOR3_FIELDS = VECTOR3_FIELDS | shape_ui.VECTOR3_FIELDS
+#: The 3-number fields that are positions (lengths); the others are unitless directions.
+LENGTH_VECTOR_FIELDS = {("forming_tool", "position"), ("scale", "point")}
 
 
 def pick_for_reference(ref: dict, shape) -> Pick | None:  # type: ignore[no-untyped-def]
@@ -540,7 +542,7 @@ def sketch_summary(sketch: Any) -> str:
         plane_text = plane.get("name") or "自訂平面"
     entities = sketch.get("entities") or []
     constraints = sketch.get("constraints") or []
-    return f"平面：{plane_text}；圖元 {len(entities)} 個；約束 {len(constraints)} 個"
+    return f"平面：{plane_text}；圖元 {len(entities)} 個；限制條件 {len(constraints)} 個"
 
 
 class ReferenceBox(QWidget):
@@ -653,12 +655,14 @@ class PointsEdit(QWidget):
     changed = Signal()
     placement_toggled = Signal(bool)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, units: "units_ui.FieldUnits | None" = None) -> None:
         super().__init__(parent)
+        #: Length converter of the document's units (None: mm); the values handed in and out stay mm.
+        self.units = units
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.edit = QPlainTextEdit()
-        self.edit.setPlaceholderText("每行一個孔：平面 u, v；曲面 x, y, z（mm）")
+        self.edit.setPlaceholderText(f"每行一個孔：平面 u, v；曲面 x, y, z（{units.unit_name if units else 'mm'}）")
         self.edit.setFixedHeight(76)
         self.edit.textChanged.connect(self.changed)
         layout.addWidget(self.edit)
@@ -679,7 +683,7 @@ class PointsEdit(QWidget):
             try:
                 if len(parts) not in (2, 3):
                     raise ValueError
-                points.append([float(p) for p in parts])
+                points.append([float(p) if self.units is None else self.units.from_number(float(p)) for p in parts])
             except ValueError:
                 points.append(line.strip())
         return points if points else _UNSET
@@ -688,13 +692,16 @@ class PointsEdit(QWidget):
         lines = []
         for point in value if isinstance(value, list) else []:
             if isinstance(point, (list, tuple)) and len(point) in (2, 3):
-                lines.append(", ".join(_format_number(round(float(c), 4)) for c in point))
+                lines.append(", ".join(self._text(c) for c in point))
         self.edit.setPlainText(chr(10).join(lines))
+
+    def _text(self, millimetres: float, digits: int = 4) -> str:
+        return _format_number(round(float(millimetres), digits)) if self.units is None else self.units.to_text(round(float(millimetres), digits + 2))
 
     def append(self, *coordinates: float) -> None:
         """Add a hole position: ``u, v`` on a plane, ``x, y, z`` on a curved face."""
         text = self.edit.toPlainText().rstrip()
-        line = ", ".join(_format_number(round(c, 3)) for c in coordinates)
+        line = ", ".join(self._text(c, 3) for c in coordinates)
         self.edit.setPlainText(f"{text}{chr(10)}{line}" if text else line)
 
 
@@ -1098,17 +1105,24 @@ class PropertyPanel(KindSwitchMixin, QWidget):
         if spec is not None:
             return self._reference_box_field(key, spec, value)
         if type_name == "hole" and key == "points":
-            return self._points_field(key, value)
+            return self._points_field(key, value, units_ui.length_units(self.controller))
         if key == "skip" and type_name in ("linear_pattern", "circular_pattern", "curve_pattern"):
             return self._skip_field(type_name, key, value)
         if key == "pieces" and type_name == "trim_surface":
-            return self._points3_field(key, value)
+            return self._points3_field(key, value, units_ui.length_units(self.controller))
         if key == "radii" and type_name == "fillet":
-            return self._number_list_field(key, value, "例如 1, 2.5, 3（邊鏈上每個頂點一個）")
+            return self._number_list_field(
+                key, value, "例如 1, 2.5, 3（邊鏈上每個頂點一個）", units=units_ui.length_units(self.controller)
+            )
         if key == "translate":
-            return self._number_list_field(key, value, "dx, dy, dz（mm）", size=3)
+            converter = units_ui.length_units(self.controller)
+            return self._number_list_field(key, value, f"dx, dy, dz（{converter.unit_name if converter else 'mm'}）", size=3, units=converter)
         if key in ("start_direction", "end_direction", "reference_point") or (type_name, key) in VECTOR3_FIELDS:
-            return self._number_list_field(key, value, "x, y, z（mm 或無單位向量）", size=3)
+            # directions (pull direction, tangent directions) are unitless; points are lengths
+            is_point = key == "reference_point" or (type_name, key) in LENGTH_VECTOR_FIELDS
+            converter = units_ui.length_units(self.controller) if is_point else None
+            unit = converter.unit_name if converter else "mm"
+            return self._number_list_field(key, value, f"x, y, z（{unit} 或無單位向量）", size=3, units=converter)
         if key == "pins" and type_name == "cpoint":
             return self._pins_field(key, value)
         if key == "sketch" and "string" in types:
@@ -1281,20 +1295,41 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             write(value)
         return _Field(key, edit, read, write)
 
-    def _number_list_field(self, key: str, value: Any, placeholder: str, size: int | None = None) -> _Field:
-        """A list of numbers typed as ``1, 2, 3`` (an item that is not a number, e.g. a parameter name, stays text)."""
+    def _number_list_field(
+        self, key: str, value: Any, placeholder: str, size: int | None = None, units: "units_ui.FieldUnits | None" = None
+    ) -> _Field:
+        """A list of numbers typed as ``1, 2, 3`` (an item that is not a number, e.g. a parameter name, stays text).
+
+        With ``units`` the numbers are lengths shown and typed in the document's unit (a ``2in`` suffix works too); the
+        stored list stays in mm, and an untouched field gives back exactly what it was given.
+        """
         edit = QLineEdit()
         edit.setPlaceholderText(placeholder)
+        shown: list[Any] = []  # [stored list, its text]
 
         def write(v: Any) -> None:
-            edit.setText(", ".join(_format_number(i) for i in v) if isinstance(v, list) else "")
+            shown.clear()
+            if not isinstance(v, list):
+                edit.setText("")
+                return
+            if units is None:
+                edit.setText(", ".join(_format_number(i) for i in v))
+                return
+            text = ", ".join(units.to_text(float(i)) if isinstance(i, (int, float)) and not isinstance(i, bool) else str(i) for i in v)
+            shown.extend([v, text])
+            edit.setText(text)
 
         def read() -> Any:
             text = edit.text().replace("，", ",").replace("；", ";").strip()
             if not text:
                 return _UNSET
+            if shown and edit.text() == shown[1]:
+                return shown[0]
             items = [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
-            parsed = [_parse_text(item) for item in items]
+            if units is None:
+                parsed = [_parse_text(item) for item in items]
+            else:
+                parsed = [units.from_text(item) if units.from_text(item) is not None else _parse_text(item) for item in items]
             if size is not None and len(parsed) != size:
                 return [text]  # reported by the schema check
             return parsed
@@ -1303,14 +1338,21 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             write(value)
         return _Field(key, edit, read, write)
 
-    def _points3_field(self, key: str, value: Any) -> _Field:
+    def _points3_field(self, key: str, value: Any, units: "units_ui.FieldUnits | None" = None) -> _Field:
         """Points typed as ``x, y, z; x, y, z`` (an unreadable item is passed on as text for the schema check)."""
         edit = QLineEdit()
-        edit.setPlaceholderText("x, y, z; x, y, z …（曲面上的點，mm）")
+        edit.setPlaceholderText(f"x, y, z; x, y, z …（曲面上的點，{units.unit_name if units else 'mm'}）")
+        shown: list[Any] = []
+
+        def number(c: Any) -> str:
+            return units.to_text(float(c)) if units is not None else _format_number(c)
 
         def write(v: Any) -> None:
+            shown.clear()
             if isinstance(v, list):
-                edit.setText("; ".join(", ".join(_format_number(c) for c in p) for p in v if isinstance(p, list)))
+                text = "; ".join(", ".join(number(c) for c in p) for p in v if isinstance(p, list))
+                edit.setText(text)
+                shown.extend([v, text])
             else:
                 edit.setText("")
 
@@ -1318,13 +1360,15 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             text = edit.text().replace("，", ",").replace("；", ";").strip()
             if not text:
                 return _UNSET
+            if units is not None and shown and edit.text() == shown[1]:
+                return shown[0]
             points: list[Any] = []
             for chunk in text.split(";"):
                 chunk = chunk.strip()
                 if not chunk:
                     continue
                 try:
-                    parts = [float(p) for p in chunk.replace(",", " ").split()]
+                    parts = [float(p) if units is None else units.from_number(float(p)) for p in chunk.replace(",", " ").split()]
                 except ValueError:
                     return [chunk]
                 points.append(parts)
@@ -1334,8 +1378,8 @@ class PropertyPanel(KindSwitchMixin, QWidget):
             write(value)
         return _Field(key, edit, read, write)
 
-    def _points_field(self, key: str, value: Any) -> _Field:
-        editor = PointsEdit()
+    def _points_field(self, key: str, value: Any, units: "units_ui.FieldUnits | None" = None) -> _Field:
+        editor = PointsEdit(units=units)
         if value is not _UNSET:
             editor.set_value(value)
         editor.placement_toggled.connect(self.placement_changed)

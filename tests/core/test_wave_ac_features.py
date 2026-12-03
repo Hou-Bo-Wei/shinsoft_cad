@@ -54,7 +54,7 @@ def test_frame_of_square_tubes_is_four_bodies_with_a_grouped_cut_list():
     assert [(r.item, r.quantity, r.description) for r in rows] == [(1, 2, "方管 40x40x3"), (2, 2, "方管 40x40x3")]
     assert [r.length for r in rows] == [1040.0, 640.0]
     assert all((r.angle1, r.angle2) == (45.0, 45.0) for r in rows)
-    assert rows[0].name == "切割清單項目1(2)"
+    assert rows[0].name == "除料清單項目1(2)"
     names = [m["name"] for m in cutlist.weldment_members(part)]
     assert names == [f"結構構件1[{i}]" for i in range(1, 5)]
     assert part.find(member).type == "structural_member"

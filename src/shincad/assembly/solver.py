@@ -716,16 +716,14 @@ def _rank(jac: np.ndarray) -> tuple[int, np.ndarray, np.ndarray]:
     return rank, sv, vt
 
 
-def analyze(
-    bodies: Sequence[Body],
-    constraints: Sequence[Constraint],
-    extras: Sequence[Extra] = (),
-    *,
-    find_redundant: bool = False,
-) -> DofReport:
-    """Degrees of freedom of every body at the current poses (call after :func:`solve`)."""
-    poses = [b.pose for b in bodies]
-    free = [i for i, b in enumerate(bodies) if not b.fixed]
+#: Assemblies with more free bodies than this are analysed cluster by cluster (the dense Jacobian grows with n squared).
+_CLUSTER_MIN = 12
+
+
+def _dof_of(
+    bodies: Sequence[Body], constraints: Sequence[Constraint], extras: Sequence[Extra], poses: list[np.ndarray], free: list[int]
+) -> tuple[int, np.ndarray, dict[str, BodyDof], np.ndarray]:
+    """(rank, null-space basis, per-body DOF, base residual) of the mates over the bodies ``free``."""
 
     def fun(p: Sequence[np.ndarray]) -> np.ndarray:
         return _stack(constraints, extras, p)
@@ -742,6 +740,79 @@ def analyze(
         rotational = _matrix_rank(rows[3:6, :])
         status = "fully_defined" if dof == 0 else "under_defined"
         report[bodies[index].id] = BodyDof(bodies[index].id, dof, rotational, dof - rotational, status)
+    return rank, null, report, base
+
+
+def _analyze_clustered(
+    bodies: Sequence[Body], constraints: Sequence[Constraint], poses: list[np.ndarray], free: list[int]
+) -> DofReport:
+    """Same result as the dense analysis, computed per group of bodies that are tied together by mates.
+
+    Bodies that no mate connects to another free body are independent of each other, so the Jacobian is block
+    diagonal; a 200-component assembly goes from seconds to a fraction of a second.
+    """
+    parent = {i: i for i in free}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for c in constraints:
+        members = [i for i in c.bodies() if i in parent]
+        for other in members[1:]:
+            parent[find(other)] = find(members[0])
+    groups: dict[int, list[int]] = {}
+    for i in free:
+        groups.setdefault(find(i), []).append(i)
+    by_group: dict[int, list[Constraint]] = {}
+    for c in constraints:
+        members = [i for i in c.bodies() if i in parent]
+        if members:
+            by_group.setdefault(find(members[0]), []).append(c)
+    slot_of = {index: slot for slot, index in enumerate(free)}
+    report: dict[str, BodyDof] = {}
+    blocks: list[tuple[list[int], np.ndarray]] = []
+    rank = 0
+    for root, members in groups.items():
+        cons = by_group.get(root, [])
+        if not cons:
+            for i in members:
+                report[bodies[i].id] = BodyDof(bodies[i].id, 6, 3, 3, "under_defined")
+            blocks.append((members, np.eye(6 * len(members))))
+            continue
+        sub_rank, null, sub_report, _ = _dof_of(bodies, cons, (), poses, members)
+        rank += sub_rank
+        report.update(sub_report)
+        blocks.append((members, null))
+    width = sum(block.shape[1] for _, block in blocks)
+    null_all = np.zeros((6 * len(free), width))
+    col = 0
+    for members, block in blocks:
+        rows = np.concatenate([np.arange(6 * slot_of[i], 6 * slot_of[i] + 6) for i in members])
+        null_all[rows, col : col + block.shape[1]] = block
+        col += block.shape[1]
+    for b in bodies:
+        if b.fixed:
+            report[b.id] = BodyDof(b.id, 0, 0, 0, "fixed")
+    return DofReport(6 * len(free) - rank, rank, report, null_all, free, [])
+
+
+def analyze(
+    bodies: Sequence[Body],
+    constraints: Sequence[Constraint],
+    extras: Sequence[Extra] = (),
+    *,
+    find_redundant: bool = False,
+) -> DofReport:
+    """Degrees of freedom of every body at the current poses (call after :func:`solve`)."""
+    poses = [b.pose for b in bodies]
+    free = [i for i, b in enumerate(bodies) if not b.fixed]
+    if not extras and not find_redundant and len(free) > _CLUSTER_MIN:
+        return _analyze_clustered(bodies, constraints, poses, free)
+    rank, null, report, _ = _dof_of(bodies, constraints, extras, poses, free)
+    n = 6 * len(free)
     for b in bodies:
         if b.fixed:
             report[b.id] = BodyDof(b.id, 0, 0, 0, "fixed")

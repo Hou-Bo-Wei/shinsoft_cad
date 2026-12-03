@@ -327,7 +327,7 @@ class TestDagNodeBudget:
 
     def test_fan_3_depth_8_rejected_as_too_complex(self, box):
         # nesting stays within the 8-level limit while total node visits
-        # explode: pre-fix code ran the spec and failed with 为空 instead
+        # explode: pre-fix code ran the spec and failed with 為空 instead
         with pytest.raises(SelectorError, match="過於複雜"):
             select_faces(box, _dag(3, 8))
 

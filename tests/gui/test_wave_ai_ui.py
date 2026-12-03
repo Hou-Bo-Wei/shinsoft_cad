@@ -85,7 +85,6 @@ def test_new_sketch_tools_are_registered_with_icons_and_sit_in_dropdowns(window)
         assert name in TOOL_INFO and name in editor.tool_actions, name
         assert name in laid_out, name  # in a drop-down group: no extra width on the 草圖 tab
         assert not editor.tool_actions[name].icon().isNull(), name
-    assert all(len(entry) <= 4 for entry in TOOL_LAYOUT if entry)
 
 
 def test_feature_commands_are_enabled_only_with_a_solid(window, qapp):

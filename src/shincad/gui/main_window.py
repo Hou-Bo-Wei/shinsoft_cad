@@ -27,12 +27,14 @@ from PySide6.QtWidgets import (
 
 import shincad
 from shincad.core.solid_features import HOLE_SIZES
+from shincad.gui import window_fit
 from shincad.gui import windows
 from shincad.gui.actions import make_action
 from shincad.gui.command_manager import CommandGroup, CommandManager, CommandMenu, CommandStack
 from shincad.gui.confirmation_corner import ConfirmationCorner
 from shincad.gui.document_controller import DocumentController
 from shincad.gui.analysis_tools import AnalysisTools
+from shincad.gui.simulation_ui import SimulationTools
 from shincad.gui.evaluate import EvaluateTools
 from shincad.gui.feature_tree import FeatureTree
 from shincad.gui.file_ui import FileUi
@@ -95,6 +97,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         step = progress or (lambda _text: None)  # start-up splash status line
         self.resize(1280, 800)
+        window_fit.install()  # opens inside the screen's available area (also dialogs)
         self._settings = settings
         step("建立文件與指令…")
         self.controller = DocumentController(self)
@@ -109,6 +112,7 @@ class MainWindow(QMainWindow):
         self.view_actions = ViewActions(self)
         self.evaluate = EvaluateTools(self)
         self.analysis = AnalysisTools(self)  # Wave AG: 剖面視角, 拔模/底切/曲率/斑馬紋/厚度分析, 幾何檢查
+        self.simulation = SimulationTools(self)  # Wave AN: 靜態應力分析
         self.sheetmetal = SheetMetalTools(self)
         self.mold = MoldTools(self)  # Wave AJ
         self.shape_tools = ShapeTools(self)  # Wave AI
@@ -429,6 +433,8 @@ class MainWindow(QMainWindow):
         evaluate_menu.addSeparator()
         for item in self.analysis.menu_actions():
             evaluate_menu.addAction(item) if item is not None else evaluate_menu.addSeparator()
+        evaluate_menu.addSeparator()
+        evaluate_menu.addAction(self.simulation.action)
         dimension_menu = tools_menu.addMenu("尺寸")
         self.dimension_menu_action = self._add_enabled(
             dimension_menu, "智慧型尺寸", self._smart_dimension, "dimension",
@@ -484,7 +490,10 @@ class MainWindow(QMainWindow):
         )
         manager.add_tab("草圖", [self.sketch_action, *self.sketch_editor.command_items, None, self.sketch3d_editor.insert_action])
         manager.add_tab("鈑金", self.sheetmetal.command_items())
-        manager.add_tab("評估", [self.evaluate.measure_action, self.evaluate.mass_properties_action, None, *self.analysis.command_items()])
+        manager.add_tab(
+            "評估",
+            [self.evaluate.measure_action, self.evaluate.mass_properties_action, None, *self.analysis.command_items(), None, *self.simulation.command_items()],
+        )
         manager.add_tab(SURFACE_TAB, self.surface_tools.command_items())
         manager.add_tab(DIRECT_TAB, [
             *self.bodies.direct_items(), None, self.threads.replace_face_action, None,
@@ -733,6 +742,7 @@ class MainWindow(QMainWindow):
         self.weldment.refresh_state()
         self.appearance.refresh_state()
         self.analysis.refresh_state()
+        self.simulation.refresh_state()
         self.config_tools.refresh_state()
         evaluate = self.evaluate
         if self.sketch_editor.active or self.sketch3d_editor.active or controller.locked:
@@ -950,6 +960,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.productivity.on_close()
+        self.simulation.shutdown()
         self.save_layout()
         self.viewport.finalize()
         super().closeEvent(event)

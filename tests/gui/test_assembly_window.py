@@ -292,7 +292,7 @@ def test_tree_context_actions(window, monkeypatch, parts, qapp):
     plate, pin = insert_both(window, monkeypatch, parts, qapp)
     tree = window.tree
     menu = tree.build_menu("component", pin)
-    assert [a.text() for a in menu.actions() if a.text()] == ["開啟零件", "固定", "抑制", "重新命名…", "刪除"]
+    assert [a.text() for a in menu.actions() if a.text()] == ["開啟零件", "編輯零件", "固定", "抑制", "重新命名…", "刪除"]
     tree.act_toggle_fixed(pin)
     assert "(f) pin-1" in labels(window)
     tree.act_toggle_fixed(pin)

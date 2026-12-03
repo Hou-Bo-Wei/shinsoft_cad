@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,18 +103,22 @@ class Problem:
 
 
 def component_shapes(
-    assembly: Assembly, shape_of: ShapeOf = library_shape
+    assembly: Assembly, shape_of: ShapeOf = library_shape, only: "Collection[str] | None" = None
 ) -> tuple[dict[str, cadquery.Shape | None], dict[str, str]]:
+    """Shapes of the components. ``only`` (輕量化) loads just those top-level components; the others stay ``None``
+    without an error and the pieces of subassemblies are left out (the caller then needs no nested geometry)."""
     shapes: dict[str, cadquery.Shape | None] = {}
     errors: dict[str, str] = {}
     for component in assembly.components:
-        if component.suppressed:
+        if component.suppressed or (only is not None and component.id not in only):
             shapes[component.id] = None
             continue
         shape, error = shape_of(component)
         shapes[component.id] = shape
         if shape is None:
             errors[component.id] = error or "沒有實體"
+    if only is not None:
+        return shapes, errors
     plans = nested.plans_of(assembly)
     frame_ids: set[str] = set()
     for plan in plans.values():
@@ -133,6 +137,18 @@ def component_shapes(
     return shapes, errors
 
 
+def mate_involved(assembly: Assembly) -> set[str] | None:
+    """Top-level components that the mates (and motors) touch: the only shapes a solve needs. ``None`` = all of them
+    (an assembly with subassemblies, whose parts are reached through nested ids)."""
+    if any(c.flexible or nested.is_subassembly(c.part_path) for c in assembly.components):
+        return None
+    found: set[str] = set()
+    for mate in assembly.mates:
+        if not mate.suppressed:
+            found |= {nested.top_id(c) for c in mate.components()}
+    return found
+
+
 def world_shape(shape: cadquery.Shape, pose: np.ndarray) -> cadquery.Shape:
     """``shape`` moved by the 4x4 ``pose`` (a new shape; the part's own shape stays untouched)."""
     from OCP.gp import gp_Trsf
@@ -146,8 +162,8 @@ def _mate_name(mate: Mate) -> str:
     return mate.name
 
 
-def build_problem(assembly: Assembly, shape_of: ShapeOf = library_shape) -> Problem:
-    shapes, component_errors = component_shapes(assembly, shape_of)
+def build_problem(assembly: Assembly, shape_of: ShapeOf = library_shape, only: "Collection[str] | None" = None) -> Problem:
+    shapes, component_errors = component_shapes(assembly, shape_of, only)
     plans = nested.plans_of(assembly)
     active = [c for c in assembly.components if not c.suppressed]
     virtual = nested.virtual_components(assembly, plans)
@@ -472,7 +488,7 @@ def settle_mate(assembly: Assembly, mate: Mate, alignment: str = "auto") -> str 
     """Fix what a new mate leaves open, in place: "auto" alignment from the current positions and a
     lock's relative pose. ``mate`` must already be in ``assembly.mates``. Returns an error text or None."""
     mate.aligned = alignment != "anti_aligned"
-    problem = build_problem(assembly)
+    problem = build_problem(assembly, only=mate_involved(assembly))
     if mate.id in problem.mate_errors:
         return problem.mate_errors[mate.id]
     constraint = problem.constraint_of(mate.id)
@@ -567,7 +583,12 @@ def refresh(document: Any, shape_of: ShapeOf = library_shape) -> AssemblyStatus 
         document.runtime["assembly"] = status
         document.runtime["warnings"] = list(status.messages)
         return status
-    problem = build_problem(assembly, shape_of)
+    from shincad.assembly import asm_configs, lightweight
+
+    if assembly.configs and asm_configs.sync(assembly):  # 組合件組態: what changed is the active configuration's own
+        document.assembly_data = assembly.to_dict()
+    only = lightweight.shapes_needed(document, assembly)
+    problem = build_problem(assembly, shape_of, only)
     for component in assembly.components:
         if component.suppressed:
             status.components[component.id] = ComponentStatus("suppressed")

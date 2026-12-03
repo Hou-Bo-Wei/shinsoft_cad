@@ -117,6 +117,7 @@ _EDITABLE = {
     "surface_finish": ("angle", "ra", "machining", "method", "lay", "allowance"),
     "gdt": ("symbol", "tolerance", "diameter", "modifier", "datums"),
     "datum": ("label",),
+    "weld": (),  # 熔接符號 is edited by weld_symbol_edit; annotation_edit only moves it
 }
 
 

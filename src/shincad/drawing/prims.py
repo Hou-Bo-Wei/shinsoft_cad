@@ -29,7 +29,8 @@ LAYERS = {
 @dataclass(frozen=True)
 class Prim:
     layer: str
-    kind: str  # line | poly | circle | arc | text | solid
+    #: line | poly | circle | arc | text | solid | fill (``pts`` = triangles, ``text`` = "#rrggbb") | image (``pts`` = two corners, ``text`` = key in ``SheetRender.images``)
+    kind: str
     pts: tuple[Vec2, ...] = ()
     r: float = 0.0
     a0: float = 0.0
@@ -124,6 +125,10 @@ class SheetRender:
     dangling: dict[str, str] = field(default_factory=dict)
     #: The dimensions of the sheet as definitions (the DXF export writes them as DIMENSION entities).
     dim_entities: list[DimEntity] = field(default_factory=list)
+    #: The user layers (圖層) of the drawing by name: ``{"color": "#rrggbb", "linetype": ..., "visible": bool, "print": bool}``.
+    layers: dict[str, dict] = field(default_factory=dict)
+    #: Pictures of the sheet format (logos): key -> (file bytes, display name); ``image`` prims refer to them by key.
+    images: dict[str, tuple[bytes, str]] = field(default_factory=dict)
 
     def by_layer(self) -> dict[str, list[Prim]]:
         out: dict[str, list[Prim]] = {}

@@ -343,7 +343,7 @@ def test_new_tools_have_icons_chinese_tooltips_and_sit_in_the_sketch_tab(window)
         assert text in action.toolTip() or action.statusTip()
     assert icons.icon_path("on_edge") is not None
     group = manager.group_of(editor.tool_actions["ellipse"])
-    assert group is not None and tuple(group.actions) == (editor.tool_actions["ellipse"], editor.tool_actions["ellipse_partial"])
+    assert group is not None and tuple(group.actions) == tuple(editor.tool_actions[n] for n in ("ellipse", "ellipse_partial", "polygon"))
     for button in manager.buttons("草圖"):
         assert not button.icon().isNull()
 

@@ -741,6 +741,10 @@ class CadInteractorStyle(vtk.vtkInteractorStyleUser):
         """True while Ctrl is held (for click callbacks)."""
         return bool(self._interactor is not None and self._interactor.GetControlKey())
 
+    def alt_down(self) -> bool:
+        """True while Alt is held (SmartMates: Alt-drag in the assembly)."""
+        return bool(self._interactor is not None and self._interactor.GetAltKey())
+
     def _left_drag_move(self) -> bool:
         """Handle a mouse move while the left button is down; True when a custom drag consumed it."""
         press = self._press_pos.get("left")

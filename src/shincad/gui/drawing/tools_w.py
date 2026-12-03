@@ -7,9 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt
 
+from shincad.core.units import format_length, parse_length
 from shincad.drawing import clip2d
 from shincad.drawing.render import view_transform
 from shincad.gui.drawing.tools import Tool
+from shincad.gui.units_ui import units_of_controller
 
 if TYPE_CHECKING:
     from shincad.gui.drawing.window import DrawingWindow
@@ -247,11 +249,12 @@ class BrokenOutSectionTool(ProfileTool):
     hint = "在視圖上按圓心再按圓周上的一點，畫出要切開的圓形範圍；按住 Shift 再按第一點＝改畫封閉雲形線（逐點按，按兩下結束）。然後輸入切除深度。"
 
     def finish(self, view: dict[str, Any], profile: dict[str, Any]) -> bool:
-        text = self.win.ask_text("局部剖視", "切除深度（mm，從視圖最前面的表面往內算）：", "5", False)
+        units = units_of_controller(self.win.controller)  # typed in the drawing's units; 5 mm stays the default
+        text = self.win.ask_text("局部剖視", f"切除深度（{units.length}，從視圖最前面的表面往內算）：", format_length(5.0, units), False)
         if not text:
             return False
         try:
-            depth = float(text)
+            depth = parse_length(text, units)
         except ValueError:
             self.win.status("深度必須是數字")
             return False

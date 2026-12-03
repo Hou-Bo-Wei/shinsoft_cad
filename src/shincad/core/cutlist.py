@@ -44,8 +44,8 @@ class CutListRow:
 
     @property
     def name(self) -> str:
-        """Tree label such as ``切割清單項目1(4)``: item number and quantity."""
-        return f"切割清單項目{self.item}({self.quantity})"
+        """Tree label such as ``除料清單項目1(4)``: item number and quantity."""
+        return f"除料清單項目{self.item}({self.quantity})"
 
     def as_cells(self) -> list[str]:
         return [

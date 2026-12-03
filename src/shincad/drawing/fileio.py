@@ -42,14 +42,27 @@ def _part_material_name(model_path: str) -> str:
 
 
 def new_drawing_document(
-    model_path: str = "", name: str = DEFAULT_NAME, *, sheet_size: str = "A3", orientation: str = "landscape", projection: str = "first"
+    model_path: str = "", name: str = DEFAULT_NAME, *, sheet_size: str = "A3", orientation: str = "landscape", projection: str = "first",
+    sheet_format: str = "",
 ) -> Document:
-    """A drawing document with one empty sheet that refers to the part or assembly file at ``model_path``."""
+    """A drawing document with one empty sheet that refers to the part or assembly file at ``model_path``.
+
+    ``sheet_format`` (``CNS``, ``ISO``, ``CNS A3`` … or the path of a ``.shdrt`` file) gives the first sheet that 圖頁格式 instead of
+    the fixed default title block."""
     document = Document(name=name)
     document.drawing_data = empty_drawing_data(
         str(Path(model_path).resolve()) if model_path else "", model_kind_of(model_path) if model_path else "none",
         sheet_size, orientation, projection,
     )
+    if sheet_format:
+        from shincad.drawing.sheet_format import resolve_format_spec
+        from shincad.drawing.model import SHEET_SIZES
+
+        sheet = document.drawing_data["sheets"][0]
+        fmt, sets_size = resolve_format_spec(sheet_format, sheet)
+        if sets_size and fmt.get("size") in SHEET_SIZES:
+            sheet["size"] = fmt["size"]
+        sheet["format"] = copy.deepcopy(fmt)
     title = document.drawing_data["title"]
     title["date"] = date.today().strftime("%Y-%m-%d")
     if model_path:

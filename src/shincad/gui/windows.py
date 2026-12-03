@@ -61,7 +61,7 @@ def open_drawing_window(
             options = setup or {}
             window.controller.new(
                 model_path, sheet_size=options.get("sheet_size", "A3"), orientation=options.get("orientation", "landscape"),
-                projection=options.get("projection", "first"),
+                projection=options.get("projection", "first"), sheet_format=options.get("sheet_format", ""),
             )
             if options.get("standard_views", True) and model_path:
                 result = window.controller.execute("view_standard_add", {}, report=False)

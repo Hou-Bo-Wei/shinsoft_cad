@@ -173,7 +173,7 @@ def _remove_views(drawing: dict[str, Any], view_id: str) -> list[str]:
     for child in _children(drawing, view_id):
         ids.extend(_remove_views(drawing, child["id"]))
     drawing["views"] = [v for v in drawing["views"] if v["id"] != view_id]
-    for key in ("dimensions", "marks", "balloons", "annotations", "tables"):
+    for key in ("dimensions", "marks", "balloons", "annotations", "tables", "sketch_items"):
         drawing[key] = [item for item in drawing.get(key, []) if item.get("view") != view_id]
     return ids
 
@@ -205,6 +205,9 @@ def _cmd_drawing_info(document: "Document", params: dict) -> dict:
         "notes": [{"id": n["id"], "text": n["text"]} for n in drawing["notes"]],
         "annotations": [{"id": a["id"], "view": a.get("view"), "kind": a.get("kind")} for a in drawing.get("annotations", [])],
         "tables": [{"id": t["id"], "kind": t["kind"], "sheet": t["sheet"]} for t in drawing["tables"]],
+        "layers": [{"name": layer["name"], "color": layer.get("color"), "linetype": layer.get("linetype"), "visible": layer.get("visible", True), "print": layer.get("print", True)} for layer in drawing.get("layers", [])],
+        "sketch_items": [{"id": i["id"], "kind": i["kind"], "view": i.get("view"), "sheet": i.get("sheet")} for i in drawing.get("sketch_items", [])],
+        "sheet_formats": {s["id"]: (s["format"].get("name", "自訂") if s.get("format") else None) for s in drawing["sheets"]},
     }
 
 
@@ -254,6 +257,7 @@ def _cmd_sheet_delete(document: "Document", params: dict) -> dict:
             _remove_views(drawing, view["id"])
     drawing["notes"] = [n for n in drawing["notes"] if n.get("sheet") != sheet["id"]]
     drawing["tables"] = [t for t in drawing["tables"] if t.get("sheet") != sheet["id"]]
+    drawing["sketch_items"] = [i for i in drawing.get("sketch_items", []) if i.get("sheet") != sheet["id"]]
     drawing["sheets"].remove(sheet)
     return {}
 
@@ -281,6 +285,9 @@ def _cmd_view_add(document: "Document", params: dict) -> dict:
         "display": params.get("display", "hidden_removed"),
         "tangent": bool(params.get("tangent", False)),
     }
+    for key in ("tangent_style", "threads"):  # Wave AL: per-view display options (only stored when given)
+        if params.get(key) is not None:
+            fields[key] = params[key]
     if params.get("scale") is not None:
         fields["scale"] = _scale_value(params["scale"])
     _check_exploded(drawing, params, fields)
@@ -490,9 +497,11 @@ def _cmd_view_detail_add(document: "Document", params: dict) -> dict:
 def _cmd_view_edit(document: "Document", params: dict) -> dict:
     drawing = _drawing(document)
     view = _lookup(drawing, "views", params["view_id"])
-    for key in ("name", "tangent"):
+    for key in ("name", "tangent", "tangent_style", "threads"):
         if params.get(key) is not None:
             view[key] = params[key]
+    if params.get("tangent_style") is not None:
+        view["tangent"] = params["tangent_style"] != "removed"  # keep the older flag in step for code that only reads it
     if params.get("display") is not None:
         view["display"] = params["display"]
     if params.get("scale") is not None:
@@ -916,6 +925,7 @@ def _cmd_balloon_add(document: "Document", params: dict) -> dict:
 
 
 def _cmd_balloon_auto_add(document: "Document", params: dict) -> dict:
+    from shincad.drawing.balloon_layout import layout_around, stack_groups
     from shincad.drawing.bom import bom_rows
 
     drawing = _drawing(document)
@@ -923,17 +933,28 @@ def _cmd_balloon_auto_add(document: "Document", params: dict) -> dict:
     source = _source(drawing)
     if not source.components:
         raise CommandError("只有組合件工程圖才有零件號球")
+    layout = params.get("layout", "around")
     done = {b["item"] for b in drawing["balloons"] if b["view"] == view["id"]}
-    added: list[str] = []
-    for index, row in enumerate(bom_rows(source)):
+    done |= {int(i) for b in drawing["balloons"] if b["view"] == view["id"] for i in b.get("stack") or []}
+    rows, targets = [], []
+    for row in bom_rows(source):
         if row["item"] in done:
             continue
         component = next(c for c in source.components if c.path == row["path"])
-        target = _component_target(drawing, view, source, component)
-        balloon = {
-            "id": document.new_id("balloon"), "view": view["id"], "item": row["item"], "target": target,
-            "pos": _balloon_position(drawing, view, source, target, index),
-        }
+        rows.append(row)
+        targets.append(tuple(_component_target(drawing, view, source, component)))
+    scale = view_scale(drawing, view)
+    groups = stack_groups(targets, scale) if params.get("stack") else [[i] for i in range(len(rows))]
+    heads = [targets[g[0]] for g in groups]
+    if layout == "radial":
+        positions = [_balloon_position(drawing, view, source, list(t), i) for i, t in enumerate(heads)]
+    else:
+        positions = [list(p) for p in layout_around(_view_box(drawing, view, source), scale, list(heads))]
+    added: list[str] = []
+    for group, target, pos in zip(groups, heads, positions):
+        balloon = {"id": document.new_id("balloon"), "view": view["id"], "item": rows[group[0]]["item"], "target": list(target), "pos": list(pos)}
+        if len(group) > 1:
+            balloon["stack"] = [rows[i]["item"] for i in group[1:]]
         drawing["balloons"].append(balloon)
         added.append(balloon["id"])
     return {"balloon_ids": added}
@@ -948,6 +969,11 @@ def _cmd_balloon_edit(document: "Document", params: dict) -> dict:
         balloon["target"] = _point(params["target"], "target")
     if params.get("item") is not None:
         balloon["item"] = int(params["item"])
+    if params.get("stack") is not None:  # 堆疊零件號球: extra item numbers drawn as more balloons on the same leader
+        if params["stack"]:
+            balloon["stack"] = [int(i) for i in params["stack"]]
+        else:
+            balloon.pop("stack", None)
     return {"balloon_id": balloon["id"]}
 
 
@@ -1032,7 +1058,9 @@ def _schema(*required: str, **properties: dict) -> dict:
 _SHEET_ID = {"type": "string", "description": "圖頁 id（省略＝第一張圖頁）"}
 _VIEW_ID = {"type": "string", "description": "視圖 id（可用 drawing_info 查詢）"}
 _POSITION = {**_VEC2, "description": "位置 [x, y]：圖紙座標（mm），原點在圖紙左下角，視圖的位置是它的中心（模型外框中心的投影點）"}
-_DISPLAY = {"type": "string", "enum": list(DISPLAY_MODES), "description": "顯示樣式：hidden_removed 移除隱藏線、hidden_dashed 隱藏線以虛線顯示、wireframe 線架構（全部畫成實線）"}
+_DISPLAY = {"type": "string", "enum": list(DISPLAY_MODES), "description": "顯示樣式：hidden_removed 移除隱藏線、hidden_dashed 隱藏線以虛線顯示、wireframe 線架構（全部畫成實線）、shaded 帶邊線塗彩（模型視角／投影視圖／輔助視圖的面塗上明暗，邊線畫在上面）"}
+_TANGENT_STYLE = {"type": "string", "enum": ["visible", "dashed", "removed"], "description": "相切邊線：visible 實線顯示、dashed 虛線顯示、removed 移除（優先於 tangent）"}
+_THREADS = {"type": "boolean", "description": "是否顯示裝飾螺紋（ISO 6410 細線；預設 true）"}
 _SCALE = {"type": ["string", "number"], "description": "比例，例如 \"1:2\"、\"2:1\" 或 0.5（省略＝沿用圖頁比例）"}
 
 
@@ -1084,6 +1112,7 @@ def _specs() -> list[CommandSpec]:
             _schema(
                 "orientation", sheet_id=_SHEET_ID, orientation={"type": "string", "enum": list(ORIENTATIONS)}, position=_POSITION,
                 scale=_SCALE, display=_DISPLAY, tangent={"type": "boolean", "description": "是否顯示相切邊線"}, name={"type": "string"},
+                tangent_style=_TANGENT_STYLE, threads=_THREADS,
                 exploded={"type": "boolean", "description": "以爆炸狀態顯示（只用於組合件工程圖；採用組合件的爆炸視圖步驟；投影、剖面、細部視圖跟隨來源視圖）"},
             ),
             _cmd_view_add,
@@ -1140,6 +1169,7 @@ def _specs() -> list[CommandSpec]:
             "編輯視圖",
             _schema(
                 "view_id", view_id=_VIEW_ID, position=_POSITION, scale=_SCALE, display=_DISPLAY, tangent={"type": "boolean"},
+                tangent_style=_TANGENT_STYLE, threads=_THREADS,
                 name={"type": "string"}, orientation={"type": "string", "enum": list(ORIENTATIONS)}, flip={"type": "boolean"},
 section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
                 horizontal={"type": "boolean", "description": "輔助視圖的「旋轉到水平」：true＝參考邊呈水平；false＝跟著參考邊傾斜"},
@@ -1237,10 +1267,20 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
             ),
             _cmd_balloon_add,
         ),
-        spec("balloon_auto_add", "替視圖補上材料明細表每個項次的零件號球（已有的略過）。回傳 data.balloon_ids。", "自動零件號球", _schema("view_id", view_id=_VIEW_ID), _cmd_balloon_auto_add),
+        spec(
+            "balloon_auto_add",
+            "替視圖補上材料明細表每個項次的零件號球（已有的略過）。layout：around（預設）依零組件的方位排在視圖外圍一圈、號球不重疊，radial 從視圖中心往外放射；"
+            "stack＝true 時，在視圖上靠得很近（6 mm 內）的零組件合併成一組堆疊號球（共用一條引線，例如螺栓、墊圈、螺帽）。回傳 data.balloon_ids。",
+            "自動零件號球",
+            _schema("view_id", view_id=_VIEW_ID, layout={"type": "string", "enum": ["around", "radial"]}, stack={"type": "boolean", "description": "把很靠近的零組件合成堆疊號球"}),
+            _cmd_balloon_auto_add,
+        ),
         spec(
             "balloon_edit", "移動零件號球或改項次。", "編輯零件號球",
-            _schema("balloon_id", balloon_id={"type": "string"}, position=_VEC2, target=_VEC2, item={"type": "integer", "minimum": 1}), _cmd_balloon_edit,
+            _schema(
+                "balloon_id", balloon_id={"type": "string"}, position=_VEC2, target=_VEC2, item={"type": "integer", "minimum": 1},
+                stack={"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "堆疊的其他項次（依序往外疊在第一個號球旁）；空陣列＝取消堆疊"},
+            ), _cmd_balloon_edit,
         ),
         spec("balloon_delete", "刪除零件號球。", "刪除零件號球", _schema("balloon_id", balloon_id={"type": "string"}), _cmd_balloon_delete),
         spec(
@@ -1282,9 +1322,12 @@ section_line={"type": "array", "items": _VEC2, "minItems": 2, "maxItems": 2},
 
 def register_commands(registry: CommandRegistry) -> None:
     """Register the drawing commands (idempotent)."""
-    from shincad.drawing import annotation_commands, cutlist_table, view_commands
+    from shincad.drawing import (
+        annotation_commands, bom_options, cutlist_table, dsketch, layers, sheet_format, view_commands, weld_symbols,
+    )
 
-    for command in [*_specs(), *view_commands.specs(), *annotation_commands.specs(), *cutlist_table.specs()]:
+    wave_al = [*sheet_format.specs(), *layers.specs(), *dsketch.specs(), *weld_symbols.specs(), *bom_options.specs()]
+    for command in [*_specs(), *view_commands.specs(), *annotation_commands.specs(), *cutlist_table.specs(), *wave_al]:
         try:
             registry.register(command)
         except DuplicateCommandError:

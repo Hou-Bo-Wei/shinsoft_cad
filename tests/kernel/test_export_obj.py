@@ -200,7 +200,7 @@ def test_export_obj_write_text_fails_no_residue(tmp_path, monkeypatch):
 
 
 def test_export_obj_tolerance_changes_triangles_only_with_fine_tol(tmp_path):
-    """tolerance=0.5 与 0.1 在圓柱上結果相同；0.001 必須更細。"""
+    """tolerance=0.5 與 0.1 在圓柱上結果相同；0.001 必須更細。"""
     shape = make_cylinder(3.0, 10.0)
 
     def count(tol):

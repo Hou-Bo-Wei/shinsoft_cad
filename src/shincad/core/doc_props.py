@@ -173,7 +173,8 @@ def apply_changes(current: DocumentProperties, changes: dict[str, Any]) -> Docum
 
 def set_properties(document: "Document", properties: DocumentProperties) -> None:
     """Store ``properties`` on the document (an all-default set stores nothing, so old files stay byte-identical)."""
-    document.props = {} if properties.is_default else copy.deepcopy(properties.to_dict())
+    extras = {k: v for k, v in document.props.items() if k not in ("units", "standard", "grid")}  # e.g. the stress studies
+    document.props = {**({} if properties.is_default else copy.deepcopy(properties.to_dict())), **extras}
 
 
 STANDARDS = tuple(STANDARD_LABELS)

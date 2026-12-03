@@ -55,7 +55,8 @@ WAVE_AJ_TYPES = [
     "parting_surface", "tooling_split",
 ]
 WAVE_AI_TYPES = ["wrap", "split_line", "scale", "flex"]
-LAZY_TYPES = WAVE_U_TYPES + WAVE_AB_TYPES + WAVE_AD_TYPES + WAVE_AC_TYPES + WAVE_AE_TYPES + WAVE_AJ_TYPES + WAVE_AI_TYPES
+WAVE_AM_TYPES = ["mate_reference"]
+LAZY_TYPES = WAVE_U_TYPES + WAVE_AB_TYPES + WAVE_AD_TYPES + WAVE_AC_TYPES + WAVE_AE_TYPES + WAVE_AJ_TYPES + WAVE_AI_TYPES + WAVE_AM_TYPES
 SRC = Path(__file__).resolve().parents[2] / "src"
 
 

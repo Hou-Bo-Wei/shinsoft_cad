@@ -25,7 +25,7 @@ from shincad.gui.pick_scene import (
 from shincad.gui.selection import Pick
 from shincad.kernel.mesh import discretize_edges, tessellate_faces
 
-__all__ = ["AssemblyPickScene", "LocalMesh", "local_mesh"]
+__all__ = ["AssemblyPickScene", "LocalMesh", "coarse_mesh", "local_mesh"]
 
 
 @dataclass
@@ -61,6 +61,12 @@ def local_mesh(shape) -> LocalMesh:  # type: ignore[no-untyped-def]
         _CACHE.clear()
     _CACHE[id(shape)] = (shape, result)
     return result
+
+
+def coarse_mesh(vertices: np.ndarray, triangles: np.ndarray) -> LocalMesh:
+    """Pick geometry of a 輕量化 component: its cached triangles as one face (no edges, no vertices to pick)."""
+    tri = np.asarray(vertices, dtype=float)[np.asarray(triangles, dtype=int)] if len(triangles) else np.zeros((0, 3, 3))
+    return LocalMesh(tri, np.zeros(len(tri), dtype=int), [], np.zeros((0, 3)))
 
 
 class AssemblyPickScene(PickScene):

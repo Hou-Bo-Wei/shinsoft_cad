@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QMarginsF, QRectF, QSizeF, Qt
 from PySide6.QtGui import QPageLayout, QPageSize, QPainter, QPdfWriter
 
+from shincad.drawing.layers import printable
 from shincad.gui.drawing.scene import SheetScene
 
 __all__ = ["export_pdf"]
@@ -25,7 +26,7 @@ def export_pdf(controller, path: str | Path) -> Path:  # type: ignore[no-untyped
     painter: QPainter | None = None
     try:
         for sheet in controller.drawing["sheets"]:
-            render = controller.render(sheet["id"])
+            render = printable(controller.render(sheet["id"]))  # layers whose 列印 flag is off stay out of the PDF
             size = QPageSize(QSizeF(render.width, render.height), QPageSize.Unit.Millimeter)
             if painter is None:
                 writer.setPageSize(size)

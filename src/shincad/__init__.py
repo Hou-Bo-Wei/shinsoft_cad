@@ -35,3 +35,6 @@ _plugins.register_provider("shincad.core.sheetmetal_convert_features")
 _plugins.register_provider("shincad.sketch.sheetmetal_profile_features")
 _plugins.register_provider("shincad.core.mold_features")
 _plugins.register_provider("shincad.sketch.mold_features")
+
+# Wave AM: 結合參考 (mate reference) feature of parts.
+_plugins.register_provider("shincad.assembly.mate_ref_features")

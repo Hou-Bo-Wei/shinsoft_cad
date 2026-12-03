@@ -10,7 +10,7 @@ from typing import Any
 
 import cadquery
 
-__all__ = ["ASSEMBLY_SUFFIX", "PartDatum", "PartLibrary", "PartPoint", "SubNode", "library"]
+__all__ = ["ASSEMBLY_SUFFIX", "PartDatum", "PartLibrary", "PartMateRef", "PartPoint", "SubNode", "library"]
 
 ASSEMBLY_SUFFIX = ".shasm"
 
@@ -48,6 +48,21 @@ class PartDatum:
 
 
 @dataclass(frozen=True)
+class PartMateRef:
+    """A 結合參考 of a part (feature ``mate_reference``): an entity that mates by itself when inserted near a match."""
+
+    id: str  # feature id
+    name: str  # what two parts must share to match
+    #: "face" | "edge" | "vertex"
+    kind: str
+    selector: dict
+    #: a mate type, or "auto" (the obvious one for the two entities)
+    mate_type: str = "auto"
+    #: "aligned" | "anti_aligned" | "closest"
+    alignment: str = "closest"
+
+
+@dataclass(frozen=True)
 class SubNode:
     """One component of a subassembly file (for the nested tree and the BOM), recursively."""
 
@@ -82,6 +97,7 @@ class _Entry:
     props: tuple[tuple[str, str], ...] = ()
     #: The part's material snapshot (``Part.material``: name, density kg/m³ ...), when it has one (for mass properties).
     material: dict | None = None
+    mate_refs: tuple[PartMateRef, ...] = ()
 
 
 def _datums(part) -> tuple[PartDatum, ...]:  # type: ignore[no-untyped-def]
@@ -125,6 +141,19 @@ def _properties(part) -> tuple[tuple[str, str], ...]:  # type: ignore[no-untyped
 def _material_of(part) -> dict | None:  # type: ignore[no-untyped-def]
     material = getattr(part, "material", None)
     return dict(material) if isinstance(material, dict) and material.get("density") else None
+
+
+def _mate_refs(part) -> tuple[PartMateRef, ...]:  # type: ignore[no-untyped-def]
+    found: list[PartMateRef] = []
+    for feature in part.features:
+        data = part.resolved.get(feature.id)
+        if feature.suppressed or not isinstance(data, dict) or data.get("kind") != "mate_reference":
+            continue
+        found.append(PartMateRef(
+            feature.id, feature.name, str(data["entity"]["kind"]), dict(data["entity"]["selector"]),
+            str(data.get("mate_type", "auto")), str(data.get("alignment", "closest")),
+        ))
+    return tuple(found)
 
 
 def _routing_points(part) -> tuple[PartPoint, ...]:  # type: ignore[no-untyped-def]
@@ -206,9 +235,16 @@ class PartLibrary:
                     part.configs.activate(config)
                     part.rebuild()
                 if part is None or part.shape is None:
-                    result = _Entry(stamp, None, f"零件檔 '{target.name}' 沒有實體")
+                    result = _Entry(
+                        stamp, None,
+                        f"零件檔 '{target.name}' 還沒有實體（先在組合件中編輯零件，畫草圖並加伸長等特徵）" if part is not None and part.features
+                        else f"零件檔 '{target.name}' 沒有實體",
+                    )
                 else:
-                    result = _Entry(stamp, part.shape, "", _routing_points(part), _datums(part), props=_properties(part), material=_material_of(part))
+                    result = _Entry(
+                        stamp, part.shape, "", _routing_points(part), _datums(part), props=_properties(part),
+                        material=_material_of(part), mate_refs=_mate_refs(part),
+                    )
             self._entries[key] = result
             return result.shape, result.error
 
@@ -226,7 +262,7 @@ class PartLibrary:
         self._loading.add(key)
         try:
             try:
-                document = load_assembly(target)
+                document = load_assembly(target, lightweight=False)
                 assembly = get_assembly(document)
             except FileFormatError as exc:
                 return _Entry(own, None, str(exc))
@@ -314,6 +350,13 @@ class PartLibrary:
         with self._lock:
             entry = self._entries.get(_key(path, config))
             return entry.datums if entry is not None else ()
+
+    def mate_references(self, path: str | os.PathLike, config: str = "") -> tuple[PartMateRef, ...]:
+        """The 結合參考 of the part file (empty when it has none or cannot be loaded)."""
+        self.load(path, config)
+        with self._lock:
+            entry = self._entries.get(_key(path, config))
+            return entry.mate_refs if entry is not None else ()
 
     def is_stale(self, path: str | os.PathLike) -> bool:
         """True when the file changed (or appeared/vanished) since it was last loaded."""

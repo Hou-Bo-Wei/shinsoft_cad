@@ -1211,7 +1211,7 @@ def external_env_for_part(part, before_feature_id: str | None = None) -> tuple[E
             raise ExternalReferenceError(str(exc)) from None
 
     shape = part.shape_before(before_feature_id) if before_feature_id is not None else part.shape
-    return ExternalEnv(shape, ref_plane, ref_axis, sketch_of), listing
+    return ExternalEnv(shape, ref_plane, ref_axis, sketch_of, getattr(part, "asm_context", None)), listing
 
 
 def register_sketch_features() -> None:

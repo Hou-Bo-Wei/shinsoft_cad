@@ -82,6 +82,7 @@ class MaterialDialog(QDialog):
         self.density = self._spin(0.01, 30000.0, 2, " kg/m³")
         self.modulus = self._spin(0.0, 2000.0, 3, " GPa")
         self.poisson = self._spin(0.0, 0.499, 3, "")
+        self.yield_strength = self._spin(0.0, 20000.0, 1, " MPa")
         self.color_button = QPushButton("", self)
         self.color_button.setToolTip("按一下選擇材質顏色")
         self.color_button.clicked.connect(self._pick_color)
@@ -90,6 +91,7 @@ class MaterialDialog(QDialog):
         form.addRow("密度", self.density)
         form.addRow("彈性係數 E", self.modulus)
         form.addRow("浦松比 ν", self.poisson)
+        form.addRow("降伏強度", self.yield_strength)
         form.addRow("顏色", self.color_button)
         right.addWidget(box)
         for edit in (self.name_edit, self.category_edit):
@@ -202,11 +204,12 @@ class MaterialDialog(QDialog):
                 self.density.setValue(material.density)
                 self.modulus.setValue(material.elastic_modulus)
                 self.poisson.setValue(material.poisson_ratio)
+                self.yield_strength.setValue(material.yield_strength)
                 self._set_color(material.color)
         finally:
             self._loading = False
         enabled = material is not None
-        for widget in (self.name_edit, self.category_edit, self.density, self.modulus, self.poisson, self.color_button,
+        for widget in (self.name_edit, self.category_edit, self.density, self.modulus, self.poisson, self.yield_strength, self.color_button,
                        self.save_button, self.delete_button, self.new_button, self.apply_button):
             widget.setEnabled(enabled)
         self.save_button.setText("儲存變更")
@@ -229,6 +232,7 @@ class MaterialDialog(QDialog):
             density=self.density.value(),
             elastic_modulus=self.modulus.value(),
             poisson_ratio=self.poisson.value(),
+            yield_strength=self.yield_strength.value(),
             color=self._color,
             category=self.category_edit.text().strip() or CUSTOM_CATEGORY,
         )
@@ -278,7 +282,7 @@ class MaterialDialog(QDialog):
             number += 1
             new_name = f"{source.name} 副本{number}"
         try:
-            self.library.add(Material(new_name, source.density, source.elastic_modulus, source.poisson_ratio, source.color, CUSTOM_CATEGORY))
+            self.library.add(Material(new_name, source.density, source.elastic_modulus, source.poisson_ratio, source.color, CUSTOM_CATEGORY, source.yield_strength))
             self.library.save()
         except (MaterialError, OSError) as exc:
             self._report(str(exc))

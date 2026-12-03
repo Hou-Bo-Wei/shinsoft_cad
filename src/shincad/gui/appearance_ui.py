@@ -317,8 +317,11 @@ class AppearanceTools(QObject):
         if not str(path).lower().endswith(".png"):
             path = f"{path}.png"
         try:
-            threads = window.viewport_sync.threads.actors  # type: ignore[attr-defined]
-            width, height = render_image(window.viewport.scene, path, options, extra_actors=threads)  # type: ignore[attr-defined]
+            extra = list(window.viewport_sync.threads.actors)  # type: ignore[attr-defined]
+            section = getattr(window.viewport, "section_view", None)  # type: ignore[attr-defined]
+            if section is not None and section.active:
+                extra += section.export_actors()  # the cut is clipped on the shared mappers; the caps close it
+            width, height = render_image(window.viewport.scene, path, options, extra_actors=extra)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001  (a failed export is reported, not raised)
             _logger.exception("image export failed")
             window.statusBar().showMessage(f"影像輸出失敗：{exc}", 8000)

@@ -6,7 +6,6 @@ from PySide6.QtCore import QSize, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -24,6 +23,8 @@ from shincad.assembly.routing_model import DEFAULT_CLEARANCE, ROUTE_MODE_LABELS,
 from shincad.gui.assembly.controller import AssemblyController
 from shincad.gui.assembly.routing_display import Marker
 from shincad.gui.icons import icon
+from shincad.gui.unit_spin import UnitSpinBox
+from shincad.gui.units_ui import units_of_controller
 
 DEFAULT_BEND_RADIUS = 10.0
 
@@ -39,6 +40,9 @@ class RoutePanel(QWidget):
 
     #: The panel closed: True when a route was made or changed.
     finished = Signal(bool)
+
+    def _units(self):  # type: ignore[no-untyped-def]
+        return units_of_controller(self.controller)
 
     def __init__(self, controller: AssemblyController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -81,17 +85,15 @@ class RoutePanel(QWidget):
             self.mode_combo.addItem(ROUTE_MODE_LABELS[mode], mode)
         self.mode_combo.setToolTip("正交＝自動以水平／垂直線段連接並圓角；折線＝只經過指定的點；曲線＝平滑曲線")
         form.addRow("佈線方式", self.mode_combo)
-        self.bend_spin = QDoubleSpinBox()
+        self.bend_spin = UnitSpinBox("length", self._units)
         self.bend_spin.setRange(0.0, 500.0)
         self.bend_spin.setDecimals(1)
-        self.bend_spin.setSuffix(" mm")
         self.bend_spin.setValue(DEFAULT_BEND_RADIUS)
         self.bend_spin.setToolTip("轉角圓角半徑；至少會取佈線內電線的最小彎折半徑")
         form.addRow("彎折半徑", self.bend_spin)
-        self.diameter_spin = QDoubleSpinBox()
+        self.diameter_spin = UnitSpinBox("length", self._units)
         self.diameter_spin.setRange(0.0, 100.0)
         self.diameter_spin.setDecimals(2)
-        self.diameter_spin.setSuffix(" mm")
         self.diameter_spin.setSpecialValueText("自動")
         self.diameter_spin.setToolTip("線束直徑；自動＝依指派的電線計算")
         form.addRow("線束直徑", self.diameter_spin)
@@ -99,10 +101,9 @@ class RoutePanel(QWidget):
         self.avoid_check.setChecked(True)
         self.avoid_check.setToolTip("佈線自動繞開其他零組件（不含起點、終點與經過的接頭、線夾；正交、折線、曲線都有效）；繞不過去時改用不避障的路徑並提示")
         form.addRow("自動佈線", self.avoid_check)
-        self.clearance_spin = QDoubleSpinBox()
+        self.clearance_spin = UnitSpinBox("length", self._units)
         self.clearance_spin.setRange(0.0, 200.0)
         self.clearance_spin.setDecimals(1)
-        self.clearance_spin.setSuffix(" mm")
         self.clearance_spin.setValue(DEFAULT_CLEARANCE)
         self.clearance_spin.setToolTip("線束表面與零組件之間保持的間隙")
         form.addRow("間隙", self.clearance_spin)

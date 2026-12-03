@@ -315,6 +315,10 @@ def anno_prims(anno: dict[str, Any], to_paper: Callable[[Vec2], Vec2], scale: fl
         return _gdt_prims(anno, to_paper, owner)
     if kind == "datum":
         return _datum_prims(anno, to_paper, owner)
+    if kind == "weld":
+        from shincad.drawing.weld_symbols import weld_prims
+
+        return weld_prims(anno, to_paper, scale)
     return []
 
 
@@ -329,4 +333,8 @@ def annotation_summary(anno: dict[str, Any]) -> str:
         return f"{label} {_tolerance_text(anno)}"
     if kind == "datum":
         return f"基準特徵 {_fmt(anno.get('label', ''))}"
+    if kind == "weld":
+        from shincad.drawing.weld_symbols import weld_summary
+
+        return weld_summary(anno)
     return "符號標註"

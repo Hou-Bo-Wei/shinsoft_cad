@@ -195,16 +195,15 @@ def test_sketch_tab_has_the_solidworks_buttons_and_drop_downs(window, mouse):
     families = (
         ("line", "centerline"),
         ("rectangle", "center_rectangle", "rect_3pt", "parallelogram"),
-        ("circle", "circle_3pt"),
-        ("arc", "arc_3pt", "arc_tangent"),
+        ("circle", "circle_3pt", "arc", "arc_3pt", "arc_tangent"),
+        ("ellipse", "ellipse_partial", "polygon"),
         ("trim", "extend", "split_entity"),
         ("slot", "slot_center", "slot_arc3", "slot_arc_center"),
         ("spline", "equation_curve"),
-        ("convert_entities", "intersection_curve"),
-        ("make_block", "insert_block", "edit_block", "explode_block"),
+        ("convert_entities", "intersection_curve", "offset", "mirror_sketch"),
+        ("make_block", "insert_block", "edit_block", "explode_block", "sketch_picture"),
         ("fillet_sketch", "chamfer_sketch"),
-        ("pattern_linear_sketch", "pattern_circular_sketch"),
-        ("move_entities", "copy_entities", "rotate_entities", "scale_entities"),
+        ("move_entities", "copy_entities", "rotate_entities", "scale_entities", "pattern_linear_sketch", "pattern_circular_sketch"),
     )
     for names in families:
         group = manager.group_of(editor.tool_actions[names[0]])
@@ -215,16 +214,18 @@ def test_sketch_tab_has_the_solidworks_buttons_and_drop_downs(window, mouse):
     for name, action in editor.tool_actions.items():
         if name != "select":  # 選取 is Esc or the right-click menu, as in SolidWorks
             assert action in in_tab, name
-    for single in ("dimension", "polygon", "point", "offset", "mirror_sketch", "sketch_picture"):
+    for single in ("dimension", "point", "text"):  # 點／文字 are small stacked buttons
         assert manager.group_of(editor.tool_actions[single]) is None
     # SolidWorks' order: 草圖, 智慧型尺寸, 直線, 矩形, 直槽口, 圓, 弧, 多邊形, 草圖圓角, 點 | 修剪圖元, 轉換圖元, ...
     texts = [a.text() for a in in_tab]
     assert texts[:3] == ["結束草圖", "智慧型尺寸", "直線"]
     assert texts.index("矩形") < texts.index("直槽口") < texts.index("圓") < texts.index("圓弧") < texts.index("多邊形")
     assert texts.index("點") < texts.index("修剪圖元") < texts.index("轉換圖元") < texts.index("移動圖元")
-    # grid and snap share a drop-down, 顯示/刪除限制條件 has 加入限制條件 beside it
-    assert manager.group_of(editor.grid_action).actions == (editor.grid_action, editor.grid_snap_action)
-    assert manager.group_of(editor.relations_action).actions == (editor.relations_action, editor.add_constraint_action)
+    # grid, snap and the relation commands share one drop-down (the 草圖 tab must fit 1280 px with its names)
+    assert manager.group_of(editor.grid_action).actions == (
+        editor.grid_action, editor.grid_snap_action, editor.relations_action, editor.add_constraint_action
+    )
+    assert manager.group_of(editor.relations_action) is manager.group_of(editor.grid_action)
 
 
 def test_every_button_shows_name_and_description(window):
