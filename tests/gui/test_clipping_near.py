@@ -36,6 +36,10 @@ def open_view():
 
     def factory(size: tuple[int, int] = SIZE) -> tuple[Scene, vtk.vtkRenderWindow]:
         scene = Scene()
+        # These tests compare which geometry the near plane cuts, not shading: drop the light kit so VTK's single
+        # automatic head light is used (with the key/fill lights, faces seen from inside the part are lit and tiny
+        # near-plane differences that used to be dark-on-dark cross the colour threshold).
+        scene.renderer.RemoveAllLights()
         window = vtk.vtkRenderWindow()
         window.SetOffScreenRendering(1)
         window.SetSize(*size)

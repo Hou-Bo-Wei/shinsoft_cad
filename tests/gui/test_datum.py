@@ -402,7 +402,8 @@ def test_origin_toggle_changes_pixels(tmp_path):
     on = _render_pixels(scene, tmp_path, "origin_on")
     scene.datum.set_visible("origin", False)
     off = _render_pixels(scene, tmp_path, "origin_off")
-    diff = (on[:, :, :3].astype(int) - off[:, :, :3].astype(int)).astype(int)
+    # absolute difference: under the light kit the sphere is darker than the box in some pixels and lighter in others
+    diff = np.abs(on[:, :, :3].astype(int) - off[:, :, :3].astype(int))
     assert diff.sum() > 120
     assert diff[295:306, 395:406].sum() >= 60
 
