@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 
 from shincad.core.units import MMGS, DocUnits
 from shincad.gui.sketch import dimensioning, relations
-from shincad.gui.sketch.relations import COMPOSITE_RELATIONS, relation_label  # noqa: F401  (re-exported)
+from shincad.gui.sketch.relations import COMPOSITE_RELATIONS, constraint_display_name, relation_label  # noqa: F401  (re-exported)
 from collections.abc import Callable
 
 from shincad.gui.sketch.geometry2d import Snap, Vec2, axis_inference, dist, entity_anchor, xy
@@ -143,8 +143,8 @@ class SketchWorkspace(AiOperations):
         if result.status == "ok":
             return "完全定義" if result.dof == 0 else f"尚有 {result.dof} 個自由度"
         if result.status in ("inconsistent", "over_constrained"):
-            ids = "、".join(result.conflicting) if result.conflicting else "不明"
-            return f"限制條件衝突或多餘（紅色）：{ids}"
+            names = "、".join(constraint_display_name(self.sketch, cid) for cid in result.conflicting) if result.conflicting else "不明"
+            return f"限制條件衝突或多餘（紅色）：{names}"
         if result.status == "unsupported":
             return f"有不支援的限制條件：{'、'.join(result.unsupported)}"
         return "求解沒有收斂，請調整尺寸或限制條件"

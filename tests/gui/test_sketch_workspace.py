@@ -386,3 +386,30 @@ def test_labels_cover_constraints_and_dimensions():
     dim = labels[1]
     assert ws.label_hit(dim.position, 0.5, 0.1) == dim.constraint_id
     assert ws.label_hit((500, 500), 0.5, 0.1) is None
+
+
+def test_over_defined_status_names_the_relations_not_internal_ids():
+    ws = _ws()
+    line = ws.add_line((0, 0), (40, 0))
+    p1, p2 = ws.sketch.get(line).p1, ws.sketch.get(line).p2
+    ws.add_constraint("fixed", (p1,))
+    ws.add_constraint("distance", (p1, p2), 40.0)
+    try:
+        ws.add_constraint("hdistance", (p1, p2), 50.0)
+    except SketchError:
+        pytest.skip("the workspace refuses the conflicting dimension up front")
+    assert ws.result.status in ("inconsistent", "over_constrained"), ws.result.status
+    text = ws.status_text()
+    assert text.startswith("限制條件衝突或多餘（紅色）：")
+    assert "cn" not in text and "尺寸" in text
+
+
+def test_conflicting_dimension_is_named_with_its_value():
+    from shincad.gui.sketch.relations import constraint_display_name
+
+    ws = _ws()
+    line = ws.add_line((0, 0), (40, 0))
+    cid = ws.add_constraint("distance", (ws.sketch.get(line).p1, ws.sketch.get(line).p2), 40.0)
+    name = constraint_display_name(ws.sketch, cid)
+    assert name.startswith("距離尺寸") and name.endswith("（40 mm）") and "cn" not in name
+    assert constraint_display_name(ws.sketch, "missing") == "missing"

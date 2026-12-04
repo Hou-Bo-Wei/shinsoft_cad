@@ -47,6 +47,19 @@ def relation_label_for(sketch: Sketch, name: str, refs: Iterable[str]) -> str:
     return relation_label(name)
 
 
+def constraint_display_name(sketch: Sketch, constraint_id: str) -> str:
+    """A readable name for a constraint in messages: 「平行8」, 「水平距離3（50 mm）」 (not the internal id ``cn8``)."""
+    constraint = next((c for c in sketch.constraints if c.id == constraint_id), None)
+    if constraint is None:
+        return constraint_id
+    number = "".join(ch for ch in constraint.id if ch.isdigit())
+    spec = CONSTRAINT_SPECS.get(constraint.type)
+    if spec is not None and spec.value_required and constraint.value is not None:
+        unit = "°" if constraint.type == "angle" else " mm"
+        return f"{spec.label}尺寸{number}（{constraint.value:g}{unit}）"
+    return f"{relation_label_for(sketch, constraint.type, constraint.refs)}{number}"
+
+
 # -- typed values ------------------------------------------------------------------------------------
 
 
