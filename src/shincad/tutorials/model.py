@@ -36,7 +36,7 @@ CATEGORIES: tuple[str, ...] = ("入門", "零件", "組合件", "工程圖", "�
 KINDS: tuple[str, ...] = ("part", "assembly", "drawing")
 KIND_LABELS = {"part": "零件", "assembly": "組合件", "drawing": "工程圖"}
 #: Lesson numbers by category (the number is also the file prefix of the generated text lesson).
-NUMBER_RANGES = {"入門": (1, 9), "零件": (10, 29), "組合件": (30, 39), "工程圖": (40, 49), "進階": (50, 99)}
+NUMBER_RANGES = {"入門": (1, 9), "零件": (2, 29), "組合件": (7, 39), "工程圖": (10, 49), "進階": (13, 99)}
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,40}$")
 _COUNT_RE = re.compile(r"^\s*(>=|<=|==|!=|>|<)?\s*(\d+)\s*$")

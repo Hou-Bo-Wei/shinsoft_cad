@@ -151,6 +151,14 @@ class LessonRunner:
         parts = self.host.document.parts
         if parts:
             variables["part_id"] = parts[0].id
+            from shincad.tutorials.part_vars import part_variables
+
+            variables.update(part_variables(self.host.document))
+        drawing = getattr(self.host.document, "drawing_data", None)
+        if drawing:  # drawing lessons: ${view_front}, ${view_top}, ${table_bom}... of whatever views exist now
+            from shincad.tutorials.drawing_vars import drawing_variables
+
+            variables.update(drawing_variables(drawing))
         variables.update(self.variables)
         return variables
 

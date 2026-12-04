@@ -125,6 +125,8 @@ def redundant_constraints(bodies: list[Body], constraints: list[Constraint]) -> 
         sizes = [len(residual(c, poses)) for c in cons]
         ends = np.cumsum(sizes)
         for k, c in enumerate(cons):
+            if c.limits is not None:
+                continue  # a 範圍 mate is an inequality: its rows are zero while inside the range, which is not redundancy
             keep = np.ones(jac.shape[0], dtype=bool)
             keep[ends[k] - sizes[k] : ends[k]] = False
             if _rank(jac[keep])[0] == rank:

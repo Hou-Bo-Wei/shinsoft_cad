@@ -157,6 +157,8 @@ class TutorialUi(QObject):
         self.window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self.dock.show()
         self.window.resizeDocks([self.dock], [PANE_WIDTH], Qt.Orientation.Horizontal)
+        if self.kind == "drawing":  # the pane narrows the sheet area: fit the page into what is left
+            QTimer.singleShot(0, self.window.fit)  # type: ignore[attr-defined]
         self.highlighter = Highlighter(self.window)
         self._connect_signals()
         self._poll_timer.start()

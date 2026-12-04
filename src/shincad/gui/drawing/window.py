@@ -168,6 +168,7 @@ class DrawingWindow(QMainWindow):
         manager_page.addWidget(scrollable(self.properties))  # the forms are tall: scroll them instead of growing the window
         manager_page.setStretchFactor(0, 3)
         manager_page.setStretchFactor(1, 2)
+        manager_page.setSizes([280, 320])  # the tree's size hint is tall: without this the form below it shows only one row
         self.left_stack = QStackedWidget()
         self.left_stack.addWidget(manager_page)
         self.left_stack.addWidget(self.tool_panel)
@@ -592,6 +593,10 @@ class DrawingWindow(QMainWindow):
             self.selected = {o for o in self.selected if self._owner_exists(o)}
             self.scene.selected = set(self.selected)
             self.scene.load(self.render)
+            page = (self.sheet_id, self.render.width, self.render.height)
+            if page != getattr(self, "_page", page):  # another paper size (or sheet): show the whole page again
+                self.view.fit_pending = True
+            self._page = page
             if self.view.fit_pending:
                 self.view.fit_sheet()
             for problem in self.render.problems[:1]:

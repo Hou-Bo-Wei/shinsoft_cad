@@ -16,6 +16,7 @@ from shincad.core.document import Document
 from shincad.gui.selection import Pick
 from shincad.gui.shortcuts import ActionRegistry
 from shincad.gui.sketch.geometry2d import Snap
+from shincad.gui.tutorial_part_ops import GuiPartOps
 from shincad.sketch.errors import SketchError
 from shincad.sketch.model import Sketch
 from shincad.tutorials import sketch_ops
@@ -25,9 +26,14 @@ __all__ = ["GuiHost", "PANELS"]
 
 #: Result panels a lesson can open or check: panel id -> action id that opens it.
 PANELS: dict[str, str] = {"mass_properties": "evaluate.mass_properties", "measure": "evaluate.measure"}
+#: The same for the assembly window (its forms, result panels and dialogs have their own commands).
+ASSEMBLY_PANELS: dict[str, str] = {
+    "mate": "mate", "explode": "explode", "motion": "motion", "interference": "interference", "mass_properties": "mass",
+    "measure": "measure.measure", "clearance": "aq.clearance",
+}
 
 
-class GuiHost:
+class GuiHost(GuiPartOps):
     """The lesson's view of one window."""
 
     def __init__(self, window: QWidget, kind: str, workdir: Path) -> None:
@@ -97,7 +103,26 @@ class GuiHost:
             return []
         return [(pick.kind, pick.key if pick.key else str(pick.index)) for pick in model.items()]
 
+    def _assembly_panel_open(self, panel_id: str) -> bool:
+        w = self.window
+        if panel_id == "mate":
+            return w.mate_panel.mode != "idle"  # type: ignore[attr-defined]
+        if panel_id == "explode":
+            return w.explode_panel.mode != "idle"  # type: ignore[attr-defined]
+        if panel_id == "motion":
+            return bool(w.motion_panel.isVisible())  # type: ignore[attr-defined]
+        if panel_id == "measure":
+            tool = w.measure._tool  # type: ignore[attr-defined]
+            return tool is not None and bool(tool.active)
+        widget = {
+            "interference": getattr(w, "interference_panel", None), "mass_properties": getattr(w, "mass_dialog", None),
+            "clearance": w.aq.clearance_dialog,  # type: ignore[attr-defined]
+        }.get(panel_id)
+        return widget is not None and widget.isVisible()
+
     def panel_open(self, panel_id: str) -> bool:
+        if self.kind == "assembly":
+            return self._assembly_panel_open(panel_id)
         if panel_id == "mass_properties":
             dialog = getattr(getattr(self.window, "evaluate", None), "_mass_dialog", None)
             return dialog is not None and dialog.isVisible()
@@ -245,6 +270,14 @@ class GuiHost:
             self.panel.cancel()
 
     def op_open_panel(self, id: str) -> None:  # noqa: A002
+        if self.kind == "assembly":
+            if id not in ASSEMBLY_PANELS:
+                raise DemoError(f"不認得的面板 {id!r}（{'、'.join(ASSEMBLY_PANELS)}）")
+            if not self.panel_open(id):  # the 動作研究 button toggles, so never press it for a panel that is already open
+                self.action(ASSEMBLY_PANELS[id]).trigger()
+            if not self.panel_open(id):
+                raise DemoError(f"面板 {id} 沒有打開")
+            return
         if id not in PANELS:
             raise DemoError(f"不認得的面板 {id!r}（{'、'.join(PANELS)}）")
         self.action(PANELS[id]).trigger()
@@ -252,6 +285,9 @@ class GuiHost:
             raise DemoError(f"面板 {id} 沒有打開")
 
     def op_close_panel(self, id: str) -> None:  # noqa: A002
+        if self.kind == "assembly":
+            self._close_assembly_panel(id)
+            return
         dialog = getattr(getattr(self.window, "evaluate", None), "_mass_dialog", None)
         if id == "mass_properties" and dialog is not None:
             dialog.close()
@@ -260,11 +296,48 @@ class GuiHost:
             if tool is not None and tool.active:
                 tool.stop()
 
+    def _close_assembly_panel(self, panel_id: str) -> None:
+        w = self.window
+        if not self.panel_open(panel_id):
+            return
+        if panel_id == "mate":
+            w.mate_panel.cancel()  # type: ignore[attr-defined]
+        elif panel_id == "explode":
+            w.explode_panel.accept()  # type: ignore[attr-defined]  # ✓ keeps the steps the learner already added
+        elif panel_id == "motion":
+            w.motion_action.trigger()  # type: ignore[attr-defined]
+        elif panel_id == "measure":
+            w.measure._tool.stop()  # type: ignore[attr-defined]
+        elif panel_id == "clearance":
+            w.aq.clearance_dialog.close()  # type: ignore[attr-defined]
+        else:
+            getattr(w, "interference_panel" if panel_id == "interference" else "mass_dialog").close()
+
     def op_set_tab(self, name: str) -> None:
         manager = getattr(self.window, "command_manager", None)
         if manager is None or not manager.set_current_tab(name):
             raise DemoError(f"沒有指令分頁 {name!r}")
 
+    def op_select_faces(self, faces: list) -> None:
+        self.window.selection.set([Pick("face", index=int(index), key=str(component)) for component, index in faces])  # type: ignore[attr-defined]
+
+    def op_fit_view(self) -> None:
+        viewport = getattr(self.window, "viewport", None)
+        if viewport is None:
+            raise DemoError("這個視窗沒有 3D 視圖")
+        viewport.fit_all()
+
     def op_save(self, name: str) -> None:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.controller.save(self.workdir / name)
+
+    def op_drawing_export(self, kind: str, name: str) -> None:
+        window = self.window
+        if self.kind != "drawing" or not hasattr(window, "export_pdf"):
+            raise DemoError("只有工程圖視窗能匯出 PDF／DXF")
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        if kind not in ("pdf", "dxf"):
+            raise DemoError(f"不認得的匯出格式 {kind!r}（pdf、dxf）")
+        done = window.export_pdf(str(self.workdir / f"{name}.pdf")) if kind == "pdf" else window.export_dxf(str(self.workdir / f"{name}.dxf"))
+        if not done:
+            raise DemoError("匯出失敗")

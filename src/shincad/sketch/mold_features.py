@@ -104,6 +104,10 @@ def _build(ctx: BuildContext) -> object:
         if overlap < float(shape.Volume()) * (1.0 - 1e-6):
             raise KernelError("模塊沒有把零件整個圍住（加大模塊或 margin）")
         parting = mold.parting_surface(shape, indices, pull, diag + 1.0)
+        try:  # a through hole along the pull would join core and cavity: close it like the 關閉曲面 feature does
+            parting = [*parting, *mold.shut_off_surfaces(shape, pull)]
+        except KernelError:
+            pass  # no through hole to close
         result = mold.tooling_split(shape, parting, pull, block=block, separation=ctx.num("separation"))
     except KernelError as exc:
         raise _fail(ctx, str(exc)) from None

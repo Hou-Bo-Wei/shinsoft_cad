@@ -733,6 +733,7 @@ class SimulationTools(QObject):
             window, "靜態應力分析", "stress_analysis",
             "SimulationXpress 式的靜態應力分析：設定夾具與負載，算出應力、位移與安全係數", self.toggle, checkable=True,
         )
+        self.stress_action: QAction = self.action  # the same button under the action id ``simulation.stress`` (tutorials, S-key bar)
         self.panel: SimulationPanel | None = None
         self._meshes_for: object | None = None
         self._meshes: list = []

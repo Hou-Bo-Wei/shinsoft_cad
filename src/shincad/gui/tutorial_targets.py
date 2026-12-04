@@ -168,12 +168,12 @@ def _ui_widget(window: QWidget, name: str) -> QWidget | None:
     panel = getattr(window, "property_panel", None)
     left = getattr(window, "left_pane", None)
     if name == "viewport":
-        return getattr(window, "viewport", None)
+        return getattr(window, "viewport", None) or getattr(window, "view", None)  # the drawing window calls it view
     if name == "feature_tree":
         tree = getattr(window, "feature_tree", None) or getattr(window, "tree", None)
         return tree if tree is not None and tree.isVisible() else getattr(left, "tabs", None)
     if name == "property_manager":
-        return getattr(left, "property_stack", None)
+        return getattr(left, "property_stack", None) or getattr(window, "left_stack", None)  # drawing window: tree + forms
     if name == "form_ok":
         return getattr(panel, "apply_button", None)
     if name == "form_cancel":

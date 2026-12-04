@@ -58,13 +58,21 @@ _OPS = [
     _op("form_set", "填表單欄位：values 是 {欄位: 值}（欄位名稱就是特徵型別的參數名稱）。", {"values": "{欄位: 值}"}),
     _op("form_apply", "按表單的 ✓ 確定。"),
     _op("form_cancel", "按表單的 ✗ 取消。"),
-    _op("open_panel", "打開結果面板：mass_properties（質量屬性）、measure（量測）。", {"id": "面板代號"}),
+    _op("open_panel", "打開結果面板：mass_properties（質量屬性）、measure（量測）；組合件另有 mate、explode、motion、interference、clearance。", {"id": "面板代號"}),
     _op("close_panel", "關閉結果面板。", {"id": "面板代號"}),
     _op("set_tab", "切換 CommandManager 分頁。", {"name": "分頁名稱，例如 特徵"}),
+    _op("select_faces", "組合件：選取零組件的面（等於在圖形區點選）；已選的會被取代。", {"faces": "[[零組件 id, 面編號], ...]"}),
+    _op("fit_view", "縮放至適當大小（按 F）：讓全部零件或模型都進入 3D 視圖。"),
     _op("save", "把文件存到課程的工作資料夾（不跳檔案對話框）。", {"name": "檔名（不含副檔名）"}),
+    _op("drawing_export", "工程圖匯出：把圖紙匯出成 PDF 或 DXF 到課程的工作資料夾（不跳檔案對話框）。",
+        {"kind": "pdf 或 dxf", "name": "檔名（不含副檔名）"}),
 ]
 
 UI_OPS: dict[str, UiOp] = {op.name: op for op in _OPS}
+
+from shincad.tutorials.part_ops import PART_OPS as _PART_OPS  # noqa: E402  (sketch drawing / relations / edits of the part lessons)
+
+UI_OPS.update({name: UiOp(name, doc, params, one_of) for name, doc, params, one_of in _PART_OPS})
 
 
 def validate_ui_params(name: str, params: dict) -> list[str]:

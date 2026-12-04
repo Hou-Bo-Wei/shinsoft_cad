@@ -21,8 +21,14 @@ def image_name(lesson: Lesson, index: int) -> str:
 
 
 def _numeral(number: int) -> str:
+    """Chinese numeral for 0–99 (第十八課, 第二十課)."""
     if number <= 10:
         return _NUMERALS[number]
+    if number < 20:
+        return "十" + _NUMERALS[number - 10]
+    if number < 100:
+        tens, ones = divmod(number, 10)
+        return _NUMERALS[tens] + "十" + (_NUMERALS[ones] if ones else "")
     return str(number)
 
 

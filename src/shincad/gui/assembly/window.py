@@ -105,7 +105,9 @@ ASSEMBLY_FILTER = f"ShinCAD 組合件 (*{FILE_EXTENSION})"
 
 def _pick_part_path(parent: QWidget) -> str:
     """The 插入零組件 file dialog (module level so tests can replace it)."""
-    path, _ = QFileDialog.getOpenFileName(parent, "插入零組件", "", PART_FILTER)
+    tutorial = getattr(parent, "tutorial_ui", None)  # a running lesson keeps its part files in its own folder
+    folder = str(tutorial.host.workdir) if tutorial is not None and tutorial.active and tutorial.host is not None else ""
+    path, _ = QFileDialog.getOpenFileName(parent, "插入零組件", folder, PART_FILTER)
     return path
 
 

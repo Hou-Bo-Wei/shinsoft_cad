@@ -124,6 +124,9 @@ def take_screenshots(lessons) -> int:
             win.show()
         win.resize(min(1280, area.width() - 60), min(800, area.height() - 60))
         pump(10)
+        if lesson.kind == "drawing":  # the sheet was fitted before the resize: show the whole page
+            win.fit()
+            pump(6)
         if hasattr(win, "sketch_editor"):
             win.sketch_editor.confirm_discard = lambda: True
         host = GuiHost(win, lesson.kind, workdir)

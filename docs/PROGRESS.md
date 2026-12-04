@@ -646,3 +646,39 @@
 - **改動既有檔案**（只加）：`gui/main_window.py`（說明選單）、`gui/assembly/window.py`、`gui/drawing/window.py`（說明選單與 `tutorial_ui`）、`tests/test_architecture.py`（`tutorials` 加入禁用 Qt／vtk 的層）。
 - **測試**：`tests/tutorials/`（30）、`tests/gui/test_tutorial_ui.py`（20，真實 Qt、副螢幕，含整課 GUI 示範與手動完成）、`tests/test_architecture.py`、既有 `test_main_window`／`test_assembly_window`／`test_drawing_window`／`test_wave_ah_ui` 通過。
 - **沒做／沒驗證**：打包後（frozen）的課程探索（`pkgutil`；spec 已 `collect_submodules("shincad")`，未實測）；`Step.image` 自備圖片不會被打包；每個 CommandManager 分頁的「說明」連結沒做；質量屬性對話框在截圖裡可能落在視窗外；高 DPI 未測。
+
+### Wave BI 實作備忘（工程圖教學 10–12）
+新增三課（類別 工程圖，`src/shincad/tutorials/lessons/`）：`l10_first_drawing.py`（第一張工程圖，14 步）、`l11_section_detail_aux.py`（剖面、細部與輔助視圖，16 步）、`l12_assembly_drawing_bom.py`（組合件工程圖與材料明細表，14 步）。文字版與截圖：`docs/教學/10-…`、`11-…`、`12-…`（44 張 PNG，每課都在 2.5 MB 內）。
+- **起始檔**：`tutorials/startfiles_drawing.py`（支撐板、斜面座、夾板組合件含兩個爆炸步驟，以及 A3 工程圖起始檔；啟動時會清掉舊的 pdf／dxf，所以匯出檢查一開始為假）。
+- **新檢查**（`checks_drawing.py`，皆只限工程圖）：`drawing_sheet`、`drawing_title`、`drawing_views`、`drawing_dimensions`、`drawing_annotations`、`drawing_view_at`、`drawing_exported`、`drawing_table`、`drawing_layers`；新 ui op `drawing_export`（headless 的 PDF 是佔位檔，DXF 是真的）。示範用變數 `view_front/top/right/iso/section/detail/aux`、`table_bom`、`table_revision`、`balloon_owner`、`layer_first` 來自 `drawing_vars.py`，由 `runner._variables()` 合併，所以手動做出視圖後示範仍能對得上。
+- **改動既有檔案**（小而只加）：`tutorials/ui_ops.py`、`tutorials/headless.py`、`gui/tutorial_host.py`、`gui/tutorial_targets.py`（`ui:viewport`／`ui:property_manager` 在工程圖視窗的後備）、`tutorials/runner.py`、`gui/tutorial_ui.py`（工程圖開窗格後 `fit`）、`gui/drawing/window.py`（屬性欄分割比例；紙張大小或圖頁改變時自動 `fit`）、`tools/make_tutorial_docs.py`（工程圖截圖前 `fit`）、`docs/教學/撰寫教學.md`。
+- **用真實工具驗出的學習者陷阱**：視圖被選取時「模型項目」只匯入該視圖；「中心線」工具啟用時點空白處不會取消，所以課文要先按「選取」。
+- **測試**：`tests/tutorials/test_tutorial_drawing_lessons.py`（19，headless）、`tests/gui/test_tutorial_drawing_ui.py`（9，真實 Qt、副螢幕、含真實 PDF 輸出）。
+- **沒做／沒驗證**：斷裂視圖只在課文提到、沒有步驟；headless 的 PDF 不是真 PDF；44 張截圖只逐張檢視約 10 張。
+
+### Wave BJ 實作備忘（進階零件教學 13–18）
+新增六課（類別 進階、零件，`src/shincad/tutorials/lessons/`）：`l13_sheet_metal.py`（鈑金：電器盒蓋，15 步，含成形工具、展平與 DXF）、`l14_weldment.py`（熔接件：門形框架，13 步，結構構件／修剪延伸／頂蓋／角板／除料清單）、`l15_surfaces.py`（曲面：花盆，18 步，疊層拉伸／平坦／修剪／伸長／旋轉曲面、縫織、加厚）、`l16_mold_tools.py`（模具工具：塑膠杯，9 步，拔模分析、縮水率、分模線、關閉曲面、分模面、模具分割、開模）、`l17_stress_analysis.py`（靜態應力分析：懸臂樑，12 步，示範用粗網格）、`l18_configurations.py`（組態與評估：可調整底板，13 步，參數、組態、設計表格、質量屬性、量測、剖面、曲率、斑馬紋）。文字版與截圖 `docs/教學/13-…`～`18-…`（80 張 PNG，每課 0.9～2.1 MB）。
+- **新檢查**（`tutorials/checks_advanced.py`，只限零件、只讀文件）：`flat_pattern_on`、`body_count`、`surface_body_count`、`config_exists`、`config_active`、`part_param`、`sim_setup`、`sim_result`；已寫入 `docs/教學/撰寫教學.md` 的檢查表。
+- **修的 app 缺陷**：`sketch/mold_features.py` 的 `tooling_split` 沒有用關閉曲面，零件有沿脫模方向貫穿的孔時型心與母模會在孔裡接通、報「分模面沒有把模塊切成兩半」；現在建分模面時一併加入 `shut_off_surfaces`（沒有貫穿孔就略過）。`gui/simulation_ui.py` 加 `stress_action` 別名，讓 `action:simulation.stress` 找得到靜態應力分析按鈕。
+- **做法**：示範多半是 `command("feature_add", …)`，選取用選取規格（邊／面的 filters，不用索引）而不是原始編號；鈑金 `_edge`、熔接件 `_face`、模具起始檔的杯子、懸臂樑與底板都由 `part_start` 建。互動面板（拔模分析、靜態應力分析各分頁、剖面視角、曲率、斑馬紋、除料清單、結果報告）是手動步驟，因為 `open_panel` 只認得質量屬性與量測。
+- **測試**：`tests/tutorials/test_tutorial_lessons_advanced.py`（11，headless；含體積／本體數／組態／撓度對梁公式、貫穿孔分模回歸）、`tests/gui/test_tutorial_advanced_lessons.py`（6，真實 Qt、副螢幕，整課示範）；目錄測試 `tests/tutorials -k` 六課全過；既有的模具、靜態應力 UI、`test_tutorial_ui` 的目標檢查通過。
+- **沒做／沒驗證**：靜態應力步驟的截圖看不到夾具、負載與結果色塊（示範用指令，沒有開面板），所以前幾步用 `before` 圖；質量屬性面板在量測步驟的截圖裡還開著；鈑金展平圖的凸點很小看不出來；剖面視角、曲率、斑馬紋、拔模分析、除料清單沒有自動檢查也沒有截圖狀態；`ui_ops` 沒新增面板代號（`PANELS` 只有質量屬性與量測）；`撰寫教學.md` 的文件完整性測試仍缺別的 Wave 的 `sketch_construction` 等項目（非本 Wave）。
+
+### Wave BH 實作備忘（組合件教學 07–09）
+新增三課（類別 組合件，kind assembly，`src/shincad/tutorials/lessons/`）：`l07_first_assembly.py`（第一個組合件，16 步：插入底板、跟著游標插入插銷與蓋板、固定／浮動、左鍵拖移與右鍵轉動、結合面板任意點選順序的同軸心／重合／距離、狀態列自由度、檢查結果）、`l08_advanced_mates.py`（進階結合與動作，16 步：角度結合與範圍限制、齒輪結合、旋轉馬達與動作研究關鍵格、爆炸視圖分步與解除爆炸）、`l09_assembly_tools.py`（組合件工具，14 步：干涉檢查、間隙驗證、量測與 XYZ、質量屬性、智慧扣件、組態）。零件檔由 `lessons/_asm_parts.py`（`Rect`／`Disc`／`Cut`、`make_part`、`save_assembly_file`）在起始檔裡用程式建。文字版與截圖 `docs/教學/07-…`～`09-…`（每課約 1.6～1.8 MB）。
+- **新檢查**（`tutorials/checks_asm_lessons.py`）：`mate_value`、`mate_limits`、`component_suppressed`、`motor_exists`、`motion_key_count`、`explode_step_count`、`exploded`、`asm_config_exists`、`asm_config_active`（原名 `config_*` 與 BJ 的 `checks_advanced.py` 重複登錄，已改名）。
+- **新 UI 操作／面板**：`fit_view`、`select_faces`；`open_panel`／`close_panel` 在組合件視窗認得 `mate`、`explode`、`motion`、`interference`、`mass_properties`、`measure`、`clearance`（headless.py、gui/tutorial_host.py、ui_ops.py、`撰寫教學.md` 都已加）。
+- **修的 app 缺陷**：`assembly/matexpert.py` 的 `redundant_constraints` 把「範圍限制」（不等式）結合當成多餘約束，設了角度限制後元件旁出現「(+)」過約束標記；現在略過有 `limits` 的結合（有回歸測試）。`gui/assembly/window.py`：教學進行中「插入零件」檔案對話框從課程工作資料夾開始。
+- **測試**：`tests/tutorials/test_tutorial_lesson07.py`／`08`／`09`（headless，含幾何與結合結果）、`tests/gui/test_tutorial_assembly_lessons_ui.py`（9，真實 Qt、副螢幕，整課嚴格示範、面板開關、select_faces／fit_view、插入對話框資料夾）。
+- **沒做／沒驗證**：拖移、右鍵轉動、結合預覽動畫等真實滑鼠流程只用指令與合成操作驗證；浮動對話框（干涉檢查面板、間隙驗證、質量報告）不會出現在視窗截圖，間隙驗證步驟只拍到開啟前；沒跑全套測試。
+
+### Wave BG 實作備忘（零件教學 02–06）
+
+- **課程**（`tutorials/lessons/l02`–`l06`）：02 旋轉與掃出（18 步，握把）、03 疊層拉伸、薄殼與肋（15 步，漏斗）、04 複製排列與鏡射（15 步，法蘭）、05 草圖限制條件與尺寸（19 步，框）、06 異型孔精靈、倒角與螺紋（14 步，底座）；文字課程與截圖在 `docs/教學/02`–`06`。
+- **新 UI 操作**（`tutorials/part_ops.py`，無視窗版 `HeadlessPartOps`、視窗版 `gui/tutorial_part_ops.py`；`ui_ops.py` 末尾併入）：`sketch_draw`、`sketch_relation`、`sketch_edit`、`sketch_begin_on`、`view`；草圖操作兩邊都用同一個 `SketchWorkspace`，結果一致。`sketch_dimension` 的 `line`／`points` 也接受圖元代號（`cline:0`、`line:0.p1`）。
+- **新檢查**（`tutorials/checks_features.py`）：`sketch_construction`、`sketch_over_defined`、`sketch_extent`、`form_field_set`、`part_has_appearance`；示範變數 `${<特徵型別>_<n>}`（`tutorials/part_vars.py`，`runner._variables` 併入）。
+- **框架小改**：`model.NUMBER_RANGES` 放寬（零件 2–29、組合件 7–39、工程圖 10–49、進階 13–99），否則 02–09 號超出範圍。
+- **已知粗糙處**：轉換圖元產生的線各自有獨立的端點，不會互相連成鏈，所以對它做偏移圖元會得到斷開的線（第 5 課改成偏移草圖自己畫的連續線）；重複尺寸會跳對話框而不是變紅，所以「過度定義」用互相衝突的限制條件（平行）示範。
+- **測試**：`tests/tutorials/test_tutorial_part_lessons.py`（結果、操作、檢查、變數）、`tests/gui/test_tutorial_part_lessons.py`（真實視窗整課嚴格示範，副螢幕）。
+- **沒驗證**：點擊路徑文字沒有用真實滑鼠逐一走過；沒跑全套測試。
+

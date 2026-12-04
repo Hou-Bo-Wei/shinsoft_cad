@@ -20,6 +20,7 @@ from shincad.sketch.plane import SketchPlane
 from shincad.sketch.solver import solve_sketch
 from shincad.tutorials import sketch_ops
 from shincad.tutorials.host import DemoError
+from shincad.tutorials.part_ops import PART_ACTION_FORMS, HeadlessPartOps
 
 __all__ = ["ACTION_FORMS", "HeadlessHost", "blank_document", "load_document_of", "save_document_of"]
 
@@ -33,6 +34,11 @@ ACTION_FORMS: dict[str, tuple[str, dict[str, Any]]] = {
     "chamfer": ("chamfer", {"distance": 2}),
     "shell": ("shell", {"thickness": 2}),
 }
+ACTION_FORMS.update(PART_ACTION_FORMS)  # sweep, loft, rib, hole, patterns, mirror, reference plane, cosmetic thread
+#: Forms, result panels and dialogs the assembly window opens (``open_panel`` / ``panel_open`` ids).
+ASSEMBLY_PANELS: tuple[str, ...] = (
+    "mate", "explode", "motion", "interference", "mass_properties", "measure", "clearance",
+)
 #: Forms that start from the last sketch.
 _SKETCH_FORMS = ("extrude", "revolve")
 
@@ -86,7 +92,7 @@ def save_document_of(kind: str, document: Document, path: Path) -> Path:
     return path
 
 
-class HeadlessHost:
+class HeadlessHost(HeadlessPartOps):
     """The lesson runs against this instead of a window."""
 
     def __init__(self, kind: str = "part", workdir: Path | None = None, document: Document | None = None) -> None:
@@ -303,6 +309,11 @@ class HeadlessHost:
         self._form = None
 
     def op_open_panel(self, id: str) -> None:  # noqa: A002
+        if self.kind == "assembly":  # forms, result panels and dialogs of the assembly window
+            if id not in ASSEMBLY_PANELS:
+                raise DemoError(f"不認得的面板 {id!r}（{'、'.join(ASSEMBLY_PANELS)}）")
+            self._panels.add(id)
+            return
         if id in ("mass_properties", "measure"):
             part = self._document.parts[0] if self._document.parts else None
             if id == "mass_properties" and (part is None or part.shape is None):
@@ -317,6 +328,30 @@ class HeadlessHost:
     def op_set_tab(self, name: str) -> None:
         self._tab = name
 
+    def op_select_faces(self, faces: list) -> None:
+        self._selection = [("face", str(component)) for component, _index in faces]
+
+    def op_fit_view(self) -> None:
+        """Nothing to do without a 3D view."""
+
     def op_save(self, name: str) -> None:
         self._saved_path = save_document_of(self.kind, self._document, self.workdir / name)
         self._saved_state = self._document.to_dict(with_view=True)
+
+    def op_drawing_export(self, kind: str, name: str) -> None:
+        """Export the first sheet. DXF is the real export; the PDF is a minimal one-page placeholder (the real writer needs Qt)."""
+        if self.kind != "drawing":
+            raise DemoError("只有工程圖視窗能匯出 PDF／DXF")
+        target = self.workdir / f"{name}.{kind}"
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        if kind == "dxf":
+            result = self.execute("drawing_export_dxf", {"path": str(target)})
+            if not result.ok:
+                raise DemoError(f"匯出 DXF 失敗：{result.message}")
+        elif kind == "pdf":
+            target.write_bytes(
+                b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+                b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 842 595]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+            )
+        else:
+            raise DemoError(f"不認得的匯出格式 {kind!r}（pdf、dxf）")
